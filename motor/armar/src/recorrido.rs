@@ -138,6 +138,28 @@ fn la_misma_hoja_dos_veces_sale_con_dos_objetos_y_dos_numeros() {
     assert_eq!(sellos(&salidas[1], sola), [false, false, true]);
 }
 
+#[test]
+fn una_hoja_repetida_sale_igual_cada_vez() {
+    let mut d = Document::with_version("1.7");
+    let notas: Vec<Object> = (0..20)
+        .map(|n| {
+            let borde = d.add_object(vec![n.into()]);
+            let nota = dictionary! { "Subtype" => "Square", "Rect" => caja(), "Border" => borde };
+            d.add_object(nota).into()
+        })
+        .collect();
+    let pdf = pdf(
+        d,
+        vec![dictionary! { "Annots" => notas }],
+        Dictionary::new(),
+    );
+    let objetos = || {
+        let hecho = exportar(&pdf, &[(0, 1, 0), (0, 1, 0)]).unwrap();
+        format!("{:?}", hecho.objects)
+    };
+    assert_eq!(objetos(), objetos());
+}
+
 /// Dos hojas que comparten recursos; solo la segunda usa la imagen secreta. La primera la arma
 /// `usar` con un contenido ilegible y esos recursos.
 fn con_ilegible(usar: impl FnOnce(&mut Document, ObjectId, ObjectId) -> Dictionary) -> Vec<u8> {

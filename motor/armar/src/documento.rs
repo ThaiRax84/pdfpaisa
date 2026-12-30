@@ -478,8 +478,10 @@ impl<'a> Copia<'a> {
                     .or_insert_with(|| self.destino.new_object_id());
             }
         }
-        let propios: Vec<(ObjectId, ObjectId)> =
+        let mut propios: Vec<(ObjectId, ObjectId)> =
             self.propios.iter().map(|(&a, &b)| (a, b)).collect();
+        // El orden de un `HashMap` cambia con la memoria, y con él los números de los objetos.
+        propios.sort_unstable();
         for (origen, nuevo) in propios {
             if let Some(mut anotacion) = self.copia_de(origen) {
                 cambiar_de_pagina(&mut anotacion, pagina);
