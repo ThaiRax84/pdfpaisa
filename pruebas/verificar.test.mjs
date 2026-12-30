@@ -40,11 +40,15 @@ function verificarCopia(romper, opciones = []) {
   for (const parte of PARTES) cpSync(join(RAIZ, parte), join(copia, parte), { recursive: true });
   romper?.({
     agregar: (archivo, texto) => appendFileSync(join(copia, archivo), texto),
-    escribir: (archivo, texto) => writeFileSync(join(copia, archivo), texto),
+    escribir(archivo, texto) {
+      mkdirSync(dirname(join(copia, archivo)), { recursive: true });
+      writeFileSync(join(copia, archivo), texto);
+    },
     cambiar(archivo, de, a) {
-      const texto = readFileSync(join(copia, archivo), 'utf8');
-      assert.ok(texto.includes(de), `${archivo} no contiene ${de}`);
-      writeFileSync(join(copia, archivo), texto.replace(de, a));
+      const texto = readFileSync(join(copia, archivo), 'utf8').replaceAll('\r\n', '\n');
+      const cambiado = texto.replace(de, a);
+      assert.notEqual(cambiado, texto, `${archivo} no contiene ${de}`);
+      writeFileSync(join(copia, archivo), cambiado);
     },
     borrar: (archivo) => rmSync(join(copia, archivo)),
     agregarDiagnostico: () =>
@@ -77,7 +81,38 @@ const CASOS = [
   [2, 'un dominio que empieza como el permitido', (c) =>
     c.cambiar('dist/index.html', 'github.com/', 'github.com.rastreador.example/')],
   ...[
+    'https&#58;//rastreador.example/x',
+    '&#x68ttps&colon;&sol;&sol;rastreador.example/x',
+    'ht&#10;tps://rastreador.example/x',
+    'https:\\\\rastreador.example\\x',
+    '/\\rastreador.example/x',
+    'http:rastreador.example/x',
+    '//192.0.2.1/x',
+  ].map((liga) => [2, `la liga ${liga}`, (c) =>
+    c.agregar('web/index.html', `<a href="${liga}">x</a>\n`)]),
+  ...[
+    '\\x68ttps://rastreador.example/x',
+    'https:\\u002f\\u{2F}rastreador.example/x',
+    '\\150ttps:\\/\\/rastreador.example/x',
+    '\\\\\\\\rastreador.example/x',
+    '<img src=\\x22https&#58;//rastreador.example/x\\x22>',
+  ].map((liga) => [2, `el texto ${liga}`, (c) =>
+    c.agregar('web/app.mjs', `document.title = '${liga}';\n`)]),
+  [2, 'una dirección con escapes de CSS', (c) =>
+    c.escribir('web/mesa.css', 'p { background: url(\\68 ttps://rastreador.example/x) }\n')],
+  ...[
     "fetch('/x')",
+    "f\\u0065tch('/x')",
+    "import('./x.mjs')",
+    "import /* así */ ('./x.mjs')",
+    "import.source('./x.mjs')",
+    "import('\\u0068ttps://rastreador.example/r.mjs')",
+    "eval('1')",
+    "(0, eval)('1')",
+    "Function('return 1')()",
+    "globalThis['fe' + 'tch']('/x')",
+    "window?.['fe' + 'tch']('/x')",
+    "(self) /* así */ ['fe' + 'tch']('/x')",
     'new XMLHttpRequest()',
     "new WebSocket('x')",
     "new EventSource('x')",
@@ -123,6 +158,10 @@ const CASOS = [
     c.agregar('dist/app.mjs', `// ${homedir()}\n`)],
   [6, 'una ruta de otra computadora', (c) =>
     c.agregar('dist/app.mjs', '// C:\\Users\\alguien\\proyecto\n')],
+  [6, 'una ruta con escapes', (c) =>
+    c.agregar('dist/app.mjs', "document.title = 'C\\x3a\\u005cUsers\\x5calguien';\n")],
+  [6, 'una ruta con entidades', (c) =>
+    c.agregar('dist/index.html', '<p>C&#58;&bsol;Users&bsol;alguien</p>\n')],
   [6, 'una ruta dentro del módulo', (c) => {
     const modulo = [0, 97, 115, 109, 1, 0, 0, 0];
     const texto = [...Buffer.from(`x/home/alguien/y`)];
@@ -134,6 +173,21 @@ const CASOS = [
 
 test('una copia sin cambios pasa', () => {
   const { status, stderr } = verificarCopia();
+  assert.equal(status, 0, stderr);
+});
+
+test('no confunde con una falla lo que solo se le parece', () => {
+  const parecidos = String.raw`
+const limpio = nombre.replace(/[<>:"/\\|?*]/gu, '-');
+const suya = new URL('./motor.mjs', import.meta.url);
+const texto = new TextDecoder('windows-1252').decode(bytes);
+const segura = self.location.protocol === 'https:';
+const liga = 'https:\/\/github.com/ThaiRax84/pdfpaisa';
+`;
+  const { status, stderr } = verificarCopia((c) => {
+    for (const carpeta of ['web', 'dist']) c.agregar(`${carpeta}/app.mjs`, parecidos);
+    c.renovarLista();
+  });
   assert.equal(status, 0, stderr);
 });
 

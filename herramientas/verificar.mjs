@@ -1,9 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import {
   archivos,
   CARPETA_CARGO,
@@ -13,21 +13,31 @@ import {
   prologoSw,
   RAIZ,
 } from './comun.mjs';
+import { lecturas } from './lecturas.mjs';
 
 const CRATES = 'registry+https://github.com/rust-lang/crates.io-index';
+// El navegador toma `\` por `/` en una dirección y no exige las dos.
 const DIRECCION =
-  /(?:\b(?:https?|wss?|ftp):\/\/|(?<=["'`(=\s])\/\/(?=[\w-]+\.[a-z]{2,}))[^\s"'`<>()\\]*/gi;
+  /(?:\b(?:https?|wss?|ftp):|(?<=["'`(=\s])[\\/]{2,}(?=[\w-]+\.\w))[^\s"'`<>()]+/gi;
+const ESPACIO = String.raw`(?:\s|/\*[^]*?\*/|//[^\n]*\n)*`;
 const PROHIBIDAS = [
-  'fetch',
-  'XMLHttpRequest',
-  'WebSocket',
-  'EventSource',
-  'sendBeacon',
-  'document\\s*\\.\\s*cookie',
-  'localStorage',
-  'sessionStorage',
-  'indexedDB',
-];
+  ...[
+    'fetch',
+    'XMLHttpRequest',
+    'WebSocket',
+    'EventSource',
+    'sendBeacon',
+    'document\\s*\\.\\s*cookie',
+    'localStorage',
+    'sessionStorage',
+    'indexedDB',
+    "(?<!'wasm-unsafe-)eval",
+    'Function',
+  ].map((palabra) => `\\b${palabra}\\b`),
+  // `import()`, también en sus variantes con punto; `import.meta` no pide nada.
+  `\\bimport${ESPACIO}(?:\\.${ESPACIO}\\w+${ESPACIO})?\\(`,
+  `\\b(?:globalThis|window|self)(?:${ESPACIO}\\))*${ESPACIO}(?:\\?\\.${ESPACIO})?\\[`,
+].map((prohibida) => new RegExp(prohibida));
 const RUTA_AJENA = [/\b[a-z]:[\\/]+users[\\/]/i, /\/(?:home|users)\/[\w.-]+\//i];
 
 const GENERADOS = ['armar.mjs', 'dibujar.mjs'];
@@ -43,8 +53,10 @@ const telefono = join(raiz, 'pruebas', 'telefono');
 const fallas = [];
 const fallar = (regla, mensaje) => fallas.push(`regla ${regla}: ${mensaje}`);
 const leer = (...partes) => readFileSync(join(...partes), 'utf8').replaceAll('\r\n', '\n');
-const correr = (programa, args) =>
-  execFileSync(programaRust(programa), args, { cwd: raiz, encoding: 'utf8' });
+async function correr(programa, args) {
+  const ajustes = { cwd: raiz, maxBuffer: Number.POSITIVE_INFINITY };
+  return (await promisify(execFile)(programaRust(programa), args, ajustes)).stdout;
+}
 
 async function modulosDeDist() {
   const sueltos = archivos(dist).filter((nombre) => nombre.endsWith('.wasm'));
@@ -89,13 +101,16 @@ function textosPublicables() {
 }
 
 const esPermitida = (direccion, ligas) => {
-  const completa = direccion.startsWith('//') ? `https:${direccion}` : direccion;
+  const completa = /^[\\/]/.test(direccion) ? `https:${direccion}` : direccion;
   return URL.canParse(completa) && ligas.includes(new URL(completa).hostname);
 };
 
 function sinDireccionesExternas(textos, { ligas }) {
   for (const [nombre, texto] of textos) {
-    for (const [direccion] of texto.replaceAll('\\/', '/').matchAll(DIRECCION)) {
+    // Dentro de una dirección el navegador se salta los renglones y las tabulaciones.
+    const leidos = lecturas(texto).flatMap((leido) => [leido, leido.replace(/[\t\n\r]/g, '')]);
+    const halladas = leidos.flatMap((leido) => leido.match(DIRECCION) ?? []);
+    for (const direccion of new Set(halladas)) {
       if (!esPermitida(direccion, ligas)) fallar(2, `${nombre} apunta a ${direccion}`);
     }
   }
@@ -103,11 +118,11 @@ function sinDireccionesExternas(textos, { ligas }) {
 
 function sinRedNiAlmacenamiento() {
   for (const nombre of archivos(web)) {
-    const texto = leer(web, nombre);
+    const leidos = lecturas(leer(web, nombre));
     for (const prohibida of PROHIBIDAS) {
-      if (prohibida === 'fetch' && nombre === 'sw.js') continue;
-      const hallada = texto.match(new RegExp(`\\b${prohibida}\\b`));
-      if (hallada) fallar(3, `web/${nombre} usa ${hallada[0]}`);
+      const hallada = leidos.map((leido) => leido.match(prohibida)?.[0]).find(Boolean);
+      if (!hallada || (hallada === 'fetch' && nombre === 'sw.js')) continue;
+      fallar(3, `web/${nombre} usa ${hallada}`);
     }
   }
 }
@@ -118,11 +133,9 @@ const canonica = (dependencias) =>
     .sort()
     .join('\n');
 
-function dependenciasDirectas() {
-  const { packages } = JSON.parse(
-    correr('cargo', ['metadata', '--no-deps', '--offline', '--format-version=1']),
-  );
-  return packages.flatMap(({ name, dependencies }) =>
+function dependenciasDirectas(metadatos) {
+  const { packages: piezas } = JSON.parse(metadatos);
+  return piezas.flatMap(({ name, dependencies }) =>
     dependencies.map((d) => ({
       pieza: name,
       nombre: d.name,
@@ -137,8 +150,14 @@ function dependenciasDirectas() {
   );
 }
 
-function sinDependenciasNuevas({ dependencias }) {
-  if (canonica(dependenciasDirectas()) !== canonica(dependencias)) {
+async function sinDependenciasNuevas({ dependencias }) {
+  const metadatos = await correr('cargo', [
+    'metadata',
+    '--no-deps',
+    '--offline',
+    '--format-version=1',
+  ]);
+  if (canonica(dependenciasDirectas(metadatos)) !== canonica(dependencias)) {
     fallar(4, 'las dependencias directas de Rust no coinciden con permitido.json');
   }
   if (!existsSync(join(raiz, 'package.json'))) return;
@@ -183,21 +202,30 @@ function listaDelServiceWorker() {
   }
 }
 
-function sinRutasLocales(modulos) {
-  const sysroot = correr('rustc', ['--print', 'sysroot']).trim();
+async function sinRutasLocales(modulos) {
+  const sysroot = (await correr('rustc', ['--print', 'sysroot'])).trim();
   const locales = [homedir(), raiz, RAIZ, CARPETA_CARGO, sysroot].flatMap((ruta) =>
-    [ruta, ruta.replaceAll('\\', '/'), ruta.replaceAll('/', '\\')].map((variante) =>
-      Buffer.from(variante).toString('latin1').toLowerCase(),
+    [ruta, ruta.replaceAll('\\', '/'), ruta.replaceAll('/', '\\')].flatMap((variante) =>
+      // En un módulo, los bytes de la ruta; en un texto, sus letras.
+      [variante, Buffer.from(variante).toString('latin1')].map((una) => una.toLowerCase()),
     ),
   );
   const contenidos = [
-    ...archivos(dist).map((nombre) => [`dist/${nombre}`, readFileSync(join(dist, nombre))]),
-    ...modulos.map(({ nombre, bytes }) => [`el módulo de dist/${nombre}`, bytes]),
+    ...archivos(dist)
+      .filter((nombre) => !nombre.endsWith('.wasm'))
+      .map((nombre) => [`dist/${nombre}`, lecturas(leer(dist, nombre))]),
+    ...modulos.map(({ nombre, bytes }) => [
+      `el módulo de dist/${nombre}`,
+      [bytes.toString('latin1')],
+    ]),
   ];
-  for (const [nombre, contenido] of contenidos) {
-    const texto = contenido.toString('latin1');
+  const conRuta = (texto) => {
     const minusculas = texto.toLowerCase();
-    if (locales.some((ruta) => minusculas.includes(ruta)) || RUTA_AJENA.some((r) => r.test(texto))) {
+    const esLocal = locales.some((ruta) => minusculas.includes(ruta));
+    return esLocal || RUTA_AJENA.some((ruta) => ruta.test(texto));
+  };
+  for (const [nombre, leidos] of contenidos) {
+    if (leidos.some(conRuta)) {
       fallar(6, `${nombre} contiene una ruta de la computadora donde se construyó`);
     }
   }
@@ -209,9 +237,9 @@ if (!existsSync(dist)) {
 }
 
 // Un archivo que falta o no se puede leer hace fallar su regla, sin tapar las demás.
-const revisar = (regla, comprobar) => {
+const revisar = async (regla, comprobar) => {
   try {
-    comprobar();
+    await comprobar();
   } catch (error) {
     fallar(regla, `no se pudo comprobar: ${error.message}`);
   }
@@ -219,15 +247,18 @@ const revisar = (regla, comprobar) => {
 
 const permitido = JSON.parse(leer(raiz, 'permitido.json'));
 const modulos = await modulosDeDist();
-revisar(1, () => sinImportaciones(modulos));
-revisar(2, () => sinDireccionesExternas(textosPublicables(), permitido));
-revisar(3, sinRedNiAlmacenamiento);
-revisar(4, () => sinDependenciasNuevas(permitido));
-revisar(4, () => politicaIntacta(permitido));
-revisar(5, soloElProducto);
-revisar(5, listaDelServiceWorker);
-revisar(6, () => sinRutasLocales(modulos));
+// Las que esperan a cargo o a rustc van primero, para que corran mientras se revisa lo demás.
+await Promise.all([
+  revisar(4, () => sinDependenciasNuevas(permitido)),
+  revisar(6, () => sinRutasLocales(modulos)),
+  revisar(1, () => sinImportaciones(modulos)),
+  revisar(2, () => sinDireccionesExternas(textosPublicables(), permitido)),
+  revisar(3, sinRedNiAlmacenamiento),
+  revisar(4, () => politicaIntacta(permitido)),
+  revisar(5, soloElProducto),
+  revisar(5, listaDelServiceWorker),
+]);
 
-for (const falla of fallas) console.error(`verificar: ${falla}`);
+for (const falla of fallas.sort()) console.error(`verificar: ${falla}`);
 if (fallas.length) process.exitCode = 1;
 else console.log('verificar: todo en orden');
