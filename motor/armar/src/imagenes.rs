@@ -222,8 +222,8 @@ fn orientacion_exif(tiff: &[u8]) -> Option<u16> {
     dos(entrada, 8).filter(|valor| (1..=8).contains(valor))
 }
 
-/// El perfil de color, juntando en orden sus partes. `None` si faltan partes o si no es de tantos
-/// colores como la imagen, porque un `ICCBased` así quedaría mal formado.
+/// El perfil de color, juntando en orden sus partes. `None` si faltan partes, si no es un perfil del
+/// largo que él mismo dice o si no es de tantos colores como la imagen.
 fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
     let mut partes: Vec<&[u8]> = datos_de(segmentos, APP2, FIRMA_DE_PERFIL).collect();
     partes.sort_by_key(|parte| parte.first().copied());
@@ -232,7 +232,10 @@ fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
     for (numero, parte) in (1..=total).zip(partes) {
         perfil.extend_from_slice(parte.strip_prefix(&[numero, total])?);
     }
-    (perfil.get(16..20)? == nombres_del_color(colores).1).then_some(perfil)
+    let entero = u32::from_be_bytes(*perfil.first_chunk()?) as usize == perfil.len();
+    let de_sus_colores = perfil.get(16..20)? == nombres_del_color(colores).1;
+    let es_perfil = perfil.get(36..40)? == b"acsp";
+    (entero && de_sus_colores && es_perfil).then_some(perfil)
 }
 
 #[cfg(test)]
@@ -321,7 +324,9 @@ mod pruebas {
 
     fn perfil(espacio: &[u8; 4]) -> Vec<u8> {
         let mut bytes: Vec<u8> = (0..=255).collect();
+        bytes[..4].copy_from_slice(&256_u32.to_be_bytes());
         bytes[16..20].copy_from_slice(espacio);
+        bytes[36..40].copy_from_slice(b"acsp");
         bytes
     }
 
@@ -554,8 +559,10 @@ mod pruebas {
     }
 
     #[test]
-    fn un_perfil_incompleto_o_de_otros_colores_no_se_usa() {
+    fn un_perfil_mal_formado_o_de_otros_colores_no_se_usa() {
         let rgb = perfil(b"RGB ");
+        let mut sin_firma = rgb.clone();
+        sin_firma[36..40].copy_from_slice(b"otra");
         let casos = [
             (3, vec![parte_de_perfil(1, 2, &rgb)]),
             (
@@ -564,6 +571,15 @@ mod pruebas {
             ),
             (3, vec![parte_de_perfil(1, 1, &rgb[..10])]),
             (1, vec![parte_de_perfil(1, 1, &rgb)]),
+            (
+                3,
+                vec![parte_de_perfil(
+                    1,
+                    1,
+                    &[&rgb, b"SECRETO".as_slice()].concat(),
+                )],
+            ),
+            (3, vec![parte_de_perfil(1, 1, &sin_firma)]),
         ];
         for (colores, partes) in casos {
             let documento = desde_jpg(&jpg(colores, &partes)).unwrap();
