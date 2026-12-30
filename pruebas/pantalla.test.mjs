@@ -1108,6 +1108,277 @@ test('28. vaciar suelta todo lo que salió de los archivos y no corta la descarg
   assert.deepEqual(await pagina.evaluar(RASTROS), []);
 });
 
+// Lo primero que se ve: las once herramientas, en su orden.
+const HERRAMIENTAS = {
+  Fusionar: 'fusionar',
+  Dividir: 'dividir',
+  'Quitar hojas': 'quitar',
+  'Extraer hojas': 'extraer',
+  Ordenar: 'mover',
+  Girar: 'girar-der',
+  'Imagen a PDF': 'imagen-a-pdf',
+  'PDF a imagen': 'pdf-a-imagen',
+  Numerar: 'numerar',
+  'Marca de agua': 'marca-de-agua',
+  Leer: 'ver',
+};
+const herramienta = (nombre) => `.utiles [data-accion="${HERRAMIENTAS[nombre]}"]`;
+const A_LA_VISTA = `(nodo) => {
+  const { top, bottom, left, right } = nodo.getBoundingClientRect();
+  return nodo.checkVisibility() && top >= 0 && left >= 0 && right <= innerWidth && bottom <= innerHeight;
+}`;
+
+test('29. el encabezado y las once herramientas se ven sin desplazar y ninguna acción se repite', async () => {
+  const pagina = await abrir();
+  assert.equal(await pagina.evaluar('document.title'), 'PDF Paisa');
+  assert.deepEqual(
+    await pagina.evaluar(`[...document.querySelectorAll('.noes li')].map((no) => no.textContent)`),
+    ['No spyware', 'No cookies', 'No terceros'],
+  );
+  assert.deepEqual(
+    await pagina.evaluar(`(({ textContent, href, target, rel }) => [textContent, href, target, rel])(document.querySelector('.github'))`),
+    ['GitHub', 'https://github.com/ThaiRax84/pdfpaisa', '_blank', 'noopener noreferrer'],
+  );
+  const vistas = () =>
+    pagina.evaluar(`[...document.querySelectorAll('.utiles button')].filter(${A_LA_VISTA}).map((boton) => boton.textContent)`);
+  const repetidas = () =>
+    pagina.evaluar(`[...document.querySelectorAll('[data-accion]')]
+      .filter((boton) => boton.checkVisibility() && !boton.closest('.ceja'))
+      .map((boton) => boton.dataset.accion)
+      .filter((accion, i, todas) => todas.indexOf(accion) !== i)`);
+  const sueltas = () => pagina.evaluar(`document.documentElement.scrollWidth <= innerWidth`);
+  const tamanos = [[1440, 900], [1024, 768], [390, 844], [360, 740]];
+  for (const [ancho, alto] of tamanos) {
+    await medidaDe(pagina, ancho, alto);
+    assert.deepEqual(await vistas(), Object.keys(HERRAMIENTAS), `vacía, ${ancho}`);
+    assert.deepEqual(await repetidas(), [], `vacía, ${ancho}`);
+    assert.ok(await sueltas(), `vacía, ${ancho}`);
+    assert.ok(await pagina.evaluar(`(${A_LA_VISTA})(document.querySelector('.hoja-entrada .fuerte'))`), `${ancho}`);
+  }
+  const medidas = Array.from({ length: 12 }, () => [612, 792]);
+  await elegirArchivos(pagina, [archivo('Doce.pdf', pdfDePaginas(medidas))], 12);
+  await clic(pagina, hoja(1));
+  for (const [ancho, alto] of tamanos) {
+    await medidaDe(pagina, ancho, alto);
+    assert.deepEqual(await vistas(), Object.keys(HERRAMIENTAS), `con hojas, ${ancho}`);
+    assert.deepEqual(await repetidas(), [], `con hojas, ${ancho}`);
+    assert.ok(await sueltas(), `con hojas, ${ancho}`);
+  }
+  // En el celular siguen a la vista al bajar, y todo botón se alcanza con el dedo.
+  await medidaDe(pagina, 390, 844);
+  await pagina.evaluar('scrollTo(0, 900)');
+  assert.deepEqual(await vistas(), Object.keys(HERRAMIENTAS));
+  const chicos = `[...document.querySelectorAll('button, .github, .renglon, .opcion, .prende')]
+    .filter((nodo) => nodo.checkVisibility())
+    .map((nodo) => [nodo.textContent.trim() || nodo.ariaLabel, nodo.offsetWidth, nodo.offsetHeight])
+    .filter(([, ancho, alto]) => ancho < 44 || alto < 44)`;
+  assert.deepEqual(await pagina.evaluar(chicos), []);
+  await clic(pagina, '.b-panel');
+  assert.deepEqual(await pagina.evaluar(chicos), []);
+});
+
+const SOLO_PDF = 'application/pdf';
+const SOLO_IMAGENES = 'image/png,image/jpeg';
+const TRES_HOJAS = [[300, 400], [310, 400], [320, 400]];
+
+// Toca la herramienta y contesta la ventana de archivos, que Chrome no enseña. Devuelve lo que acepta.
+async function contestar(pagina, selector, rutas) {
+  await pagina.enviar('Page.setInterceptFileChooserDialog', { enabled: true });
+  const abierta = once(chrome.eventos, 'Page.fileChooserOpened');
+  await clic(pagina, selector);
+  const [{ backendNodeId }] = await abierta;
+  const acepta = await pagina.evaluar(`document.querySelector('#selector').accept`);
+  await pagina.enviar('DOM.setFileInputFiles', { backendNodeId, files: rutas });
+  return acepta;
+}
+
+// Lo que cambia una herramienta. `dicho` es el último aviso.
+const COMO_QUEDO = `(() => {
+  const elegido = (nombre) => document.querySelector('[name="' + nombre + '"]:checked').value;
+  const hojas = [...document.querySelectorAll('.hoja')];
+  return {
+    hojas: hojas.length,
+    giradas: hojas.flatMap((hoja, i) => (hoja.ariaLabel.includes('girada') ? [i + 1] : [])),
+    modo: elegido('modo'),
+    formato: elegido('formato'),
+    sellos: ['detalle-numerar', 'detalle-marcar'].filter((id) => !document.getElementById(id).hidden),
+    dialogo: document.querySelector('dialog[open]')?.id ?? '',
+    dicho: document.querySelector('#dicho').textContent,
+  };
+})()`;
+const RECIEN = {
+  hojas: 3, giradas: [], modo: 'todo', formato: 'pdf', sellos: [], dialogo: '', dicho: 'Se agregaron 3 hojas.',
+};
+const SE_DIJO = hasta(`document.querySelector('#dicho').textContent`);
+const conCursor = (pagina) =>
+  pagina.evaluar(`(({ id, value, selectionStart: a, selectionEnd: b }) =>
+    [id, a === null || a === undefined ? '' : value.slice(a, b)])(document.activeElement)`);
+
+test('30. con la mesa vacía cada herramienta pide su archivo y al cargarlo hace lo suyo', async () => {
+  const pagina = await abrir();
+  const pdf = archivo('Tres.pdf', pdfDePaginas(TRES_HOJAS));
+  const casos = [
+    ['Fusionar', {}],
+    ['Dividir', { modo: 'cada' }, 'cada'],
+    ['Quitar hojas', { dicho: 'Elige las hojas que quieres quitar.' }],
+    ['Extraer hojas', { dicho: 'Elige las hojas que quieres extraer.' }],
+    ['Ordenar', { dicho: 'Arrastra las hojas a su lugar.' }],
+    ['Girar', { dicho: 'Elige las hojas que quieres girar.' }],
+    ['PDF a imagen', { formato: 'jpg' }],
+    ['Numerar', { sellos: ['detalle-numerar'] }, 'con-numero'],
+    ['Marca de agua', { sellos: ['detalle-marcar'] }, 'marca-texto'],
+    ['Leer', { dialogo: 'd-ver' }],
+  ];
+  for (const [nombre, cambia, foco] of casos) {
+    assert.equal(await contestar(pagina, herramienta(nombre), [pdf]), SOLO_PDF, nombre);
+    await pagina.evaluar(CON_HOJAS(3));
+    await pagina.evaluar(SE_DIJO);
+    assert.deepEqual(await pagina.evaluar(COMO_QUEDO), { ...RECIEN, ...cambia }, nombre);
+    if (foco) assert.equal((await conCursor(pagina))[0], foco, nombre);
+    if (nombre === 'Leer') await clic(pagina, '#d-ver [data-cierra]');
+    await clic(pagina, '.generales [data-accion="vaciar"]');
+    await clic(pagina, '[data-accion="vaciar-ya"]');
+  }
+  const fotos = [archivo('Foto.png', png(120, 80)), archivo('Otra.png', png(80, 120))];
+  assert.equal(await contestar(pagina, herramienta('Imagen a PDF'), fotos), SOLO_IMAGENES);
+  await pagina.evaluar(CON_HOJAS(2));
+  await pagina.evaluar(SE_DIJO);
+  assert.deepEqual(await pagina.evaluar(COMO_QUEDO), { ...RECIEN, hojas: 2, dicho: 'Se agregaron 2 hojas.' });
+  const { bytes } = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(hojasDe(bytes).length, 2);
+  assert.deepEqual(pagina.errores, []);
+});
+
+test('31. con hojas en la mesa cada herramienta hace lo suyo', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas(TRES_HOJAS))], 3);
+  const usar = async (nombre) => {
+    await clic(pagina, herramienta(nombre));
+    return pagina.evaluar(COMO_QUEDO);
+  };
+  let va = RECIEN;
+  const queda = async (nombre, cambia) => {
+    va = { ...va, ...cambia };
+    assert.deepEqual(await usar(nombre), va, nombre);
+  };
+
+  // Sin elegidas.
+  await queda('Quitar hojas', { dicho: 'Elige las hojas que quieres quitar.' });
+  await queda('Extraer hojas', { dicho: 'Elige las hojas que quieres extraer.' });
+  await queda('Ordenar', { dicho: 'Arrastra las hojas a su lugar.' });
+  await queda('Girar', { giradas: [1, 2, 3], dicho: 'Se giraron 3 hojas.' });
+  await clic(pagina, '[data-accion="deshacer"]');
+  await queda('Leer', { giradas: [], dialogo: 'd-ver', dicho: 'Cambio deshecho.' });
+  assert.match(await pagina.evaluar(`document.querySelector('#ver-titulo').textContent`), /^Hoja 1 de 3/);
+  await clic(pagina, '#d-ver [data-cierra]');
+
+  // Con la segunda elegida.
+  await clic(pagina, hoja(2));
+  await queda('Girar', { dialogo: '', giradas: [2], dicho: 'Se giró 1 hoja.' });
+  await queda('Leer', { dialogo: 'd-ver' });
+  assert.match(await pagina.evaluar(`document.querySelector('#ver-titulo').textContent`), /^Hoja 2 de 3/);
+  await clic(pagina, '#d-ver [data-cierra]');
+  await queda('Ordenar', { dialogo: 'd-mover' });
+  await clic(pagina, '#d-mover [data-cierra]');
+  await queda('Extraer hojas', { dialogo: '', modo: 'elegidas', dicho: 'Solo se descarga la hoja elegida.' });
+  await queda('Quitar hojas', { hojas: 2, giradas: [], dicho: 'Se quitó 1 hoja. Puedes deshacerlo.' });
+  await clic(pagina, '[data-accion="deshacer"]');
+
+  // Las del panel. Dividir vuelve a PDF: una imagen no se reparte cada tantas hojas.
+  await queda('PDF a imagen', { hojas: 3, giradas: [2], formato: 'jpg', dicho: 'Cambio deshecho.' });
+  await queda('Dividir', { formato: 'pdf', modo: 'cada' });
+  assert.deepEqual((await conCursor(pagina))[0], 'cada');
+  await tecla(pagina, 'Delete');
+  await pagina.enviar('Input.insertText', { text: '1' });
+  assert.equal(await pagina.evaluar(`document.querySelector('#descargar').textContent`), 'Descargar 3 PDF en un ZIP');
+  await queda('Numerar', { sellos: ['detalle-numerar'] });
+  await queda('Marca de agua', { sellos: ['detalle-numerar', 'detalle-marcar'] });
+  assert.deepEqual(await conCursor(pagina), ['marca-texto', 'COPIA']);
+  // Otra vez no las apaga.
+  await queda('Numerar', {});
+  await queda('Marca de agua', {});
+
+  // Fusionar junta lo que estaba cortado; agregar una imagen no toca los cortes.
+  await escribir(pagina, '#rangos', '1-2, 3');
+  assert.equal(await contestar(pagina, herramienta('Imagen a PDF'), [archivo('Foto.png', png(120, 80))]), SOLO_IMAGENES);
+  await pagina.evaluar(CON_HOJAS(4));
+  assert.equal((await pagina.evaluar(COMO_QUEDO)).modo, 'rangos');
+  const uno = archivo('Uno.pdf', pdfDePaginas([[330, 400]]));
+  assert.equal(await contestar(pagina, herramienta('Fusionar'), [uno]), SOLO_PDF);
+  await pagina.evaluar(CON_HOJAS(5));
+  await pagina.evaluar(hasta(`document.querySelector('[value="todo"]').checked`));
+  assert.equal(await pagina.evaluar(`document.querySelector('#descargar').textContent`), 'Descargar PDF de 5 hojas');
+  assert.deepEqual(pagina.errores, []);
+});
+
+test('32. cancelar o un archivo que falla no dejan una herramienta pendiente', async () => {
+  const pagina = await abrir();
+  const cancelar = async (nombre) => {
+    await pagina.enviar('Page.setInterceptFileChooserDialog', { enabled: true, cancel: true });
+    await pagina.evaluar(`document.querySelector('#selector').addEventListener('cancel', () => (window.cancelado = true), { once: true })`);
+    await clic(pagina, herramienta(nombre));
+    await pagina.evaluar(`new Promise((listo) => {
+      const mirar = () => (window.cancelado ? listo(delete window.cancelado) : setTimeout(mirar, 20));
+      mirar();
+    })`);
+  };
+  const tres = archivo('Tres.pdf', pdfDePaginas(TRES_HOJAS));
+  await cancelar('Dividir');
+  await elegirArchivos(pagina, [tres], 3);
+  await pagina.evaluar(SE_DIJO);
+  assert.deepEqual(await pagina.evaluar(COMO_QUEDO), RECIEN);
+
+  // Con la mesa cortada, cancelar «Fusionar» no la junta.
+  await escribir(pagina, '#rangos', '1-2, 3');
+  await cancelar('Fusionar');
+  await elegirArchivos(pagina, [archivo('Uno.pdf', pdfDePaginas([[330, 400]]))], 4);
+  assert.equal((await pagina.evaluar(COMO_QUEDO)).modo, 'rangos');
+  await contestar(pagina, herramienta('Fusionar'), [archivo('Roto.pdf', Buffer.from('%PDF-roto'))]);
+  await pagina.evaluar(hasta(`document.querySelector('.nota.mal')`));
+  assert.equal((await pagina.evaluar(COMO_QUEDO)).modo, 'rangos');
+
+  await clic(pagina, '.generales [data-accion="vaciar"]');
+  await clic(pagina, '[data-accion="vaciar-ya"]');
+  await contestar(pagina, herramienta('Numerar'), [archivo('Roto.pdf', Buffer.from('%PDF-roto'))]);
+  await pagina.evaluar(hasta(`document.querySelector('.nota.mal') && !document.querySelector('.ceja')`));
+  await elegirArchivos(pagina, [tres], 3);
+  await pagina.evaluar(SE_DIJO);
+  assert.deepEqual(await pagina.evaluar(COMO_QUEDO), RECIEN);
+});
+
+test('33. en el celular, las herramientas del panel lo abren', async () => {
+  const pagina = await abrir();
+  await medidaDe(pagina, 390, 844);
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas(TRES_HOJAS))], 3);
+  await clic(pagina, hoja(1));
+  const abierto = () => pagina.evaluar(`document.body.classList.contains('con-panel')`);
+  const enElPanel = ['Dividir', 'Extraer hojas', 'PDF a imagen', 'Numerar', 'Marca de agua'];
+  for (const nombre of enElPanel) {
+    await clic(pagina, herramienta(nombre));
+    assert.equal(await abierto(), true, nombre);
+    const enfocado = `(${A_LA_VISTA})(document.activeElement.closest('.renglon, .opcion, .prende') ?? document.activeElement)`;
+    assert.equal(await pagina.evaluar(enfocado), true, nombre);
+    await clic(pagina, '.cerrar-panel');
+  }
+  await clic(pagina, herramienta('Girar'));
+  assert.equal(await abierto(), false);
+  assert.deepEqual(pagina.errores, []);
+});
+
+test('34. mientras se arma la descarga, las herramientas que cambian sus opciones se apagan', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR });
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas(TRES_HOJAS))], 3);
+  await pagina.evaluar(MINIATURAS(3));
+  const apagadas = () =>
+    pagina.evaluar(`[...document.querySelectorAll('.utiles button:disabled')].map((boton) => boton.textContent)`);
+  await pagina.evaluar(`window.retener = 'exportar'`);
+  await clic(pagina, '#descargar');
+  await pagina.evaluar(PIDIO('exportar'));
+  assert.deepEqual(await apagadas(), ['Dividir', 'Extraer hojas', 'PDF a imagen', 'Numerar', 'Marca de agua']);
+  await clic(pagina, '[data-accion="cancelar-armado"]');
+  assert.deepEqual(await apagadas(), []);
+});
+
 test('8. nada se pidió a otro sitio y no quedan cookies ni almacenamiento', async () => {
   const pagina = await abrir();
   const ajenos = pedidos.filter(

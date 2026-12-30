@@ -117,6 +117,7 @@ export function crearAvisos() {
   function sinSoporte() {
     if (document.body.classList.contains('sin-soporte')) return;
     document.body.classList.add('sin-soporte');
+    for (const boton of document.querySelectorAll('.utiles button')) boton.disabled = true;
     notas.replaceChildren();
     nota({
       titulo: 'Este navegador no puede abrir PDF Paisa',

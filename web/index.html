@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src blob: data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PDF Paisa: une, corta y ordena PDF sin subirlos</title>
-<meta name="description" content="Trabaja con tus PDF en tu navegador. Los archivos no salen de tu equipo.">
-<meta name="theme-color" content="#0d4436">
+<title>PDF Paisa</title>
+<meta name="description" content="Herramientas para PDF. No spyware, no cookies, no terceros.">
+<meta name="theme-color" content="#f4df2b">
 <link rel="stylesheet" href="mesa.css">
 <script type="module" src="app.mjs"></script>
 </head>
@@ -14,34 +14,54 @@
 
 <svg class="iconos" aria-hidden="true" focusable="false">
   <symbol id="i-izq" viewBox="0 0 20 20"><path d="M4 3v5h5M4.6 8A6.5 6.5 0 1 1 4 13"/></symbol>
-  <symbol id="i-der" viewBox="0 0 20 20"><path d="M16 3v5h-5M15.4 8A6.5 6.5 0 1 0 16 13"/></symbol>
   <symbol id="i-antes" viewBox="0 0 20 20"><path d="M17 10H4M9 5l-5 5 5 5"/></symbol>
   <symbol id="i-despues" viewBox="0 0 20 20"><path d="M3 10h13M11 5l5 5-5 5"/></symbol>
-  <symbol id="i-lugar" viewBox="0 0 20 20"><path d="M3 4h4v12H3zM13 4h4v12h-4zM10 2v16"/></symbol>
   <symbol id="i-cortar" viewBox="0 0 20 20"><path d="M6.8 6.6 17.5 15M6.8 13.4 17.5 5"/><circle cx="4.8" cy="5" r="2.5"/><circle cx="4.8" cy="15" r="2.5"/></symbol>
-  <symbol id="i-extraer" viewBox="0 0 20 20"><path d="M11 3H4v14h12V8M10 10l7-7M12 3h5v5"/></symbol>
-  <symbol id="i-ver" viewBox="0 0 20 20"><path d="M3 8V3h5M12 3h5v5M17 12v5h-5M8 17H3v-5"/></symbol>
   <symbol id="i-quitar" viewBox="0 0 20 20"><path d="M4 4l12 12M16 4 4 16"/></symbol>
   <symbol id="i-todas" viewBox="0 0 20 20"><path d="M3 3h14v14H3zM6 10l3 3 5-6"/></symbol>
   <symbol id="i-ninguna" viewBox="0 0 20 20"><path d="M3 3h14v14H3z"/></symbol>
   <symbol id="i-agregar" viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></symbol>
   <symbol id="i-deshacer" viewBox="0 0 20 20"><path d="M7 4 3 8l4 4M3 8h9a5 5 0 0 1 0 9H8"/></symbol>
   <symbol id="i-rehacer" viewBox="0 0 20 20"><path d="m13 4 4 4-4 4M17 8H8a5 5 0 0 0 0 9h4"/></symbol>
+  <symbol id="i-vaciar" viewBox="0 0 20 20"><path d="M3 5.5h14M7.5 5.5V3h5v2.5M5 5.5 6 17h8l1-11.5M8.5 9v4.5M11.5 9v4.5"/></symbol>
   <symbol id="i-bajar" viewBox="0 0 20 20"><path d="M10 2v11M5 8.5l5 5 5-5M3 17.5h14"/></symbol>
+  <symbol id="h-fusionar" viewBox="0 0 32 32"><path class="verde" d="M4 3h15v20H4z"/><path d="M13 9h15v20H13z"/><path class="linea" d="M20.5 14v10M15.5 19h10"/></symbol>
+  <symbol id="h-dividir" viewBox="0 0 32 32"><path d="M6 3h18v9H6z"/><path class="verde" d="M8 20h18v9H8z"/><path class="linea corte" d="M2 16h28"/></symbol>
+  <symbol id="h-quitar" viewBox="0 0 32 32"><path d="M5 3h17v22H5z"/><path class="linea" d="M9 8h9M9 12h6"/><path class="amarillo" d="M16 16h13v13H16z"/><path class="linea" d="m19.5 19.5 6 6M25.5 19.5l-6 6"/></symbol>
+  <symbol id="h-extraer" viewBox="0 0 32 32"><path class="verde" d="M3 12h18v17H3z"/><path d="M11 3h17v19H11z"/><path class="linea" d="m15.5 16.5 8-8M17.5 8h6.5v6.5"/></symbol>
+  <symbol id="h-ordenar" viewBox="0 0 32 32"><path d="M3 13h11v16H3z"/><path class="verde" d="M18 13h11v16H18z"/><path class="linea" d="M8.5 9C10 2 21 2 23.5 8M24.5 3v6h-6"/></symbol>
+  <symbol id="h-girar" viewBox="0 0 32 32"><path d="m11.5 11.5 14 3.5-4 15-14-3.5z"/><path class="linea" d="M4 16C3 8 9 3 16 3c4 0 7 2 9 5M26 2.5V9h-6.5"/></symbol>
+  <symbol id="h-imagen-a-pdf" viewBox="0 0 32 32"><path class="amarillo" d="M2 3h17v14H2z"/><path class="verde" d="m2 15 5-6 4 4 2.5-2L19 15.5V17H2z"/><path d="M18 11h12v18H18z"/><path class="linea" d="M22 17h4M22 21h4M6 21v5h7M10.5 23l3 3-3 3"/></symbol>
+  <symbol id="h-pdf-a-imagen" viewBox="0 0 32 32"><path d="M2 3h12v18H2z"/><path class="linea" d="M6 9h4M6 13h4M18 6h7v5M22 8.5l3 3 3-3"/><path class="amarillo" d="M12 15h18v14H12z"/><path class="verde" d="m12 27 5-6 4 4 3-2.5 6 5V29H12z"/></symbol>
+  <symbol id="h-numerar" viewBox="0 0 32 32"><path d="M6 3h20v26H6z"/><path class="linea" d="M10.5 8.5h11"/><path class="amarillo" d="M10 13h12v16H10z"/><path class="linea" d="m13.5 18.5 3-2V25M13.5 25h6"/></symbol>
+  <symbol id="h-marca" viewBox="0 0 32 32"><path d="M6 3h20v26H6z"/><path class="linea" d="M10 8h7M15 25h7"/><path class="verde" d="M2.5 20.5 26 5.5l4 6L6.5 26.5z"/></symbol>
+  <symbol id="h-leer" viewBox="0 0 32 32"><path d="M16 8C12 5 7 4.5 2.5 5.5v20C7 24.5 12 25 16 28z"/><path class="amarillo" d="M16 8c4-3 9-3.5 13.5-2.5v20C25 24.5 20 25 16 28z"/><path class="linea" d="M6.5 11c2-.2 3.8.2 5.5 1M6.5 16c2-.2 3.8.2 5.5 1M20 12c1.7-.8 3.5-1.2 5.5-1M20 17c1.7-.8 3.5-1.2 5.5-1"/></symbol>
 </svg>
 
-<header class="aviso">
+<header class="encabezado">
   <h1 class="nombre">PDF Paisa</h1>
-  <p class="promesa">
-    <strong>Tus PDF no salen de tu equipo.</strong>
-    <span>Sin spyware, sin cuentas, sin cookies, sin anuncios. No leemos, no mandamos y no guardamos tus archivos. Compruébalo: apaga el internet y sigue funcionando.</span>
-  </p>
-  <div class="letra-chica">
-    <p id="sin-red" role="status"></p>
-    <p>Al abrir la página, el hospedaje recibe tu IP y los datos de tu navegador, como en cualquier sitio. Tus archivos, nunca.</p>
-    <p><a href="https://github.com/ThaiRax84/pdfpaisa" target="_blank" rel="noopener noreferrer">Código abierto en GitHub: manda un cambio</a></p>
-  </div>
+  <ul class="noes">
+    <li>No spyware</li>
+    <li>No cookies</li>
+    <li>No terceros</li>
+  </ul>
+  <a class="github" href="https://github.com/ThaiRax84/pdfpaisa" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg>GitHub</a>
+  <p class="oculto" id="sin-red" role="status"></p>
 </header>
+
+<section class="utiles" id="utiles" aria-label="Herramientas">
+  <button type="button" data-accion="fusionar"><svg aria-hidden="true"><use href="#h-fusionar"/></svg><span>Fusionar</span></button>
+  <button type="button" data-accion="dividir" data-opcion><svg aria-hidden="true"><use href="#h-dividir"/></svg><span>Dividir</span></button>
+  <button type="button" data-accion="quitar"><svg aria-hidden="true"><use href="#h-quitar"/></svg><span>Quitar hojas</span></button>
+  <button type="button" data-accion="extraer" data-opcion><svg aria-hidden="true"><use href="#h-extraer"/></svg><span>Extraer hojas</span></button>
+  <button type="button" data-accion="mover"><svg aria-hidden="true"><use href="#h-ordenar"/></svg><span>Ordenar</span></button>
+  <button type="button" data-accion="girar-der"><svg aria-hidden="true"><use href="#h-girar"/></svg><span>Girar</span></button>
+  <button type="button" data-accion="imagen-a-pdf"><svg aria-hidden="true"><use href="#h-imagen-a-pdf"/></svg><span>Imagen a PDF</span></button>
+  <button type="button" data-accion="pdf-a-imagen" data-opcion><svg aria-hidden="true"><use href="#h-pdf-a-imagen"/></svg><span>PDF a imagen</span></button>
+  <button type="button" data-accion="numerar" data-opcion><svg aria-hidden="true"><use href="#h-numerar"/></svg><span>Numerar</span></button>
+  <button type="button" data-accion="marca-de-agua" data-opcion><svg aria-hidden="true"><use href="#h-marca"/></svg><span>Marca de agua</span></button>
+  <button type="button" data-accion="ver"><svg aria-hidden="true"><use href="#h-leer"/></svg><span>Leer</span></button>
+</section>
 
 <main class="taller">
   <section class="mesa" id="tablero" aria-label="Mesa de trabajo">
@@ -50,10 +70,10 @@
       <div class="archivos">
         <ul class="cejas" id="cejas" aria-label="Archivos en la mesa"></ul>
         <div class="generales">
-          <button type="button" data-accion="agregar"><svg><use href="#i-agregar"/></svg><span>Agregar</span></button>
-          <button type="button" data-accion="deshacer" aria-label="Deshacer" title="Deshacer (Ctrl+Z)"><svg><use href="#i-deshacer"/></svg><span>Deshacer</span></button>
-          <button type="button" data-accion="rehacer" aria-label="Rehacer" title="Rehacer (Ctrl+Y)"><svg><use href="#i-rehacer"/></svg><span>Rehacer</span></button>
-          <button type="button" data-accion="vaciar"><span>Vaciar</span></button>
+          <button type="button" data-accion="agregar" aria-label="Agregar" title="Agregar"><svg><use href="#i-agregar"/></svg><span>Agregar</span></button>
+          <button type="button" data-accion="deshacer" aria-label="Deshacer" title="Deshacer (Ctrl+Z)"><svg><use href="#i-deshacer"/></svg></button>
+          <button type="button" data-accion="rehacer" aria-label="Rehacer" title="Rehacer (Ctrl+Y)"><svg><use href="#i-rehacer"/></svg></button>
+          <button type="button" data-accion="vaciar" aria-label="Vaciar" title="Vaciar"><svg><use href="#i-vaciar"/></svg><span>Vaciar</span></button>
         </div>
       </div>
 
@@ -61,17 +81,10 @@
         <p class="cuenta" id="cuenta" role="status"></p>
         <button type="button" class="b-todas" data-accion="todas"><svg class="solo-cel"><use href="#i-todas"/></svg><span>Todas</span></button>
         <button type="button" class="b-ninguna" data-accion="ninguna" data-pide><svg class="solo-cel"><use href="#i-ninguna"/></svg><span>Ninguna</span></button>
-        <span class="grupo" aria-hidden="true">Girar</span>
-        <button type="button" class="de-hoja icono" data-accion="girar-izq" data-pide aria-label="Girar a la izquierda" title="Girar a la izquierda (Mayús+R)"><svg><use href="#i-izq"/></svg><span>Izquierda</span></button>
-        <button type="button" class="de-hoja icono" data-accion="girar-der" data-pide aria-label="Girar a la derecha" title="Girar a la derecha (R)"><svg><use href="#i-der"/></svg><span>Derecha</span></button>
-        <span class="grupo" aria-hidden="true">Mover</span>
-        <button type="button" class="de-hoja icono" data-accion="antes" data-pide aria-label="Mover un lugar antes" title="Un lugar antes (Ctrl+←)"><svg><use href="#i-antes"/></svg><span>Antes</span></button>
-        <button type="button" class="de-hoja icono" data-accion="despues" data-pide aria-label="Mover un lugar después" title="Un lugar después (Ctrl+→)"><svg><use href="#i-despues"/></svg><span>Después</span></button>
-        <button type="button" class="de-hoja icono" data-accion="mover" data-pide aria-label="Mover a un lugar exacto" title="Mover a un lugar exacto (M)"><svg><use href="#i-lugar"/></svg><span>Mover a</span></button>
+        <button type="button" class="de-hoja" data-accion="girar-izq" data-pide aria-label="Girar a la izquierda" title="Girar a la izquierda (Mayús+R)"><svg><use href="#i-izq"/></svg><span>Izquierda</span></button>
+        <button type="button" class="de-hoja" data-accion="antes" data-pide aria-label="Mover un lugar antes" title="Un lugar antes (Ctrl+←)"><svg><use href="#i-antes"/></svg><span>Antes</span></button>
+        <button type="button" class="de-hoja" data-accion="despues" data-pide aria-label="Mover un lugar después" title="Un lugar después (Ctrl+→)"><svg><use href="#i-despues"/></svg><span>Después</span></button>
         <button type="button" class="de-hoja" data-accion="cortar" data-pide title="Cortar después de la última elegida (C)"><svg><use href="#i-cortar"/></svg><span>Cortar</span></button>
-        <button type="button" class="b-ver" data-accion="ver" data-pide title="Ver en grande (Entrar)"><svg><use href="#i-ver"/></svg><span>Ver</span></button>
-        <button type="button" class="b-extraer" data-accion="extraer" data-pide title="Descargar solo las elegidas"><svg><use href="#i-extraer"/></svg><span>Extraer</span></button>
-        <button type="button" class="b-quitar" data-accion="quitar" data-pide title="Quitar de la mesa (Supr)"><svg><use href="#i-quitar"/></svg><span>Quitar</span></button>
         <button type="button" class="b-teclas" data-accion="teclas">Teclado</button>
         <button type="button" class="b-panel" data-accion="panel" aria-expanded="false" aria-controls="panel"><svg><use href="#i-bajar"/></svg><span>Descargar</span></button>
       </div>
@@ -82,21 +95,16 @@
 
       <div class="entrada" id="entrada">
         <div class="hoja-entrada">
-          <p class="orden"><span class="con-raton">Suelta aquí tus PDF e imágenes</span><span class="con-dedo">Elige tus PDF e imágenes</span></p>
-          <button type="button" class="fuerte" data-accion="agregar">Elegir archivos</button>
+          <button type="button" class="fuerte" data-accion="agregar">Abrir PDF</button>
           <button type="button" class="simple" id="regresar" data-accion="deshacer" hidden>Regresar las hojas</button>
-          <p class="que-acepta">PDF, JPG y PNG. Puedes elegir varios a la vez.</p>
-          <p class="para-que">Cada hoja queda sobre la mesa. Ahí las unes, quitas, giras, reordenas y cortas en varios PDF. Al descargar puedes numerarlas, ponerles marca de agua o sacarlas como imagen.</p>
         </div>
-        <i class="sitio"></i><i class="sitio"></i><i class="sitio"></i><i class="sitio"></i><i class="sitio"></i><i class="sitio"></i>
-        <i class="sitio"></i><i class="sitio"></i><i class="sitio"></i><i class="sitio"></i><i class="sitio"></i><i class="sitio"></i>
       </div>
 
       <ol class="hojas" id="hojas" role="listbox" aria-multiselectable="true" aria-label="Hojas en la mesa"></ol>
     </div>
 
     <p class="dicho" id="dicho" role="status"></p>
-    <p class="suelta" id="suelta" aria-hidden="true">Suelta para agregar a la mesa</p>
+    <p class="suelta" id="suelta" aria-hidden="true">Suéltalos aquí</p>
   </section>
 
   <aside class="panel" id="panel" aria-label="Descargar">
@@ -112,11 +120,10 @@
             <label class="renglon solo-pdf"><input type="radio" name="modo" value="una"><span>Un PDF por hoja</span></label>
             <div class="renglon con-campo solo-pdf"><label><input type="radio" name="modo" value="cada"><span>Un PDF cada</span></label><input type="number" id="cada" value="2" aria-label="Hojas por PDF" aria-describedby="error-cada"><span>hojas</span></div>
             <p class="error" id="error-cada" aria-live="polite"></p>
-            <div class="renglon con-campo ancho"><label><input type="radio" name="modo" value="rangos"><span>Por rangos</span></label><input type="text" id="rangos" placeholder="1-3, 5, 8-" aria-label="Rangos de hojas" aria-describedby="error-rangos ayuda-rangos" spellcheck="false"></div>
+            <div class="renglon con-campo ancho"><label><input type="radio" name="modo" value="rangos"><span>Por rangos</span></label><input type="text" id="rangos" placeholder="1-3, 5, 8-" aria-label="Rangos de hojas" aria-describedby="error-rangos" spellcheck="false"></div>
           </div>
           <p class="error" id="error-elegidas" aria-live="polite"></p>
           <p class="error" id="error-rangos" aria-live="polite"></p>
-          <p class="ayuda" id="ayuda-rangos"></p>
         </fieldset>
 
         <fieldset class="bloque">
@@ -134,7 +141,7 @@
         </fieldset>
 
         <div class="bloque">
-          <label class="prende"><input type="checkbox" id="con-numero"><span>Numerar las hojas</span></label>
+          <label class="prende"><input type="checkbox" id="con-numero"><span>Numerar</span></label>
           <div class="detalle" id="detalle-numerar" hidden>
             <fieldset class="lugar">
               <legend>Lugar</legend>
@@ -166,7 +173,7 @@
         </div>
 
         <div class="bloque">
-          <label class="prende"><input type="checkbox" id="marcar"><span>Poner marca de agua</span></label>
+          <label class="prende"><input type="checkbox" id="marcar"><span>Marca de agua</span></label>
           <div class="detalle una" id="detalle-marcar" hidden>
             <div>
               <label class="campo"><span>Texto</span><input type="text" id="marca-texto" value="COPIA" aria-describedby="error-marca-texto"></label>
@@ -180,7 +187,6 @@
 
       <div class="salida">
         <div id="listo-para">
-          <p class="borra">Siempre borramos el autor, las fechas y la ubicación de las fotos. El texto tapado con un recuadro sigue dentro del PDF.</p>
           <button type="submit" class="fuerte grande" id="descargar"></button>
         </div>
         <div id="caja-armando" hidden>
@@ -223,22 +229,22 @@
 
 <dialog id="d-vaciar" class="chico" aria-labelledby="vaciar-titulo">
   <h2 id="vaciar-titulo">¿Vaciar la mesa?</h2>
-  <p>Se quitan todas las hojas y se borran de la memoria de esta pestaña. No se puede deshacer. Tus archivos originales no cambian.</p>
+  <p>No se puede deshacer.</p>
   <div class="par"><button type="button" class="simple" data-cierra>Cancelar</button><button type="button" class="fuerte" data-accion="vaciar-ya">Vaciar</button></div>
 </dialog>
 
 <dialog id="d-teclas" class="chico" aria-labelledby="teclas-titulo">
-  <h2 id="teclas-titulo">Con el teclado</h2>
+  <h2 id="teclas-titulo">Teclado</h2>
   <dl class="teclas">
     <dt>Flechas</dt><dd>Ir de una hoja a otra</dd>
     <dt>Espacio</dt><dd>Elegir o soltar la hoja</dd>
     <dt>Mayús + flechas</dt><dd>Elegir varias seguidas</dd>
     <dt>Ctrl + A</dt><dd>Elegir todas</dd>
-    <dt>Ctrl + ← →</dt><dd>Mover un lugar</dd>
+    <dt>Ctrl + flechas</dt><dd>Mover un lugar</dd>
     <dt>M</dt><dd>Mover a un lugar exacto</dd>
     <dt>R, Mayús + R</dt><dd>Girar a la derecha o a la izquierda</dd>
     <dt>C</dt><dd>Cortar o pegar después de la hoja</dd>
-    <dt>Entrar</dt><dd>Ver en grande</dd>
+    <dt>Entrar</dt><dd>Leer</dd>
     <dt>Supr</dt><dd>Quitar</dd>
     <dt>Ctrl + Z, Ctrl + Y</dt><dd>Deshacer, rehacer</dd>
   </dl>

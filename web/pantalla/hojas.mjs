@@ -322,10 +322,16 @@ function crearArrastre({ lista, superficie, leer, hacer, nodoDe }) {
     lista.children[lugar].classList.add(despues ? 'caer-despues' : 'caer-antes');
   }
 
+  // En el celular la mesa llega hasta debajo de las barras.
+  const entreBarras = () => ({
+    top: document.querySelector('.cabecera').getBoundingClientRect().bottom,
+    bottom: document.querySelector('.herramientas').getBoundingClientRect().top,
+  });
+
   // Cerca de la orilla la mesa se recorre sola, un paso por cuadro mientras el puntero siga ahí.
   function rodar() {
     const angosto = matchMedia('(max-width: 900px)').matches;
-    const { top, bottom } = angosto ? { top: 60, bottom: innerHeight - 110 } : superficie.getBoundingClientRect();
+    const { top, bottom } = angosto ? entreBarras() : superficie.getBoundingClientRect();
     const paso = arrastre.y < top + 50 ? -14 : arrastre.y > bottom - 50 ? 14 : 0;
     arrastre.cuadro =
       paso &&

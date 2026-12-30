@@ -28,6 +28,15 @@ const PESADO_EN_TELEFONO = 50 * 1024 * 1024;
 const PESADO = 200 * 1024 * 1024;
 const COLORES = 6;
 
+const SOLO_PDF = 'application/pdf';
+const SOLO_IMAGENES = 'image/png,image/jpeg';
+const PIDE_ELEGIDAS = {
+  quitar: 'Elige las hojas que quieres quitar.',
+  extraer: 'Elige las hojas que quieres extraer.',
+  ordenar: 'Arrastra las hojas a su lugar.',
+  girar: 'Elige las hojas que quieres girar.',
+};
+
 const $ = (selector) => document.querySelector(selector);
 const angosto = matchMedia('(max-width: 900px)');
 const enTelefono = matchMedia('(hover: none) and (pointer: coarse)');
@@ -49,6 +58,8 @@ const estado = estadoInicial();
 let lugarDelFoco = 0;
 let tanda = new AbortController();
 let turno = Promise.resolve();
+// Lo que hará, cuando sus archivos queden en la mesa, la herramienta que abrió el selector.
+let alCargarlos = null;
 
 const pedidos = crearPedidos();
 const avisos = crearAvisos();
@@ -247,10 +258,13 @@ function ponerFoco(clave) {
   hojas.repintar(clave);
 }
 
-function girarElegidas(pedido, grados) {
+// Sin elegidas, giran todas.
+function girarHojas(pedido, grados) {
   tomarElFoco(pedido);
-  const n = estado.mesa.elegidas.size;
-  if (!cambiarMesa(girar(estado.mesa, estado.mesa.elegidas, grados))) return;
+  const { mesa } = estado;
+  const claves = mesa.elegidas.size ? elegidasEnOrden() : mesa.hojas.map(({ clave }) => clave);
+  const n = claves.length;
+  if (!cambiarMesa(girar(mesa, claves, grados))) return;
   pintar();
   avisos.decir(n === 1 ? 'Se giró 1 hoja.' : `Se giraron ${n} hojas.`);
 }
@@ -298,7 +312,7 @@ function revisarMover() {
 function abrirMover(pedido) {
   tomarElFoco(pedido);
   const claves = elegidasEnOrden();
-  if (!claves.length) return;
+  if (!claves.length) return avisos.decir(PIDE_ELEGIDAS.ordenar);
   const una = claves.length === 1;
   const primero = lugarDe(claves[0]) + 1;
   const [, ultimo] = lugaresParaMover(claves);
@@ -329,6 +343,7 @@ function cortarEn(clave) {
 }
 
 function quitar(claves) {
+  if (!claves.length) return avisos.decir(PIDE_ELEGIDAS.quitar);
   if (!cambiarMesa(quitarHojas(estado.mesa, claves))) return;
   pintar({ animar: true });
   avisos.decir(seQuitaron(claves.length));
@@ -375,6 +390,7 @@ function elegirDocumento(boton) {
 
 function extraer() {
   const n = estado.mesa.elegidas.size;
+  if (!n) return avisos.decir(PIDE_ELEGIDAS.extraer);
   cambiarCortes({ modo: 'elegidas' });
   if (angosto.matches) panel.abrir(true);
   pintar();
@@ -389,6 +405,19 @@ function cambiarOpciones({ cambio, anotar: conHistoria }) {
   if (formato !== 'pdf' && (modo === 'una' || modo === 'cada')) estado.opciones.modo = 'todo';
   descarga.descartarResultado();
   pintar();
+}
+
+// Cambiar de modo es un paso que se deshace; las demás opciones no.
+function ponerOpciones(cambio) {
+  const { modo } = estado.opciones;
+  cambiarOpciones({ cambio, anotar: (cambio.modo ?? modo) !== modo });
+}
+
+// En el celular el panel se abre antes de pintar: cerrado, la hoja de cerca no mide nada.
+function abrirOpcion(cambio, campo) {
+  if (angosto.matches && !panel.abierto()) panel.abrir(true);
+  ponerOpciones(cambio);
+  panel.enfocarCampo(campo);
 }
 
 /* ---------- Bajar ---------- */
@@ -409,6 +438,14 @@ function bajar() {
 }
 
 /* ---------- Agregar y vaciar ---------- */
+
+const TODO_LO_QUE_ABRE = $('#selector').accept;
+
+function abrirSelector(acepta = TODO_LO_QUE_ABRE, alCargar = null) {
+  alCargarlos = alCargar;
+  $('#selector').accept = acepta;
+  $('#selector').click();
+}
 
 async function leerYAgregar(archivo, signal) {
   try {
@@ -457,24 +494,25 @@ function pasarFoco(desde, primera) {
   recobrarFoco();
 }
 
-function anunciar(puestas, corte, desde) {
+function anunciar(puestas, corte, desde, alCargar) {
   if (corte.aborted) return;
   pasarFoco(desde, puestas[0]);
   const n = puestas.length;
   if (!n) return;
   avisos.decir(n === 1 ? 'Se agregó 1 hoja.' : `Se agregaron ${n} hojas.`);
   hojas.asomar(puestas[0]);
+  if (estado.mesa.hojas.length) alCargar?.();
 }
 
 // De uno en uno y en el orden en que se eligieron.
-function recibir(archivos) {
+function recibir(archivos, alCargar) {
   if (!archivos.length || document.body.classList.contains('sin-soporte')) return;
   const { signal } = tanda;
   const desde = document.activeElement;
   const puestas = [];
   estado.porAbrir += archivos.length;
   for (const archivo of archivos) turno = turno.then(() => abrirUno(archivo, signal, puestas));
-  turno = turno.then(() => anunciar(puestas, signal, desde));
+  turno = turno.then(() => anunciar(puestas, signal, desde, alCargar));
   pintar();
 }
 
@@ -498,8 +536,24 @@ function vaciarMesa() {
 
 /* ---------- Lo que hace la persona ---------- */
 
+// Con la mesa vacía, la herramienta primero pide el PDF y al cargarlo hace `alCargar`.
+const conHojasPuestas = (hace, alCargar = hace) => (pedido) =>
+  estado.mesa.hojas.length ? hace(pedido) : abrirSelector(SOLO_PDF, alCargar);
+const pedirElegidas = (para) => () => avisos.decir(PIDE_ELEGIDAS[para]);
+
 const ACCIONES = {
-  agregar: () => $('#selector').click(),
+  agregar: () => abrirSelector(),
+  fusionar: () => abrirSelector(SOLO_PDF, () => ponerOpciones({ modo: 'todo', formato: 'pdf' })),
+  dividir: conHojasPuestas(() => abrirOpcion({ modo: 'cada', formato: 'pdf' }, '#cada')),
+  quitar: conHojasPuestas(() => quitar(elegidasEnOrden()), pedirElegidas('quitar')),
+  extraer: conHojasPuestas(extraer, pedirElegidas('extraer')),
+  mover: conHojasPuestas(abrirMover, pedirElegidas('ordenar')),
+  'girar-der': conHojasPuestas((pedido) => girarHojas(pedido, 90), pedirElegidas('girar')),
+  'imagen-a-pdf': () => abrirSelector(SOLO_IMAGENES),
+  'pdf-a-imagen': conHojasPuestas(() => abrirOpcion({ formato: 'jpg' }, '[name="formato"][value="jpg"]')),
+  numerar: conHojasPuestas(() => abrirOpcion({ numerar: true }, '#con-numero')),
+  'marca-de-agua': conHojasPuestas(() => abrirOpcion({ marcar: true }, '#marca-texto')),
+  ver: conHojasPuestas(() => hojas.ver(elegidasEnOrden()[0])),
   deshacer: () => regresar(estado.hechos, estado.deshechos, deshacer, 'Cambio deshecho.'),
   rehacer: () => regresar(estado.deshechos, estado.hechos, rehacer, 'Cambio rehecho.'),
   vaciar: () => $('#d-vaciar').showModal(),
@@ -521,23 +575,18 @@ const ACCIONES = {
     hojas.asomar(clave);
   },
   foco: ponerFoco,
-  'girar-izq': (pedido) => girarElegidas(pedido, -90),
-  'girar-der': (pedido) => girarElegidas(pedido, 90),
+  'girar-izq': (pedido) => girarHojas(pedido, -90),
   antes: (pedido) => correr(pedido, -1),
   despues: (pedido) => correr(pedido, 1),
-  mover: abrirMover,
   'soltar-en': ({ claves, antesDe }) => moverAntesDe(claves, antesDe),
   cortar: () => cortarEn(elegidasEnOrden().at(-1)),
   'cortar-en': cortarEn,
-  ver: () => hojas.ver(elegidasEnOrden()[0]),
   'ver-hoja': (clave) => hojas.ver(clave),
   'ver-cerrado'(clave) {
     if (!clave) return;
     ponerFoco(clave);
     hojas.enfocar(clave);
   },
-  extraer,
-  quitar: () => quitar(elegidasEnOrden()),
   'quitar-foco': () => quitar(estado.mesa.elegidas.size ? elegidasEnOrden() : [estado.foco]),
   'quitar-doc': quitarDocumento,
   'elegir-doc': elegirDocumento,
@@ -592,9 +641,11 @@ document.addEventListener('keydown', (evento) => {
 $('#mover-a').addEventListener('input', revisarMover);
 $('#f-mover').addEventListener('submit', moverAlLugarPedido);
 $('#selector').addEventListener('change', ({ target }) => {
-  recibir([...target.files]);
+  recibir([...target.files], alCargarlos);
+  alCargarlos = null;
   target.value = '';
 });
+$('#selector').addEventListener('cancel', () => (alCargarlos = null));
 $('#cejas').addEventListener(
   'wheel',
   (evento) => {

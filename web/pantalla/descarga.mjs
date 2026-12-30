@@ -44,6 +44,7 @@ export function crearDescarga({ pedidos, avisos }) {
     estado = cual;
     for (const [nombre, parte] of Object.entries(PARTES)) $(parte).hidden = nombre !== cual;
     $('#campos').disabled = cual === 'armando';
+    for (const boton of document.querySelectorAll('[data-opcion]')) boton.disabled = cual === 'armando';
     document.body.classList.toggle('armando', cual === 'armando');
     // En el celular, el aviso y el resultado toman el lugar de las opciones.
     document.body.classList.toggle('hecho', cual === 'hecho' || cual === 'revisa');
@@ -164,8 +165,7 @@ export function crearDescarga({ pedidos, avisos }) {
     descargar(datos, nombre);
     mostrar('hecho');
     $('#hecho-titulo').textContent = 'Descarga lista';
-    $('#hecho-texto').textContent =
-      `«${nombre}» está en tus descargas. ${cuantos}, sin autor, fechas ni ubicación.`;
+    $('#hecho-texto').textContent = `«${nombre}», ${cuantos}`;
     $('[data-accion="seguir"]').focus();
   }
 

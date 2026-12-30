@@ -252,20 +252,10 @@ export function crearPanel({ leer, hacer, lamina }) {
     $('#resolucion').hidden = !imagen;
   }
 
-  const ayudaDe = ({ formato, modo }) => {
-    if (formato !== 'pdf') return 'Sale una imagen por hoja.';
-    return modo === 'rangos'
-      ? 'Cada coma empieza otro PDF. «8-» llega hasta la última.'
-      : 'También puedes cortar entre dos hojas, sobre la mesa.';
-  };
-
   function pintarErrores(opciones, errores) {
-    // Los rangos recién elegidos no están mal: falta escribirlos, y eso lo pide la ayuda.
-    const falta = opciones.rangos.trim() ? undefined : errores.rangos;
-    const enRojo = falta ? { ...errores, rangos: '' } : errores;
+    // Los rangos recién elegidos no están mal: falta escribirlos.
+    const enRojo = opciones.rangos.trim() ? errores : { ...errores, rangos: '' };
     for (const campo of CON_ERROR) mostrarError(campo, enRojo[campo] ?? '');
-    const ocupada = enRojo.rangos || enRojo.elegidas;
-    $('#ayuda-rangos').textContent = ocupada ? '' : (falta ?? ayudaDe(opciones));
   }
 
   // Cada texto se muestra como lo llevará la primera hoja.
@@ -356,6 +346,12 @@ export function crearPanel({ leer, hacer, lamina }) {
     abrir,
     abierto: () => document.body.classList.contains('con-panel'),
     enfocarBajar: () => bajar.focus(),
+    enfocarCampo(campo) {
+      const nodo = $(campo);
+      nodo.focus();
+      if (nodo.matches('[type="number"], [type="text"]')) nodo.select();
+      aLaVista(campo);
+    },
     reiniciar() {
       formulario.reset();
       borrarPagina($('#cerca'));

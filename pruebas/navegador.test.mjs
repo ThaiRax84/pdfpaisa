@@ -142,7 +142,7 @@ test('la página arranca sin errores y queda guardada', async () => {
   await pestana.evaluar(CONTROLADA);
   assert.deepEqual(await pestana.evaluar(USAR_MOTOR), MOTOR_BIEN);
   assert.equal(await pestana.evaluar(`document.querySelector('[role=alert]')`), null);
-  assert.match(await pestana.evaluar('document.body.innerText'), /Tus PDF no salen de tu equipo/);
+  assert.match(await pestana.evaluar('document.body.innerText'), /No terceros[^]*Fusionar[^]*Abrir PDF/);
   assert.deepEqual(pestana.errores, []);
 });
 
@@ -249,7 +249,8 @@ test('no queda cookie, almacenamiento ni PDF guardado', async () => {
     return [document.cookie, localStorage.length, sessionStorage.length, bases.length, rutas.sort()];
   })()`);
   assert.deepEqual(guardado, ['', 0, 0, 0, [
-    '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs', '/letra/OFL.txt', '/letra/asap-latin.woff2',
+    '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs', '/letra/OFL.txt', '/letra/sansita-400.woff2',
+    '/letra/sansita-700.woff2', '/letra/sansita-900.woff2',
     '/mesa.css', '/mesa/documento.mjs', '/mesa/entrada.mjs', '/mesa/pedidos.mjs', '/mesa/salida.mjs',
     '/motor.mjs', '/pantalla/avisos.mjs', '/pantalla/campos.mjs', '/pantalla/descarga.mjs',
     '/pantalla/hojas.mjs', '/pantalla/panel.mjs',
@@ -326,7 +327,7 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
   const [anterior] = await cachés();
   writeFileSync(
     join(carpeta, 'index.html'),
-    readFileSync(join(carpeta, 'index.html'), 'utf8').replace('Puedes elegir varios a la vez.', 'Versión dos.'),
+    readFileSync(join(carpeta, 'index.html'), 'utf8').replace('Abrir PDF', 'Versión dos'),
   );
   appendFileSync(join(carpeta, 'app.mjs'), "document.body.dataset.version = 'dos';\n");
   publicar();
@@ -339,7 +340,7 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
     return Boolean(registro.waiting);
   })()`);
   assert.equal((await cachés()).length, 2);
-  await todasAbren(/Puedes elegir varios a la vez/, undefined);
+  await todasAbren(/Abrir PDF/, undefined);
 
   // La pestaña nueva se navega hasta que la anterior soltó el service worker.
   const nueva = await chrome.abrirPagina();
@@ -359,7 +360,7 @@ test('un archivo que no coincide con su huella no se guarda', async () => {
   const [buena] = await cachés();
   writeFileSync(
     join(carpeta, 'index.html'),
-    readFileSync(join(carpeta, 'index.html'), 'utf8').replace('Versión dos.', 'Versión tres.'),
+    readFileSync(join(carpeta, 'index.html'), 'utf8').replace('Versión dos', 'Versión tres'),
   );
   publicar();
   writeFileSync(join(carpeta, 'app.mjs'), '// otra versión a medio publicar\n');
