@@ -1,20 +1,21 @@
 # PDF Paisa
 
-Herramienta web gratuita para trabajar con PDF sin subirlos a ningún lado. Todo pasa en tu navegador: tus archivos no salen de tu equipo.
+Herramientas libres para PDF. Todo pasa en tu navegador: el archivo nunca se sube.
 
 **En construcción.** Todavía no se puede usar.
 
-## Qué va a hacer
-- Unir, dividir, quitar, extraer, reordenar y girar páginas
-- Imagen a PDF y PDF a imagen
-- Numerar páginas y poner marca de agua
-- Quitar datos ocultos: autor, fechas y programa
+## Qué hace
+Fusionar, dividir, quitar hojas, extraer hojas, ordenar, girar, imagen a PDF, PDF a imagen, numerar, marca de agua y leer.
 
-## Qué no va a tener
-Cuentas, cookies, anuncios, analítica ni archivos cargados de otras empresas.
+## Bueno saber
+- **No spyware, no cookies, no terceros.** Tampoco cuentas, anuncios ni analítica.
+- **El hospedaje sí recibe tu IP y los datos de tu navegador** al abrir la página, como en cualquier sitio. Tus archivos, nunca.
+- **Funciona sin internet** después de abrirla una vez.
+- **Al descargar siempre se borran** el autor, las fechas, el programa y la ubicación de las fotos.
+- **Un texto tapado con un recuadro sigue dentro del PDF** y se puede copiar. PDF Paisa no lo quita.
 
 ## Cómo ayudar
 Abre un issue o manda un PR. No se aceptan cambios que hagan que la página se conecte a otro sitio.
 
 ## Licencia
-[MIT](LICENSE)
+[MIT](LICENSE). La letra es [Sansita](web/letra/OFL.txt), de Omnibus-Type, con licencia SIL OFL 1.1.
