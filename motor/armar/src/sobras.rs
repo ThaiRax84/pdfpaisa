@@ -1,11 +1,13 @@
+use crate::deflate::{Recorrido, recorrer};
 use crate::lectura::{buscar, completo, decodificar, filtros, parametros};
 use crate::palabras::en_blanco;
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::read::DeflateDecoder;
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use std::borrow::Cow;
+use std::io::Read;
 
-const HUECO: usize = 64 << 10;
 const CABEZA_DE_ZLIB: usize = 2;
+const LARGO_DE_SUMA: usize = 4;
 // Los códigos de LZW que no son datos: «borrar la tabla» y «fin».
 const BORRAR: usize = 256;
 const FIN_DE_LZW: usize = 257;
@@ -28,142 +30,100 @@ pub struct Limpio {
     pub desde: usize,
 }
 
-/// Mide dónde acaban los datos de cada filtro. Se usa el mismo para todos los flujos de un
-/// documento, porque lo que necesita para inflar pesa más que casi cualquiera de ellos.
-pub struct Medidor {
-    inflador: Decompress,
-    hueco: Vec<u8>,
-}
-
-impl Default for Medidor {
-    fn default() -> Self {
-        Self {
-            inflador: Decompress::new(true),
-            hueco: vec![0; HUECO],
-        }
+/// El flujo sin los bytes que siguen al final de sus datos, que ningún lector muestra: `Some(None)`
+/// si no trae ninguno y `None` si no se pudo saber. Lo que sobra en un filtro de adentro solo se
+/// quita soltando los de afuera.
+pub fn sin_sobras(
+    documento: &Document,
+    flujo: &Stream,
+    es_de_jbig2: bool,
+) -> Option<Option<Limpio>> {
+    let mut filtros = filtros(documento, flujo)?;
+    if es_de_jbig2 {
+        filtros.push(b"JBIG2Decode".to_vec());
     }
-}
-
-impl Medidor {
-    /// El flujo sin los bytes que siguen al final de sus datos, que ningún lector muestra: `Some(None)`
-    /// si no trae ninguno y `None` si no se pudo saber. Lo que sobra en un filtro de adentro solo se
-    /// quita soltando los de afuera.
-    pub fn sin_sobras(
-        &mut self,
-        documento: &Document,
-        flujo: &Stream,
-        es_de_jbig2: bool,
-    ) -> Option<Option<Limpio>> {
-        let mut filtros = filtros(documento, flujo)?;
-        if es_de_jbig2 {
-            filtros.push(b"JBIG2Decode".to_vec());
-        }
-        let parametros = parametros(documento, flujo);
-        let mut limpio = None;
-        for (desde, filtro) in filtros.iter().enumerate() {
-            let suyos = match &parametros {
-                Object::Array(partes) => partes.get(desde).and_then(|parte| parte.as_dict().ok()),
-                uno => uno.as_dict().ok(),
-            };
-            let datos = decodificar(documento, flujo, desde)?;
-            let quedan = self.los_que_cuentan(filtro, suyos, &datos)?;
-            let recortados = matches!(quedan, Cow::Borrowed(_));
-            if !recortados || !en_blanco(&datos[quedan.len()..]) {
-                limpio = Some(Limpio {
-                    contenido: quedan.into_owned(),
-                    desde,
-                });
-            }
-        }
-        Some(limpio)
-    }
-
-    /// Los datos que lee un filtro; `None` si no se sabe dónde acaban.
-    fn los_que_cuentan<'a>(
-        &mut self,
-        filtro: &[u8],
-        parametros: Option<&Dictionary>,
-        datos: &'a [u8],
-    ) -> Option<Cow<'a, [u8]>> {
-        let entero = |clave: &[u8]| parametros?.get(clave).ok()?.as_i64().ok();
-        let fin = match filtro {
-            b"FlateDecode" | b"Fl" => return self.inflados(datos),
-            b"JBIG2Decode" => return segmentos(datos),
-            b"LZWDecode" | b"LZW" => fin_de_lzw(datos, entero(b"EarlyChange") != Some(0)),
-            b"RunLengthDecode" | b"RL" => Some(fin_de_runlength(datos)),
-            b"ASCIIHexDecode" | b"AHx" => fin_de_hexadecimal(datos),
-            b"ASCII85Decode" | b"A85" => fin_de_ascii85(datos),
-            b"CCITTFaxDecode" | b"CCF" => fin_de_fax(datos, entero(b"K").unwrap_or(0)),
-            b"BrotliDecode" => fin_de_brotli(datos),
-            _ => None,
+    let parametros = parametros(documento, flujo);
+    let mut limpio = None;
+    for (desde, filtro) in filtros.iter().enumerate() {
+        let suyos = match &parametros {
+            Object::Array(partes) => partes.get(desde).and_then(|parte| parte.as_dict().ok()),
+            uno => uno.as_dict().ok(),
         };
-        Some(Cow::Borrowed(&datos[..fin?]))
-    }
-
-    fn inflados<'a>(&mut self, datos: &'a [u8]) -> Option<Cow<'a, [u8]>> {
-        self.inflador.reset(true);
-        if let Some(fin) = self.inflar(datos, |_| {}) {
-            return Some(Cow::Borrowed(&datos[..fin]));
-        }
-        // Con la suma equivocada los lectores muestran todo igual: se escribe la que es.
-        self.inflador.reset(false);
-        let sin_cabeza = datos.get(CABEZA_DE_ZLIB..)?;
-        let mut suma = Suma::default();
-        let fin = self.inflar(sin_cabeza, |trozo| suma.agregar(trozo))?;
-        let cuerpo = &datos[..CABEZA_DE_ZLIB + fin];
-        Some(Cow::Owned([cuerpo, &suma.bytes()].concat()))
-    }
-
-    /// Cuántos bytes hay que leer para inflar todo; `None` si están mal escritos. Unos datos cortados
-    /// se leen enteros.
-    fn inflar(&mut self, datos: &[u8], mut ver: impl FnMut(&[u8])) -> Option<usize> {
-        loop {
-            let leidos = usize::try_from(self.inflador.total_in()).ok()?;
-            let escritos = self.inflador.total_out();
-            let estado = self.inflador.decompress(
-                datos.get(leidos..)?,
-                &mut self.hueco,
-                FlushDecompress::None,
-            );
-            let estado = estado.ok()?;
-            let nuevos = usize::try_from(self.inflador.total_out() - escritos).ok()?;
-            ver(&self.hueco[..nuevos]);
-            let ahora = usize::try_from(self.inflador.total_in()).ok()?;
-            if estado == Status::StreamEnd {
-                return Some(ahora);
-            }
-            if nuevos == 0 && ahora == leidos {
-                return Some(datos.len());
-            }
+        let datos = decodificar(documento, flujo, desde)?;
+        let quedan = los_que_cuentan(filtro, suyos, &datos)?;
+        let recortados = matches!(quedan, Cow::Borrowed(_));
+        if !recortados || !en_blanco(&datos[quedan.len()..]) {
+            limpio = Some(Limpio {
+                contenido: quedan.into_owned(),
+                desde,
+            });
         }
     }
+    Some(limpio)
 }
 
-/// La suma Adler-32 con la que acaba lo comprimido por zlib.
-struct Suma(u32, u32);
-
-impl Default for Suma {
-    fn default() -> Self {
-        Self(1, 0)
-    }
+/// Los datos que lee un filtro; `None` si no se sabe dónde acaban.
+fn los_que_cuentan<'a>(
+    filtro: &[u8],
+    parametros: Option<&Dictionary>,
+    datos: &'a [u8],
+) -> Option<Cow<'a, [u8]>> {
+    let entero = |clave: &[u8]| parametros?.get(clave).ok()?.as_i64().ok();
+    let fin = match filtro {
+        b"FlateDecode" | b"Fl" => return inflados(datos),
+        b"JBIG2Decode" => return segmentos(datos),
+        b"LZWDecode" | b"LZW" => fin_de_lzw(datos, entero(b"EarlyChange") != Some(0)),
+        b"RunLengthDecode" | b"RL" => Some(fin_de_runlength(datos)),
+        b"ASCIIHexDecode" | b"AHx" => fin_de_hexadecimal(datos),
+        b"ASCII85Decode" | b"A85" => fin_de_ascii85(datos),
+        b"CCITTFaxDecode" | b"CCF" => fin_de_fax(datos, entero(b"K").unwrap_or(0)),
+        b"BrotliDecode" => fin_de_brotli(datos),
+        _ => None,
+    };
+    Some(Cow::Borrowed(&datos[..fin?]))
 }
 
-impl Suma {
-    fn agregar(&mut self, datos: &[u8]) {
-        const PRIMO: u32 = 65_521;
-        // Los que caben sin que se desborde antes de sacar el resto.
-        for trozo in datos.chunks(5_552) {
-            for &byte in trozo {
-                self.0 += u32::from(byte);
-                self.1 += self.0;
-            }
-            self.0 %= PRIMO;
-            self.1 %= PRIMO;
-        }
+/// Comprobar la suma del final pide inflar todo, que tarda el doble que buscarlo: si después de los
+/// datos va justo lo que mide, se deja.
+fn inflados(datos: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if datos.len() <= CABEZA_DE_ZLIB {
+        return Some(Cow::Borrowed(datos));
     }
+    let Recorrido::Entero { leidos } = recorrer(&datos[CABEZA_DE_ZLIB..])? else {
+        return Some(Cow::Borrowed(datos));
+    };
+    let (cuerpo, cola) = datos.split_at(CABEZA_DE_ZLIB + leidos);
+    let (escrita, sobra) = cola.split_at(cola.len().min(LARGO_DE_SUMA));
+    if escrita.is_empty() || escrita.len() == LARGO_DE_SUMA && en_blanco(sobra) {
+        return Some(Cow::Borrowed(&datos[..cuerpo.len() + escrita.len()]));
+    }
+    // Con la suma equivocada los lectores muestran todo igual: se escribe la que es.
+    let suma = suma(&cuerpo[CABEZA_DE_ZLIB..])?;
+    Some(if escrita == suma {
+        Cow::Borrowed(&datos[..cuerpo.len() + LARGO_DE_SUMA])
+    } else {
+        Cow::Owned([cuerpo, &suma].concat())
+    })
+}
 
-    fn bytes(&self) -> [u8; 4] {
-        (self.1 << 16 | self.0).to_be_bytes()
+/// La suma Adler-32 de lo que inflan `datos`.
+fn suma(datos: &[u8]) -> Option<[u8; LARGO_DE_SUMA]> {
+    const PRIMO: u32 = 65_521;
+    // Los que caben sin que se desborde antes de sacar el resto.
+    let mut hueco = [0; 5_552];
+    let mut inflados = DeflateDecoder::new(datos);
+    let (mut a, mut b) = (1_u32, 0);
+    loop {
+        let nuevos = inflados.read(&mut hueco).ok()?;
+        if nuevos == 0 {
+            return Some((b << 16 | a).to_be_bytes());
+        }
+        for &byte in &hueco[..nuevos] {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= PRIMO;
+        b %= PRIMO;
     }
 }
 
@@ -378,7 +338,7 @@ mod pruebas {
     ) -> Option<Option<Limpio>> {
         let de = dictionary! { "Filter" => filtros, "DecodeParms" => parametros };
         let flujo = Stream::new(de, contenido);
-        Medidor::default().sin_sobras(&Document::new(), &flujo, false)
+        super::sin_sobras(&Document::new(), &flujo, false)
     }
 
     fn segmento(numero: u8, tipo: u8, pagina: u8, datos: &[u8]) -> Vec<u8> {
@@ -463,7 +423,7 @@ mod pruebas {
     fn una_suma_equivocada_no_esconde_lo_que_sigue() {
         let datos = comprimido(&[7; 9_000]);
         let (cuerpo, _) = datos.split_at(datos.len() - 4);
-        for cola in [&b"\x01\x02\x03\x04"[..], JUNTO] {
+        for cola in [&b"\x01"[..], b"\x01\x02\x03\x04SECRETO", JUNTO] {
             let limpio = sin_sobras("Fl".into(), Object::Null, [cuerpo, cola].concat());
             assert_eq!(limpio.unwrap().unwrap().contenido, datos);
         }

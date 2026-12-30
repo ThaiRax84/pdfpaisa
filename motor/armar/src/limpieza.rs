@@ -10,7 +10,7 @@ use crate::lectura::{
 };
 use crate::letras;
 use crate::palabras::sin_escapes;
-use crate::sobras::Medidor;
+use crate::sobras::sin_sobras;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -809,16 +809,13 @@ fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
             && leer_nombres(documento, **id).is_none_or(|suyos| incrustadas::puede_traer(&suyos))
     });
     let ids: Vec<ObjectId> = leidos.chain(sin_leer.map(|(&id, _)| id)).collect();
-    let mut medidor = Medidor::default();
     let mut sin_entender = false;
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
         let limpias = completo(documento, flujo).and_then(|contenido| {
-            incrustadas::limpias(&contenido, |imagen| {
-                flujo_limpio(documento, imagen, &mut medidor, false)
-            })
+            incrustadas::limpias(&contenido, |imagen| flujo_limpio(documento, imagen, false))
         });
         match limpias {
             None => sin_entender = true,
@@ -840,14 +837,12 @@ fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
 fn limpiar_flujos(documento: &mut Document) -> bool {
     let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
     let de_jbig2 = compartidos_de_jbig2(documento);
-    let mut medidor = Medidor::default();
     let mut sin_entender = false;
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        let Some(limpio) = flujo_limpio(documento, flujo, &mut medidor, de_jbig2.contains(&id))
-        else {
+        let Some(limpio) = flujo_limpio(documento, flujo, de_jbig2.contains(&id)) else {
             sin_entender = true;
             continue;
         };
@@ -898,7 +893,6 @@ impl FlujoLimpio {
 fn flujo_limpio(
     documento: &Document,
     flujo: &Stream,
-    medidor: &mut Medidor,
     es_de_jbig2: bool,
 ) -> Option<Option<FlujoLimpio>> {
     let mut filtros = filtros(documento, flujo)?;
@@ -909,7 +903,7 @@ fn flujo_limpio(
         }
         (foto, encima)
     } else {
-        let Some(limpio) = medidor.sin_sobras(documento, flujo, es_de_jbig2)? else {
+        let Some(limpio) = sin_sobras(documento, flujo, es_de_jbig2)? else {
             return Some(None);
         };
         (limpio.contenido, limpio.desde)

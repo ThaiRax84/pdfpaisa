@@ -2,6 +2,7 @@ mod campos;
 mod carga;
 #[path = "../../comun.rs"]
 mod comun;
+mod deflate;
 mod documento;
 mod errores;
 mod hoja;
