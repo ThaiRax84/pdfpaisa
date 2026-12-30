@@ -750,6 +750,121 @@ fn unos_recursos_escritos_en_el_arbol_de_paginas_salen_con_su_hoja() {
     }
 }
 
+/// Una hoja que dibuja la foto `nombre` y otra que no; el objeto 5 es una nota de la primera; el 6,
+/// una de la segunda, y el 7, `suelto`. La foto es el 8.
+fn con_una_foto(nombre: &str, de_cada_uno: [&str; 5], primera: &str, suelto: &str) -> Vec<u8> {
+    let [raiz, nodo, hoja, nota, otra] = de_cada_uno;
+    let dibuja = format!("/{nombre} Do");
+    let largo = dibuja.len();
+    let partes = [
+        format!("1 0 obj\n<< /Type /Catalog /Pages 2 0 R {raiz} >>\nendobj\n"),
+        format!(
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 /MediaBox [0 0 99 99] {nodo} >>\nendobj\n"
+        ),
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R] {primera} {hoja} >>\nendobj\n"
+        ),
+        format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dibuja}\nendstream\nendobj\n"),
+        format!("5 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (NOTA) {nota} >>\nendobj\n"),
+        format!(
+            "6 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (SECRETO) {otra} >>\nendobj\n"
+        ),
+        format!("7 0 obj\n{suelto}\nendobj\n"),
+        "8 0 obj\n<< /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream\nendobj\n".into(),
+        "9 0 obj\n<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>\nendobj\n".into(),
+    ];
+    escribir(&partes.each_ref().map(String::as_str)).into_bytes()
+}
+
+#[test]
+fn los_recursos_salen_con_su_hoja_sea_lo_que_sea_ademas_su_objeto() {
+    // Nombres que en una hoja, una nota o el árbol de páginas querrían decir otra cosa.
+    for nombre in [
+        "Im",
+        "Kids",
+        "Parent",
+        "Annots",
+        "M",
+        "T",
+        "A",
+        "AA",
+        "NM",
+        "Popup",
+        "Resources",
+    ] {
+        let formas = format!("/XObject << /{nombre} 8 0 R >>");
+        let sueltas = format!("<< {formas} /Otro (SECRETO) >>");
+        let nombradas = format!("<< /{nombre} 8 0 R /SinUsar 6 0 R >>");
+        for (dueno, clase) in [
+            (1, "raíz"),
+            (2, "nodo"),
+            (3, "hoja"),
+            (5, "nota"),
+            (6, "ajena"),
+        ] {
+            let mut de_cada_uno = [""; 5];
+            de_cada_uno[[0, 0, 1, 2, 0, 3, 4][dueno]] = &formas;
+            let primera = format!("/Resources {dueno} 0 R");
+            for (primera, suelto) in [
+                (primera.as_str(), "null"),
+                ("/Resources 7 0 R", &format!("{dueno} 0 R")),
+            ] {
+                let pdf = con_una_foto(nombre, de_cada_uno, primera, suelto);
+                for hojas in [&[(0, 1, 0)][..], &[(0, 1, 0), (0, 1, 0)]] {
+                    let hecho = exportar(&pdf, hojas).unwrap();
+                    revisar_la_foto(&hecho, nombre, clase);
+                }
+            }
+        }
+        for (primera, suelto) in [
+            ("/Resources 7 0 R", &sueltas),
+            ("/Resources << /XObject 7 0 R >>", &nombradas),
+        ] {
+            let hecho = exportar(
+                &con_una_foto(nombre, [""; 5], primera, suelto),
+                &[(0, 1, 0)],
+            );
+            revisar_la_foto(&hecho.unwrap(), nombre, "suelto");
+        }
+    }
+}
+
+fn revisar_la_foto(hecho: &Document, nombre: &str, clase: &str) {
+    for hoja in hecho.page_iter() {
+        let hoja = hecho.get_dictionary(hoja).unwrap();
+        let formas = lectura::hijo(hecho, hoja, b"Resources")
+            .and_then(|recursos| lectura::hijo(hecho, recursos, b"XObject"));
+        let foto = formas.and_then(|formas| lectura::hijo(hecho, formas, nombre.as_bytes()));
+        assert!(foto.is_some(), "{nombre} de {clase}: {hoja:?}");
+        assert_eq!(formas.unwrap().len(), 1, "{nombre} de {clase}");
+    }
+    let dicho = todo(hecho);
+    assert!(
+        dicho.contains("NOTA") && !dicho.contains("SECRETO"),
+        "{dicho}"
+    );
+    assert_eq!(crate::dudas(), 0, "{nombre} de {clase}");
+}
+
+#[test]
+fn un_recurso_que_habia_y_no_salio_da_dudas() {
+    let con = |nombre: &str, formas: &str| {
+        let primera = format!("/Resources << /XObject << {formas} >> >>");
+        exportar(
+            &con_una_foto(nombre, [""; 5], &primera, "null"),
+            &[(0, 1, 0)],
+        )
+        .unwrap();
+        crate::dudas()
+    };
+    // Con ese nombre se quita de cualquier diccionario.
+    assert_eq!(con("Metadata", "/Metadata 8 0 R"), 1);
+    assert_eq!(con("Im", "/Metadata 8 0 R /Im 8 0 R"), 0);
+    // Lo que ya faltaba en su archivo no es de ahora.
+    assert_eq!(con("Im", ""), 0);
+    assert_eq!(con("Im", "/Im null"), 0);
+}
+
 #[test]
 fn lo_que_se_queda_sin_su_objeto_da_dudas() {
     let foto = "<< /Type /Page /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream";

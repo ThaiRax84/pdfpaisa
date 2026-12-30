@@ -12,6 +12,7 @@ use crate::palabras::sin_escapes;
 use crate::sobras::Medidor;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 // Lista de lo que se queda: cualquier otra clave de una página puede traer datos de otra.
 const DE_PAGINA: [&[u8]; 13] = [
@@ -82,6 +83,18 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
 /// Nombres que usa cada flujo de contenido; `None` si no se pudo leer.
 type Lecturas = HashMap<ObjectId, Option<BTreeSet<Vec<u8>>>>;
 
+/// Las categorías y los nombres de unos recursos.
+pub type Nombrados = BTreeSet<(&'static [u8], Vec<u8>)>;
+
+/// Lo que se sabe de los archivos de donde salió un documento.
+#[derive(Default)]
+pub struct Antes {
+    /// Las hojas de los que piden volver a dibujar sus campos.
+    pub por_redibujar: HashSet<ObjectId>,
+    /// Los recursos que tenía cada dueño: hojas, formas, tramas y letras.
+    pub recursos: HashMap<ObjectId, Rc<Nombrados>>,
+}
+
 /// Lo que hay que saber de un documento ya limpio.
 #[derive(Debug, Default, PartialEq)]
 pub struct Limpieza {
@@ -94,12 +107,12 @@ pub struct Limpieza {
     pub campos_sin_dibujo: usize,
 }
 
-/// Deja en el documento solo lo que se ve en `paginas`. De las que están `por_redibujar` se avisa si
-/// sus campos muestran algo distinto de lo que dicen.
+/// Deja en el documento solo lo que se ve en `paginas`. De las que estaban `por_redibujar` se avisa
+/// si sus campos muestran algo distinto de lo que dicen.
 pub fn limpiar(
     documento: &mut Document,
     paginas: &[ObjectId],
-    por_redibujar: &HashSet<ObjectId>,
+    antes: &Antes,
 ) -> Resultado<Limpieza> {
     let conservadas: HashSet<ObjectId> = paginas.iter().copied().collect();
     let sobrantes = sobrantes(documento, &conservadas);
@@ -114,7 +127,7 @@ pub fn limpiar(
             pagina,
             &mut agregador,
             &conservadas,
-            por_redibujar.contains(&pagina),
+            antes.por_redibujar.contains(&pagina),
         )?;
         limpiar_anotaciones(documento, pagina, &conservadas);
     }
@@ -133,9 +146,14 @@ pub fn limpiar(
     let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
     let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
+    let mut duenos = antes.recursos.iter();
+    let sin_recurso = duenos.any(|(&dueno, habia)| recorte.le_falta(documento, dueno, habia));
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
-        dudas: letras_completas || flujos_sin_entender || recorte.lecturas.iter().any(sin_leer),
+        dudas: letras_completas
+            || flujos_sin_entender
+            || sin_recurso
+            || recorte.lecturas.iter().any(sin_leer),
         campos_sin_dibujo,
     })
 }
@@ -397,6 +415,8 @@ struct Recorte {
     lecturas: Lecturas,
     /// Los que se quedaron con todos sus recursos porque su contenido no se pudo leer.
     ilegibles: Vec<ObjectId>,
+    /// Los nombres que usa cada dueño.
+    pedidos: HashMap<ObjectId, BTreeSet<Vec<u8>>>,
 }
 
 impl Recorte {
@@ -430,17 +450,50 @@ impl Recorte {
             contenidos,
             &mut self.lecturas,
         );
-        let Some(recursos) = recursos else {
-            return;
-        };
-        let elegidos = elegir(documento, recursos, usados.as_ref());
-        if usados.is_none() && !elegidos.is_empty() {
-            self.ilegibles.push(dueno);
+        if let Some(recursos) = recursos {
+            let elegidos = elegir(documento, recursos, usados.as_ref());
+            if usados.is_none() && !elegidos.is_empty() {
+                self.ilegibles.push(dueno);
+            }
+            if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
+                de.set("Resources", elegidos);
+            }
         }
-        if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
-            de.set("Resources", elegidos);
+        if let Some(usados) = usados {
+            self.pedidos.insert(dueno, usados);
         }
     }
+
+    /// Si `dueno` usa un recurso que `habia` en su archivo y ya no tiene. Se mira al final, sin
+    /// confiar en lo que lo copió ni en lo que lo limpió.
+    fn le_falta(&self, documento: &Document, dueno: ObjectId, habia: &Nombrados) -> bool {
+        let Some(de) = documento.objects.get(&dueno).and_then(diccionario) else {
+            return false;
+        };
+        let Some(usados) = self.pedidos.get(&dueno) else {
+            return false;
+        };
+        let quedan = nombrados(documento, de);
+        let mut pedidos = habia.iter().filter(|(_, nombre)| usados.contains(nombre));
+        pedidos.any(|pedido| !quedan.contains(pedido))
+    }
+}
+
+/// Los recursos de `dueno` que llevan a algo. De las propiedades basta el nombre: lo que no salió de
+/// ellas no se dibuja.
+pub fn nombrados(documento: &Document, dueno: &Dictionary) -> Nombrados {
+    let Some(recursos) = hijo(documento, dueno, b"Resources") else {
+        return Nombrados::new();
+    };
+    CATEGORIAS
+        .into_iter()
+        .filter_map(|categoria| Some((categoria, hijo(documento, recursos, categoria)?)))
+        .flat_map(|(categoria, suyos)| suyos.iter().map(move |uno| (categoria, uno)))
+        .filter(|(categoria, (_, valor))| {
+            *categoria == b"Properties" || !resolver(documento, valor).is_null()
+        })
+        .map(|(categoria, (nombre, _))| (categoria, nombre.clone()))
+        .collect()
 }
 
 /// Formas, tramas, apariencias y letras Type3 que traen su propio diccionario de recursos.
@@ -975,7 +1028,7 @@ mod pruebas {
     }
 
     fn limpio(documento: &mut Document, paginas: &[ObjectId]) -> Vec<u8> {
-        limpiar(documento, paginas, &HashSet::new()).unwrap();
+        limpiar(documento, paginas, &Antes::default()).unwrap();
         guardado(documento, paginas)
     }
 
@@ -1349,7 +1402,7 @@ mod pruebas {
             .unwrap()
             .set("Parent", quedada);
 
-        limpiar(&mut d, &[quedada], &HashSet::new()).unwrap();
+        limpiar(&mut d, &[quedada], &Antes::default()).unwrap();
 
         assert_eq!(una_revision(&mut d, 1), Ok(()));
     }
@@ -1575,7 +1628,7 @@ mod pruebas {
         let mal_puesto: Object = vec!["DCTDecode".into(), "ASCIIHexDecode".into()].into();
         for filtros in ["DCTDecode".into(), "JPXDecode".into(), mal_puesto] {
             let (mut d, hoja, imagen) = con_imagen(filtros, roto.clone());
-            assert!(limpiar(&mut d, &[hoja], &HashSet::new()).unwrap().dudas);
+            assert!(limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
             assert_eq!(
                 d.get_object(imagen).unwrap().as_stream().unwrap().content,
                 roto
@@ -1585,7 +1638,7 @@ mod pruebas {
 
         let roto_con_datos = [b"xx".as_slice(), EXIF].concat();
         let (mut d, hoja, _) = con_imagen("DCTDecode".into(), roto_con_datos);
-        limpiar(&mut d, &[hoja], &HashSet::new()).unwrap();
+        limpiar(&mut d, &[hoja], &Antes::default()).unwrap();
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
     }
 
@@ -1602,12 +1655,12 @@ mod pruebas {
 
         let sin_cajas = [b"\xff\x4f\xff\x51".as_slice(), XMP_DE_JP2].concat();
         let (mut d, hoja, _) = con_imagen("JPXDecode".into(), sin_cajas);
-        limpiar(&mut d, &[hoja], &HashSet::new()).unwrap();
+        limpiar(&mut d, &[hoja], &Antes::default()).unwrap();
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
 
         let sin_datos = b"\xff\x4f\xff\x51imagen".to_vec();
         let (mut d, hoja, id) = con_imagen("JPXDecode".into(), sin_datos.clone());
-        assert!(!limpiar(&mut d, &[hoja], &HashSet::new()).unwrap().dudas);
+        assert!(!limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
         let flujo = d.get_object(id).unwrap().as_stream().unwrap();
         assert_eq!(flujo.content, sin_datos);
     }
@@ -1701,9 +1754,9 @@ mod pruebas {
 
         let inicio = std::time::Instant::now();
         let mut todas = d.clone();
-        limpiar(&mut todas, &ids, &HashSet::new()).unwrap();
+        limpiar(&mut todas, &ids, &Antes::default()).unwrap();
         let limpiar_todas = inicio.elapsed();
-        limpiar(&mut d, mitad, &HashSet::new()).unwrap();
+        limpiar(&mut d, mitad, &Antes::default()).unwrap();
         let mut bytes = Vec::new();
         todas.save_modern(&mut bytes).unwrap();
         let inicio = std::time::Instant::now();

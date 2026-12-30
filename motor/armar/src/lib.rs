@@ -250,7 +250,7 @@ fn una_salida(estado: &mut Estado, esta: usize) -> Resultado<(Vec<u8>, Limpieza)
         .iter()
         .flat_map(|&hoja| documento.get_page_contents(hoja));
     let contenido_dudoso = contenidos.any(|contenido| armado.dudosos.contains(&contenido));
-    let mut avisos = limpieza::limpiar(documento, paginas, &armado.por_redibujar)?;
+    let mut avisos = limpieza::limpiar(documento, paginas, &armado.antes)?;
     let mut dudosos = armado.dudosos.iter();
     avisos.dudas |= contenido_dudoso
         || dudosos.any(|flujo| documento.objects.contains_key(flujo))
