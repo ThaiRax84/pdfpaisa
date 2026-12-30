@@ -1,9 +1,11 @@
+mod campos;
 #[path = "../../comun.rs"]
 mod comun;
 mod documento;
 mod errores;
 mod hoja;
 mod imagenes;
+mod jp2;
 mod jpg;
 mod lectura;
 mod limpieza;
@@ -12,7 +14,8 @@ mod zip;
 
 use documento::{Eleccion, Fuente};
 use errores::{
-    DEMASIADO_GRANDE, NO_ES_PDF, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS, TEXTO_IMPOSIBLE,
+    DEMASIADO_GRANDE, NO_ES_PDF, QUEDO_ALGO, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS,
+    TEXTO_IMPOSIBLE,
 };
 use sellos::{Formato, Horizontal, Marca, Numeracion, Vertical};
 use std::cell::RefCell;
@@ -225,7 +228,10 @@ fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<Vec<u8>> {
     if let Some(marca) = &estado.marca {
         sellos::marcar(documento, paginas, marca)?;
     }
-    limpieza::limpiar(documento, paginas);
+    // Lo que no se pudo leer conserva todos sus recursos: podrían ser de una hoja que no sale.
+    if limpieza::limpiar(documento, paginas)? && armado.faltan_hojas {
+        return Err(QUEDO_ALGO);
+    }
     let esperadas = paginas.len();
     let bytes = documento::guardar(armado)?;
     limpieza::revisar(&bytes, esperadas)?;
@@ -284,6 +290,9 @@ pub extern "C" fn empacar() -> i32 {
         Ok(estado.exportadas.len())
     })
 }
+
+#[cfg(test)]
+mod recorrido;
 
 #[cfg(test)]
 mod pruebas {

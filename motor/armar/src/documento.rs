@@ -18,6 +18,9 @@ type Destinos = HashMap<Vec<u8>, Object>;
 pub struct Fuente {
     documento: Document,
     paginas: Vec<ObjectId>,
+    /// Sus hojas y las anotaciones de todas: en cada salida solo pasan las de las hojas elegidas.
+    /// Se juntan una vez porque un archivo puede dividirse en miles de salidas.
+    apartables: HashSet<ObjectId>,
 }
 
 pub struct Eleccion {
@@ -29,6 +32,8 @@ pub struct Eleccion {
 pub struct Armado {
     pub documento: Document,
     pub paginas: Vec<ObjectId>,
+    /// Si dejó fuera alguna hoja de un archivo que sí usa.
+    pub faltan_hojas: bool,
 }
 
 pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
@@ -62,7 +67,16 @@ impl Fuente {
         }
         heredar(&mut documento, &paginas)?;
         hacer_directos_los_destinos(&mut documento);
-        Ok(Self { documento, paginas })
+        let anotaciones = anotaciones_de(&documento, &paginas);
+        let apartables = anotaciones
+            .into_iter()
+            .chain(paginas.iter().copied())
+            .collect();
+        Ok(Self {
+            documento,
+            paginas,
+            apartables,
+        })
     }
 
     pub fn total(&self) -> usize {
@@ -288,6 +302,7 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
     let ausente = documento.new_object_id();
     let paginas: Vec<ObjectId> = elegidas.iter().map(|_| documento.new_object_id()).collect();
     let mut capas = Capas::default();
+    let mut faltan_hojas = false;
     for (archivo, fuente) in fuentes.iter().enumerate() {
         let suyas: Vec<Hoja> = elegidas
             .iter()
@@ -300,16 +315,17 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
             })
             .collect();
         if !suyas.is_empty() {
-            Copia::nueva(&fuente.documento, &mut documento, ausente).copiar(
-                &fuente.paginas,
-                &suyas,
-                raiz,
-                &mut capas,
-            );
+            let mut copia = Copia::nueva(fuente, &mut documento, ausente, &suyas);
+            faltan_hojas |= copia.faltan_hojas();
+            copia.copiar(&suyas, raiz, &mut capas);
         }
     }
     cerrar(&mut documento, raiz, &paginas, capas);
-    Ok(Armado { documento, paginas })
+    Ok(Armado {
+        documento,
+        paginas,
+        faltan_hojas,
+    })
 }
 
 fn validar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<()> {
@@ -360,29 +376,51 @@ struct Hoja {
 
 // Lo que se lleva de un archivo: cada objeto suyo se copia una sola vez.
 struct Copia<'a> {
+    fuente: &'a Fuente,
     origen: &'a Document,
     destino: &'a mut Document,
     nuevos: HashMap<ObjectId, ObjectId>,
     // Anotaciones de la página repetida que se está copiando: mandan sobre `nuevos`.
     propios: HashMap<ObjectId, ObjectId>,
     pendientes: Vec<(ObjectId, ObjectId)>,
+    // Las anotaciones de las hojas elegidas; las demás del archivo no salen.
+    salen: HashSet<ObjectId>,
     ausente: ObjectId,
 }
 
 impl<'a> Copia<'a> {
-    fn nueva(origen: &'a Document, destino: &'a mut Document, ausente: ObjectId) -> Self {
+    fn nueva(
+        fuente: &'a Fuente,
+        destino: &'a mut Document,
+        ausente: ObjectId,
+        hojas: &[Hoja],
+    ) -> Self {
+        let mut nuevos = HashMap::new();
+        for hoja in hojas {
+            nuevos.entry(hoja.origen).or_insert(hoja.nueva);
+        }
+        let elegidas: Vec<ObjectId> = nuevos.keys().copied().collect();
         Self {
-            origen,
+            fuente,
+            origen: &fuente.documento,
             destino,
-            nuevos: HashMap::new(),
+            nuevos,
             propios: HashMap::new(),
             pendientes: Vec::new(),
+            salen: anotaciones_de(&fuente.documento, &elegidas)
+                .into_iter()
+                .collect(),
             ausente,
         }
     }
 
-    fn copiar(mut self, todas: &[ObjectId], hojas: &[Hoja], raiz: ObjectId, capas: &mut Capas) {
-        self.apartar(todas, hojas);
+    // Antes de copiar, `nuevos` tiene solo las hojas elegidas.
+    fn faltan_hojas(&self) -> bool {
+        let mut paginas = self.fuente.paginas.iter();
+        paginas.any(|pagina| !self.nuevos.contains_key(pagina))
+    }
+
+    fn copiar(&mut self, hojas: &[Hoja], raiz: ObjectId, capas: &mut Capas) {
         for hoja in hojas {
             self.copiar_pagina(hoja, raiz);
         }
@@ -392,26 +430,6 @@ impl<'a> Copia<'a> {
                 self.destino.objects.insert(nuevo, copia);
             }
         }
-    }
-
-    // Antes de copiar se decide qué no sale: las páginas no elegidas y sus anotaciones.
-    fn apartar(&mut self, todas: &[ObjectId], hojas: &[Hoja]) {
-        let mut primeras = HashMap::new();
-        for hoja in hojas {
-            primeras.entry(hoja.origen).or_insert(hoja.nueva);
-        }
-        let (elegidas, fuera): (Vec<ObjectId>, Vec<ObjectId>) =
-            todas.iter().partition(|id| primeras.contains_key(id));
-        for id in anotaciones_de(self.origen, &fuera) {
-            self.nuevos.insert(id, self.ausente);
-        }
-        for id in anotaciones_de(self.origen, &elegidas) {
-            self.nuevos.remove(&id);
-        }
-        for id in fuera {
-            self.nuevos.insert(id, self.ausente);
-        }
-        self.nuevos.extend(primeras);
     }
 
     fn copiar_pagina(&mut self, hoja: &Hoja, raiz: ObjectId) {
@@ -464,7 +482,8 @@ impl<'a> Copia<'a> {
     }
 
     fn se_copia(&self, id: ObjectId) -> bool {
-        self.nuevos.get(&id) != Some(&self.ausente)
+        let apartada = self.fuente.apartables.contains(&id) && !self.salen.contains(&id);
+        !apartada
             && self
                 .origen
                 .objects

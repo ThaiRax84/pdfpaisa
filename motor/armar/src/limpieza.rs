@@ -1,10 +1,15 @@
-use crate::errores::{NO_ES_IMAGEN, QUEDO_ALGO, Resultado};
+use crate::campos;
+use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
+use crate::hoja::Agregador;
+use crate::jp2::jp2_sin_datos;
+use crate::jpg::jpg_sin_datos;
+use crate::lectura::{
+    completo, contiene, decodificar, filtros, lista, nombre, par, parametros, resolver,
+};
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const TOPE_HERENCIA: usize = 64;
-const TOPE_DECODIFICADO: usize = 64 << 20;
 
 // Lista de lo que se queda: cualquier otra clave de una página puede traer datos de otra.
 const DE_PAGINA: [&[u8]; 13] = [
@@ -23,8 +28,6 @@ const DE_PAGINA: [&[u8]; 13] = [
     b"UserUnit",
 ];
 const HEREDABLE_DE_PAGINA: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
-// `T` incluida: sin nombre, Ghostscript no dibuja el campo.
-const HEREDABLE_DE_CAMPO: [&[u8]; 6] = [b"FT", b"T", b"V", b"DA", b"Ff", b"MaxLen"];
 const ANOTACIONES_CON_ANEXOS: [&[u8]; 6] = [
     b"3D",
     b"FileAttachment",
@@ -60,31 +63,45 @@ const CATEGORIAS: [&[u8]; 7] = [
 ];
 // Se usan sin que el contenido los nombre.
 const ESPACIOS_IMPLICITOS: [&[u8]; 3] = [b"DefaultCMYK", b"DefaultGray", b"DefaultRGB"];
-const FIRMAS_DE_DATOS: [&[u8]; 2] = [b"Exif\0\0", b"http://ns.adobe.com/x"];
+// Exif, XMP, Photoshop, miniatura JFXX y varias fotos en una; Exif y XMP dentro de JPEG 2000.
+const FIRMAS_DE_DATOS: [&[u8]; 8] = [
+    b"Exif\0\0",
+    b"http://ns.adobe.com/x",
+    b"Photoshop 3.0\0",
+    b"JFXX\0",
+    b"MPF\0",
+    b"JpgTiffExif->JP2",
+    b"\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xac",
+    b"<?xpacket",
+];
 
 /// Nombres que usa cada flujo de contenido; `None` si no se pudo leer.
 type Lecturas = HashMap<ObjectId, Option<BTreeSet<Vec<u8>>>>;
 
-pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) {
+/// Deja en el documento solo lo que se ve en `paginas`. Devuelve si quedó algún contenido que no se
+/// pudo leer: conserva todos sus recursos, porque no se sabe cuáles usa.
+pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<bool> {
     let conservadas: HashSet<ObjectId> = paginas.iter().copied().collect();
     let sobrantes = sobrantes(documento, &conservadas);
     let capas = capas_de(documento);
+    let mut agregador = Agregador::default();
+    let mut recorte = Recorte::default();
     for &pagina in paginas {
         limpiar_pagina(documento, pagina);
+        campos::pintar(documento, pagina, &mut agregador)?;
         limpiar_anotaciones(documento, pagina, &conservadas);
+        recorte.de_pagina(documento, pagina);
     }
-    recortar_recursos(documento, paginas);
-    let Some(catalogo) = nuevo_arbol(documento, paginas) else {
-        // Sin árbol nuevo no se sabe qué sobra: vacío, `revisar` no deja salir el archivo.
-        documento.objects.clear();
-        return;
-    };
+    recorte.de_los_demas(documento);
+    let catalogo = nuevo_arbol(documento, paginas).ok_or(DEMASIADO_GRANDE)?;
     documento.trailer = dictionary! { "Root" => catalogo };
     barrer(documento, catalogo, &sobrantes);
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
-    limpiar_jpgs(documento);
+    limpiar_imagenes(documento);
+    let vive = |dueno| documento.objects.contains_key(dueno);
+    Ok(recorte.ilegibles.iter().any(vive))
 }
 
 pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
@@ -105,7 +122,7 @@ pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
                 continue;
             }
             Object::Dictionary(diccionario) => diccionario,
-            Object::Stream(flujo) if jpg_con_datos(&documento, flujo) => return Err(QUEDO_ALGO),
+            Object::Stream(flujo) if imagen_con_datos(&documento, flujo) => return Err(QUEDO_ALGO),
             Object::Stream(flujo) => &flujo.dict,
             _ => continue,
         };
@@ -120,81 +137,6 @@ pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
     } else {
         Err(QUEDO_ALGO)
     }
-}
-
-pub fn jpg_sin_datos(jpg: &[u8]) -> Resultado<Vec<u8>> {
-    let mut resto = jpg.strip_prefix(&[0xFF, 0xD8]).ok_or(NO_ES_IMAGEN)?;
-    let mut limpio = vec![0xFF, 0xD8];
-    let mut hay_imagen = false;
-    loop {
-        let (codigo, cola) = marca(resto).ok_or(NO_ES_IMAGEN)?;
-        match codigo {
-            0xD9 if hay_imagen => {
-                limpio.extend([0xFF, codigo]);
-                return Ok(limpio);
-            }
-            0x00 | 0xD8 | 0xD9 => return Err(NO_ES_IMAGEN),
-            0x01 | 0xD0..=0xD7 => {
-                limpio.extend([0xFF, codigo]);
-                resto = cola;
-            }
-            _ => {
-                let (segmento, cola) = segmento(cola).ok_or(NO_ES_IMAGEN)?;
-                if se_conserva(codigo, &segmento[2..]) {
-                    limpio.extend([0xFF, codigo]);
-                    limpio.extend_from_slice(segmento);
-                }
-                resto = cola;
-                if codigo == 0xDA {
-                    hay_imagen = true;
-                    let (comprimido, cola) = resto.split_at(fin_de_comprimido(resto));
-                    limpio.extend_from_slice(comprimido);
-                    // Sin marca de final: los visores lo muestran y no sobra nada que borrar.
-                    if cola.is_empty() {
-                        return Ok(limpio);
-                    }
-                    resto = cola;
-                }
-            }
-        }
-    }
-}
-
-fn marca(datos: &[u8]) -> Option<(u8, &[u8])> {
-    let datos = datos.strip_prefix(&[0xFF])?;
-    let relleno = datos.iter().position(|&byte| byte != 0xFF)?;
-    Some((datos[relleno], &datos[relleno + 1..]))
-}
-
-/// Parte en el segmento que empieza aquí, según el largo que declara, y lo que sigue.
-fn segmento(datos: &[u8]) -> Option<(&[u8], &[u8])> {
-    let largo = usize::from(u16::from_be_bytes([*datos.first()?, *datos.get(1)?]));
-    if largo < 2 {
-        return None;
-    }
-    datos.split_at_checked(largo)
-}
-
-fn se_conserva(codigo: u8, carga: &[u8]) -> bool {
-    match codigo {
-        0xE2 => carga.starts_with(b"ICC_PROFILE\0"),
-        0xE1 | 0xE3..=0xED | 0xEF | 0xFE => false,
-        _ => true,
-    }
-}
-
-/// Dentro de la imagen comprimida, `FF 00` y `FF D0`..`FF D7` son datos; otra cosa es una marca.
-fn fin_de_comprimido(datos: &[u8]) -> usize {
-    datos
-        .windows(2)
-        .position(|par| par[0] == 0xFF && !matches!(par[1], 0x00 | 0xD0..=0xD7 | 0xFF))
-        .unwrap_or(datos.len())
-}
-
-fn resolver<'a>(documento: &'a Document, valor: &'a Object) -> &'a Object {
-    documento
-        .dereference(valor)
-        .map_or(&Object::Null, |(_, objeto)| objeto)
 }
 
 fn diccionario(objeto: &Object) -> Option<&Dictionary> {
@@ -215,17 +157,6 @@ fn diccionario_mut(objeto: &mut Object) -> Option<&mut Dictionary> {
 
 fn hijo<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> Option<&'a Dictionary> {
     diccionario(resolver(documento, de.get(clave).ok()?))
-}
-
-fn lista<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> &'a [Object] {
-    de.get(clave)
-        .ok()
-        .and_then(|valor| resolver(documento, valor).as_array().ok())
-        .map_or(&[], Vec::as_slice)
-}
-
-fn nombre<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> Option<&'a [u8]> {
-    resolver(documento, de.get(clave).ok()?).as_name().ok()
 }
 
 fn heredado(documento: &Document, desde: &Dictionary, clave: &[u8]) -> Option<Object> {
@@ -361,10 +292,6 @@ fn limpiar_anotacion(
             None => quitar(anotacion, &[clave]),
         }
     }
-    if nombre(documento, anotacion, b"Subtype") == Some(b"Widget") {
-        aplanar_campo(documento, anotacion);
-        return;
-    }
     quitar(anotacion, &[b"T"]);
     for clave in [b"IRT".as_slice(), b"Parent", b"Popup"] {
         let fuera = anotacion
@@ -387,42 +314,49 @@ fn accion_permitida(documento: &Document, accion: &Object) -> Option<Dictionary>
     Some(accion)
 }
 
-/// El campo compartido lleva a los widgets de otras páginas: cada uno se queda solo con lo suyo.
-fn aplanar_campo(documento: &Document, widget: &mut Dictionary) {
-    for clave in HEREDABLE_DE_CAMPO {
-        if let Some(valor) = heredado(documento, widget, clave) {
-            widget.set(clave, valor);
-        }
-    }
-    quitar(widget, &[b"Kids", b"Parent"]);
-    let clase = nombre(documento, widget, b"FT").map(<[u8]>::to_vec);
-    match clase.as_deref() {
-        // El valor de un grupo de botones nombra al elegido, que puede estar en otra página.
-        Some(b"Btn") => match widget.get(b"AS").cloned() {
-            Ok(estado) => widget.set("V", estado),
-            Err(_) => quitar(widget, &[b"V"]),
-        },
-        // La firma guarda nombre, fecha y certificado, y ya no vale para el archivo nuevo.
-        Some(b"Sig") => quitar(widget, &[b"V"]),
-        _ => {}
-    }
-}
-
 /// Un diccionario de recursos compartido alcanza imágenes y letras de páginas que no salen:
 /// cada dueño se queda con una copia de solo lo que su contenido nombra.
-fn recortar_recursos(documento: &mut Document, paginas: &[ObjectId]) {
-    let mut lecturas = Lecturas::new();
-    for &pagina in paginas {
+#[derive(Default)]
+struct Recorte {
+    lecturas: Lecturas,
+    /// Los que se quedaron con todos sus recursos porque su contenido no se pudo leer.
+    ilegibles: Vec<ObjectId>,
+}
+
+impl Recorte {
+    fn de_pagina(&mut self, documento: &mut Document, pagina: ObjectId) {
         let mut contenidos = documento.get_page_contents(pagina);
         contenidos.extend(apariencias_sin_recursos(documento, pagina));
-        recortar(documento, pagina, contenidos, &mut lecturas);
+        self.recortar(documento, pagina, contenidos);
     }
-    for dueno in con_recursos_propios(documento) {
-        let contenidos = match documento.objects.get(&dueno) {
-            Some(Object::Dictionary(fuente)) => glifos(documento, fuente),
-            _ => vec![dueno],
+
+    fn de_los_demas(&mut self, documento: &mut Document) {
+        for dueno in con_recursos_propios(documento) {
+            let contenidos = match documento.objects.get(&dueno) {
+                Some(Object::Dictionary(fuente)) => glifos(documento, fuente),
+                _ => vec![dueno],
+            };
+            self.recortar(documento, dueno, contenidos);
+        }
+    }
+
+    fn recortar(&mut self, documento: &mut Document, dueno: ObjectId, contenidos: Vec<ObjectId>) {
+        let Some(recursos) = documento
+            .objects
+            .get(&dueno)
+            .and_then(diccionario)
+            .and_then(|de| hijo(documento, de, b"Resources"))
+        else {
+            return;
         };
-        recortar(documento, dueno, contenidos, &mut lecturas);
+        let usados = usados(documento, recursos, contenidos, &mut self.lecturas);
+        let elegidos = elegir(documento, recursos, usados.as_ref());
+        if usados.is_none() && !elegidos.is_empty() {
+            self.ilegibles.push(dueno);
+        }
+        if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
+            de.set("Resources", elegidos);
+        }
     }
 }
 
@@ -440,27 +374,6 @@ fn con_recursos_propios(documento: &Document) -> Vec<ObjectId> {
         })
         .map(|(&id, _)| id)
         .collect()
-}
-
-fn recortar(
-    documento: &mut Document,
-    dueno: ObjectId,
-    contenidos: Vec<ObjectId>,
-    lecturas: &mut Lecturas,
-) {
-    let Some(recursos) = documento
-        .objects
-        .get(&dueno)
-        .and_then(diccionario)
-        .and_then(|de| hijo(documento, de, b"Resources"))
-    else {
-        return;
-    };
-    let usados = usados(documento, recursos, contenidos, lecturas);
-    let elegidos = elegir(documento, recursos, usados.as_ref());
-    if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
-        de.set("Resources", elegidos);
-    }
 }
 
 /// `None` si algún contenido no se pudo leer: entonces no se sabe qué sobra.
@@ -614,8 +527,7 @@ fn leer_nombres(documento: &Document, id: ObjectId) -> Option<BTreeSet<Vec<u8>>>
     let Ok(Object::Stream(flujo)) = documento.get_object(id) else {
         return Some(BTreeSet::new());
     };
-    let todos = filtros(documento, flujo)?.len();
-    Some(nombres_en(&decodificar(documento, flujo, todos)?))
+    Some(nombres_en(&completo(documento, flujo)?))
 }
 
 /// Junta de más a propósito (también lo que hay en textos): así nunca falta uno que sí se usa.
@@ -652,62 +564,6 @@ fn sin_escapes(escrito: &[u8]) -> Vec<u8> {
         }
     }
     claro
-}
-
-fn filtros(documento: &Document, flujo: &Stream) -> Option<Vec<Vec<u8>>> {
-    let Ok(filtro) = flujo.dict.get(b"Filter") else {
-        return Some(Vec::new());
-    };
-    let partes = match resolver(documento, filtro) {
-        Object::Array(partes) => partes.as_slice(),
-        Object::Null => &[],
-        uno => std::slice::from_ref(uno),
-    };
-    partes
-        .iter()
-        .map(|parte| {
-            let filtro = resolver(documento, parte).as_name().ok()?;
-            Some(filtro.to_vec())
-        })
-        .collect()
-}
-
-fn parametros(documento: &Document, flujo: &Stream) -> Object {
-    let Ok(valor) = flujo.dict.get(b"DecodeParms") else {
-        return Object::Null;
-    };
-    match resolver(documento, valor) {
-        Object::Array(partes) => partes
-            .iter()
-            .map(|parte| resolver(documento, parte).clone())
-            .collect::<Vec<_>>()
-            .into(),
-        uno => uno.clone(),
-    }
-}
-
-/// El contenido después de aplicar solo los primeros `cuantos` filtros.
-fn decodificar<'a>(
-    documento: &Document,
-    flujo: &'a Stream,
-    cuantos: usize,
-) -> Option<Cow<'a, [u8]>> {
-    if cuantos == 0 {
-        return Some(Cow::Borrowed(&flujo.content));
-    }
-    let primeros: Vec<Object> = filtros(documento, flujo)?
-        .into_iter()
-        .take(cuantos)
-        .map(Object::Name)
-        .collect();
-    let envoltura = dictionary! {
-        "Filter" => primeros,
-        "DecodeParms" => parametros(documento, flujo),
-    };
-    Stream::new(envoltura, flujo.content.clone())
-        .decompressed_content_with_limit(TOPE_DECODIFICADO)
-        .ok()
-        .map(Cow::Owned)
 }
 
 fn es_dct(filtro: &[u8]) -> bool {
@@ -808,58 +664,86 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-fn limpiar_jpgs(documento: &mut Document) {
+fn limpiar_imagenes(documento: &mut Document) {
     let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        let Some((jpg, parametros)) = jpg_limpio(documento, flujo) else {
+        let Some(limpia) = imagen_limpia(documento, flujo) else {
             continue;
         };
         if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
-            flujo.dict.set("Filter", "DCTDecode");
-            flujo.dict.set("DecodeParms", parametros);
-            flujo.set_content(jpg);
+            flujo.dict.set("Filter", limpia.filtro);
+            flujo.dict.set("DecodeParms", limpia.parametros);
+            flujo.set_content(limpia.contenido);
         }
     }
 }
 
-/// El JPG sin datos y los parámetros de su filtro; `None` si no es un JPG que se entienda.
-fn jpg_limpio(documento: &Document, flujo: &Stream) -> Option<(Vec<u8>, Object)> {
-    let filtros = filtros(documento, flujo)?;
-    let (ultimo, encima) = filtros.split_last()?;
-    if !es_dct(ultimo) {
+struct ImagenLimpia {
+    contenido: Vec<u8>,
+    filtro: &'static str,
+    parametros: Object,
+}
+
+/// La imagen sin datos y con solo su propio filtro; `None` si no es de las que traen datos o si no
+/// se entiende: entonces decide `revisar`.
+fn imagen_limpia(documento: &Document, flujo: &Stream) -> Option<ImagenLimpia> {
+    let mut filtros = filtros(documento, flujo)?;
+    let filtro = filtros.pop()?;
+    let encima = filtros.len();
+    let (filtro, contenido) = if es_dct(&filtro) {
+        let jpg = decodificar(documento, flujo, encima)?;
+        ("DCTDecode", jpg_sin_datos(&jpg).ok()?)
+    } else if filtro == b"JPXDecode" {
+        let jp2 = decodificar(documento, flujo, encima)?;
+        ("JPXDecode", jp2_sin_datos(&jp2)?)
+    } else {
         return None;
-    }
-    let jpg = jpg_sin_datos(&decodificar(documento, flujo, encima.len())?).ok()?;
+    };
     let parametros = match parametros(documento, flujo) {
-        Object::Array(mut partes) if encima.len() < partes.len() => {
-            partes.swap_remove(encima.len())
-        }
+        Object::Array(mut partes) if encima < partes.len() => partes.swap_remove(encima),
         Object::Array(_) => Object::Null,
         uno => uno,
     };
-    Some((jpg, parametros))
+    Some(ImagenLimpia {
+        contenido,
+        filtro,
+        parametros,
+    })
 }
 
-/// Busca las firmas en todo el JPG, sin leer segmentos: un error de `jpg_sin_datos` no la engaña.
-fn jpg_con_datos(documento: &Document, flujo: &Stream) -> bool {
+/// Busca las firmas en toda la imagen, sin leer segmentos ni cajas: un error de los que la limpian
+/// no la engaña.
+fn imagen_con_datos(documento: &Document, flujo: &Stream) -> bool {
     let Some(filtros) = filtros(documento, flujo) else {
         return true;
     };
-    let Some(encima) = filtros.iter().position(|filtro| es_dct(filtro)) else {
+    let Some(encima) = filtros
+        .iter()
+        .position(|filtro| es_dct(filtro) || filtro == b"JPXDecode")
+    else {
         return false;
     };
-    decodificar(documento, flujo, encima)
-        .is_none_or(|jpg| FIRMAS_DE_DATOS.iter().any(|firma| contiene(&jpg, firma)))
+    decodificar(documento, flujo, encima).is_none_or(|imagen| {
+        con_miniatura(&imagen) || FIRMAS_DE_DATOS.iter().any(|firma| contiene(&imagen, firma))
+    })
 }
 
-fn contiene(datos: &[u8], firma: &[u8]) -> bool {
-    datos
-        .iter()
-        .enumerate()
-        .any(|(inicio, byte)| *byte == firma[0] && datos[inicio..].starts_with(firma))
+/// `FF E0`, el largo, `JFIF`, siete bytes y las medidas de la miniatura.
+fn con_miniatura(imagen: &[u8]) -> bool {
+    let mut desde = 0;
+    while let Some(inicio) = par(imagen, desde, |a, b| (a == 0xFF) & (b == 0xE0)) {
+        let cola = &imagen[inicio..];
+        let es_jfif = cola.get(4..9) == Some(b"JFIF\0");
+        let trae_medidas = cola.get(2..4) >= Some(&[0, 16]);
+        if es_jfif && trae_medidas && cola.get(16..18) != Some(&[0, 0]) {
+            return true;
+        }
+        desde = inicio + 1;
+    }
+    false
 }
 
 /// Lo que nunca debe quedar en un diccionario del archivo que sale.
@@ -876,12 +760,14 @@ fn delata(documento: &Document, de: &Dictionary) -> bool {
         || de.has(b"Metadata")
         || de.has(b"PieceInfo")
         || nombre(documento, de, b"Type") == Some(b"Metadata")
+        || nombre(documento, de, b"Subtype") == Some(b"Widget")
         || nombre(documento, de, b"S") == Some(b"JavaScript")
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::errores::NO_ES_IMAGEN;
 
     const EXIF: &[u8] = b"Exif\0\0GPS-SECRETO";
 
@@ -944,7 +830,7 @@ mod pruebas {
     }
 
     fn limpio(documento: &mut Document, paginas: &[ObjectId]) -> Vec<u8> {
-        limpiar(documento, paginas);
+        limpiar(documento, paginas).unwrap();
         guardado(documento, paginas)
     }
 
@@ -990,6 +876,7 @@ mod pruebas {
         let propio = d.add_object(dictionary! {
             "Subtype" => "Widget",
             "Parent" => campo,
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
             "AP" => dictionary! { "N" => apariencia },
         });
         d.objects.insert(
@@ -1046,14 +933,10 @@ mod pruebas {
 
         assert!(!tiene(&bytes, "SECRETO"));
         assert!(tiene(&bytes, "se queda") && tiene(&bytes, "VISIBLE"));
+        assert!(!tiene(&bytes, "nombre-del-campo") && !tiene(&bytes, "Widget"));
         let quedan = anotaciones(&d, quedada);
-        assert_eq!(quedan.len(), 2);
-        let widget = &quedan[0];
-        assert!(!widget.has(b"Parent") && !widget.has(b"Kids"));
-        assert_eq!(widget.get(b"FT").unwrap().as_name().unwrap(), b"Tx");
-        assert_eq!(widget.get(b"V").unwrap().as_str().unwrap(), b"VISIBLE");
-        assert!(widget.has(b"T") && widget.has(b"DA") && widget.has(b"AP"));
-        assert!(!quedan[1].has(b"IRT"));
+        assert_eq!(quedan.len(), 1);
+        assert!(!quedan[0].has(b"IRT"));
     }
 
     #[test]
@@ -1267,10 +1150,9 @@ mod pruebas {
             !tiene(&bytes, "/Thumb") && !tiene(&bytes, "/StructParents") && !tiene(&bytes, "/Tabs")
         );
         let quedan = anotaciones(&d, quedada);
-        assert_eq!(quedan.len(), 10);
+        assert_eq!(quedan.len(), 8);
         assert!(quedan[..7].iter().all(|a| !a.has(b"A") && !a.has(b"T")));
-        assert_eq!(quedan[8].get(b"T").unwrap().as_str().unwrap(), b"campo");
-        assert_eq!(quedan[9].get(b"V").unwrap().as_name().unwrap(), b"Off");
+        assert!(!tiene(&bytes, "campo") && !tiene(&bytes, "Widget"));
     }
 
     #[test]
@@ -1322,7 +1204,7 @@ mod pruebas {
             .unwrap()
             .set("Parent", quedada);
 
-        limpiar(&mut d, &[quedada]);
+        limpiar(&mut d, &[quedada]).unwrap();
 
         assert_eq!(una_revision(&mut d, 1), Ok(()));
     }
@@ -1387,6 +1269,11 @@ mod pruebas {
         jpg
     }
 
+    // Miniatura de un pixel.
+    const CON_MINIATURA: &[u8] = b"JFIF\0\x01\x02\0\0\x01\0\x01\x01\x01rgb";
+    const SIN_MINIATURA: &[u8] = b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0";
+    const XMP_DE_JP2: &[u8] =
+        b"\0\0\0\x1buuid\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xacxmp";
     const COMPRIMIDO: &[u8] = &[1, 2, 0xFF, 0x00, 0xFF, 0xD0, 3, 0xFF, 0xD7, 4];
 
     #[test]
@@ -1426,6 +1313,26 @@ mod pruebas {
             &jfif, &icc, &adobe, &tabla, &barrido, COMPRIMIDO, &barrido, COMPRIMIDO, fin,
         ]);
         assert_eq!(jpg_sin_datos(&con_datos), Ok(sin_datos));
+    }
+
+    #[test]
+    fn el_jpg_pierde_sus_miniaturas_y_lo_que_no_se_usa_para_verlo() {
+        let imagen = [&segmento_de(0xDA, &[0]), COMPRIMIDO, &[0xFF, 0xD9]].concat();
+        let con_todo = jpg_de(&[
+            &segmento_de(0xE0, CON_MINIATURA),
+            &segmento_de(0xE0, b"JFXX\0\x10mini"),
+            &segmento_de(0xEE, b"Adobe\0\x64\0\0\0\0\x01SECRETO"),
+            &segmento_de(0xEE, b"otro"),
+            &segmento_de(0xF0, b"SECRETO"),
+            &imagen,
+        ]);
+        let limpio = jpg_de(&[
+            &segmento_de(0xE0, SIN_MINIATURA),
+            &segmento_de(0xEE, b"Adobe\0\x64\0\0\0\0\x01"),
+            &imagen,
+        ]);
+        assert_eq!(jpg_sin_datos(&con_todo), Ok(limpio.clone()));
+        assert!(con_miniatura(&con_todo) && !con_miniatura(&limpio));
     }
 
     #[test]
@@ -1524,8 +1431,31 @@ mod pruebas {
 
         let roto_con_datos = [b"xx".as_slice(), EXIF].concat();
         let (mut d, hoja, _) = con_imagen("DCTDecode".into(), roto_con_datos);
-        limpiar(&mut d, &[hoja]);
+        limpiar(&mut d, &[hoja]).unwrap();
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
+    }
+
+    #[test]
+    fn el_jpeg_2000_queda_sin_datos_y_el_que_no_se_entiende_no_pasa() {
+        let firma = b"\0\0\0\x0cjP  \r\n\x87\n";
+        let imagen = b"\0\0\0\x0cjp2cdato";
+        let con_datos = [firma, XMP_DE_JP2, imagen].concat();
+        let (mut d, hoja, id) = con_imagen("JPXDecode".into(), con_datos);
+        assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
+        limpio(&mut d, &[hoja]);
+        let flujo = d.get_object(id).unwrap().as_stream().unwrap();
+        assert_eq!(flujo.content, [firma.as_slice(), imagen].concat());
+
+        let sin_cajas = [b"\xff\x4f\xff\x51".as_slice(), XMP_DE_JP2].concat();
+        let (mut d, hoja, _) = con_imagen("JPXDecode".into(), sin_cajas);
+        limpiar(&mut d, &[hoja]).unwrap();
+        assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
+
+        let sin_datos = b"\xff\x4f\xff\x51imagen".to_vec();
+        let (mut d, hoja, id) = con_imagen("JPXDecode".into(), sin_datos.clone());
+        limpio(&mut d, &[hoja]);
+        let flujo = d.get_object(id).unwrap().as_stream().unwrap();
+        assert_eq!(flujo.content, sin_datos);
     }
 
     fn sana() -> (Document, ObjectId) {
@@ -1544,6 +1474,7 @@ mod pruebas {
         let culpables: Vec<Object> = vec![
             dictionary! { "Type" => "Page" }.into(),
             dictionary! { "Dentro" => vec![dictionary! { "Type" => "Page" }.into()] }.into(),
+            dictionary! { "Subtype" => "Widget" }.into(),
             dictionary! { "Metadata" => 1 }.into(),
             dictionary! { "PieceInfo" => Dictionary::new() }.into(),
             Stream::new(dictionary! { "Type" => "Metadata" }, b"<x/>".to_vec()).into(),
@@ -1557,6 +1488,17 @@ mod pruebas {
                 jpg_de(&[&segmento_de(0xE1, b"http://ns.adobe.com/xap/1.0/\0<x/>")]),
             )
             .into(),
+            Stream::new(
+                dictionary! { "Filter" => "DCTDecode" },
+                jpg_de(&[&segmento_de(0xE0, b"JFXX\0\x10mini")]),
+            )
+            .into(),
+            Stream::new(
+                dictionary! { "Filter" => "DCTDecode" },
+                jpg_de(&[&segmento_de(0xE0, CON_MINIATURA)]),
+            )
+            .into(),
+            Stream::new(dictionary! { "Filter" => "JPXDecode" }, XMP_DE_JP2.to_vec()).into(),
         ];
         for culpable in culpables {
             let (mut d, _) = sana();
@@ -1605,9 +1547,9 @@ mod pruebas {
 
         let inicio = std::time::Instant::now();
         let mut todas = d.clone();
-        limpiar(&mut todas, &ids);
+        limpiar(&mut todas, &ids).unwrap();
         let limpiar_todas = inicio.elapsed();
-        limpiar(&mut d, mitad);
+        limpiar(&mut d, mitad).unwrap();
         let mut bytes = Vec::new();
         todas.save_modern(&mut bytes).unwrap();
         let inicio = std::time::Instant::now();

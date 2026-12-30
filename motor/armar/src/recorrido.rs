@@ -1,0 +1,296 @@
+//! El recorrido completo por las funciones que exporta el módulo: lo que promete PDF Paisa.
+use crate::errores::QUEDO_ALGO;
+use crate::{comun, lectura};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+
+type Hojas<'a> = &'a [(usize, usize, i32)];
+
+fn meter(datos: &[u8]) -> (*const u8, usize) {
+    let puntero = comun::reservar(datos.len());
+    // SAFETY: `reservar` acaba de entregar `datos.len()` bytes en `puntero`.
+    unsafe { std::ptr::copy_nonoverlapping(datos.as_ptr(), puntero, datos.len()) };
+    (puntero, datos.len())
+}
+
+fn abrir(pdf: &[u8]) {
+    crate::ESTADO.take();
+    let (puntero, largo) = meter(pdf);
+    assert!(crate::agregar_pdf(puntero, largo) > 0);
+}
+
+fn pedir(inicio: u32, total: u32, hojas: Hojas) {
+    assert!(crate::nueva_salida(inicio, total) >= 0);
+    for &(archivo, pagina, giro) in hojas {
+        assert!(crate::pagina(archivo, pagina, giro) > 0);
+    }
+}
+
+fn recoger() -> Result<Vec<Document>, i32> {
+    let total = crate::exportar();
+    if total < 0 {
+        return Err(total);
+    }
+    let salidas = 0..total as usize;
+    Ok(salidas
+        .map(|indice| {
+            let largo = crate::largo_salida(indice) as usize;
+            // SAFETY: `salida` y `largo_salida` describen un mismo vector guardado en el estado.
+            let bytes = unsafe { std::slice::from_raw_parts(crate::salida(indice), largo) };
+            Document::load_mem(bytes).unwrap()
+        })
+        .collect())
+}
+
+fn exportar(pdf: &[u8], hojas: Hojas) -> Result<Document, i32> {
+    abrir(pdf);
+    pedir(1, hojas.len() as u32, hojas);
+    recoger().map(|mut salidas| salidas.remove(0))
+}
+
+/// Todo lo que dice un documento, también dentro de sus flujos.
+fn todo(documento: &Document) -> String {
+    let objetos = documento.objects.values().map(|objeto| {
+        let contenido = objeto.as_stream().ok().map(|flujo| {
+            let leido = lectura::completo(documento, flujo);
+            String::from_utf8_lossy(&leido.unwrap_or((&flujo.content).into())).into_owned()
+        });
+        format!("{objeto:?} {}", contenido.unwrap_or_default())
+    });
+    objetos.collect::<Vec<_>>().join("\n")
+}
+
+fn pdf(mut documento: Document, hojas: Vec<Dictionary>, mut catalogo: Dictionary) -> Vec<u8> {
+    let arbol = documento.new_object_id();
+    let hijas: Vec<Object> = hojas
+        .into_iter()
+        .map(|mut hoja| {
+            hoja.set("Type", "Page");
+            hoja.set("Parent", arbol);
+            documento.add_object(hoja).into()
+        })
+        .collect();
+    let medios = vec![0.into(), 0.into(), 612.into(), 792.into()];
+    documento.set_object(
+        arbol,
+        dictionary! {
+            "Type" => "Pages", "Count" => hijas.len() as i64, "Kids" => hijas, "MediaBox" => medios,
+        },
+    );
+    catalogo.set("Type", "Catalog");
+    catalogo.set("Pages", arbol);
+    let catalogo = documento.add_object(catalogo);
+    documento.trailer.set("Root", catalogo);
+    let mut bytes = Vec::new();
+    documento.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn flujo(documento: &mut Document, de: Dictionary, contenido: &str) -> ObjectId {
+    documento.add_object(Stream::new(de, contenido.as_bytes().to_vec()))
+}
+
+fn caja() -> Object {
+    vec![0.into(), 0.into(), 10.into(), 10.into()].into()
+}
+
+fn forma(documento: &mut Document, contenido: &str) -> ObjectId {
+    let de = dictionary! { "Subtype" => "Form", "BBox" => caja() };
+    flujo(documento, de, contenido)
+}
+
+#[test]
+fn la_misma_hoja_dos_veces_sale_con_dos_objetos_y_dos_numeros() {
+    let mut d = Document::with_version("1.7");
+    let contenido = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f");
+    let hoja = dictionary! { "Contents" => contenido, "Rotate" => 90 };
+    abrir(&pdf(d, vec![hoja], Dictionary::new()));
+    pedir(1, 3, &[(0, 1, 0), (0, 1, 180)]);
+    pedir(3, 3, &[(0, 1, 0)]);
+    assert_eq!(crate::numerar(1, 1, 1, 12.0), 0);
+
+    let salidas = recoger().unwrap();
+
+    let hojas: Vec<ObjectId> = salidas[0].page_iter().collect();
+    assert_eq!(hojas.len(), 2);
+    assert_ne!(hojas[0], hojas[1]);
+    let giros = hojas.iter().map(|&hoja| {
+        salidas[0]
+            .get_dictionary(hoja)
+            .unwrap()
+            .get(b"Rotate")
+            .unwrap()
+    });
+    assert!(giros.eq([&Object::from(90), &Object::from(270)]));
+    let sellos = |documento: &Document, hoja| {
+        let contenido = documento.get_page_content(hoja);
+        ["1", "2", "3"].map(|numero| {
+            // «N de 3» en hexadecimal.
+            let sello = format!("<{:02x}2064652033>", numero.as_bytes()[0]);
+            String::from_utf8_lossy(&contenido)
+                .to_lowercase()
+                .contains(&sello)
+        })
+    };
+    assert_eq!(sellos(&salidas[0], hojas[0]), [true, false, false]);
+    assert_eq!(sellos(&salidas[0], hojas[1]), [false, true, false]);
+    let sola = salidas[1].page_iter().next().unwrap();
+    assert_eq!(sellos(&salidas[1], sola), [false, false, true]);
+}
+
+/// Dos hojas que comparten recursos; solo la segunda usa la imagen secreta. La primera la arma
+/// `usar` con un contenido ilegible y esos recursos.
+fn con_ilegible(usar: impl FnOnce(&mut Document, ObjectId, ObjectId) -> Dictionary) -> Vec<u8> {
+    let mut d = Document::with_version("1.7");
+    let secreta = flujo(&mut d, dictionary! { "Subtype" => "Image" }, "SECRETO");
+    let recursos = d.add_object(dictionary! { "XObject" => dictionary! { "Im" => secreta } });
+    let de = dictionary! {
+        "Filter" => "Raro", "Resources" => recursos, "PatternType" => 1, "Subtype" => "Form",
+        "BBox" => caja(),
+    };
+    let ilegible = flujo(&mut d, de, "????");
+    let primera = usar(&mut d, ilegible, recursos);
+    let contenido = flujo(&mut d, Dictionary::new(), "/Im Do");
+    let segunda = dictionary! { "Contents" => contenido, "Resources" => recursos };
+    pdf(d, vec![primera, segunda], Dictionary::new())
+}
+
+#[test]
+fn un_contenido_ilegible_no_arrastra_lo_de_una_hoja_que_no_sale() {
+    let que_nombra = |d: &mut Document, clase: &str, objeto: Object| {
+        let contenido = flujo(d, Dictionary::new(), "/Uno Do /Uno 9 Tf /Uno scn");
+        let recursos = dictionary! { clase => dictionary! { "Uno" => objeto } };
+        dictionary! { "Contents" => contenido, "Resources" => recursos }
+    };
+    let casos = [
+        con_ilegible(
+            |_, ilegible, recursos| dictionary! { "Contents" => ilegible, "Resources" => recursos },
+        ),
+        con_ilegible(|d, ilegible, _| que_nombra(d, "XObject", ilegible.into())),
+        con_ilegible(|d, ilegible, _| que_nombra(d, "Pattern", ilegible.into())),
+        con_ilegible(|_, ilegible, _| {
+            let apariencia = dictionary! { "N" => ilegible };
+            let nota = dictionary! { "Subtype" => "Stamp", "AP" => apariencia, "Rect" => caja() };
+            dictionary! { "Annots" => vec![nota.into()] }
+        }),
+        con_ilegible(|_, ilegible, _| {
+            let apariencia = dictionary! { "N" => ilegible };
+            let campo = dictionary! { "Subtype" => "Widget", "AP" => apariencia, "Rect" => caja() };
+            dictionary! { "Annots" => vec![campo.into()] }
+        }),
+        con_ilegible(|d, _, recursos| {
+            let glifo = flujo(d, dictionary! { "Filter" => "Raro" }, "????");
+            let letra = dictionary! {
+                "Subtype" => "Type3", "Resources" => recursos,
+                "CharProcs" => dictionary! { "a" => glifo },
+            };
+            let letra = d.add_object(letra);
+            que_nombra(d, "Font", letra.into())
+        }),
+    ];
+    for (caso, pdf) in casos.iter().enumerate() {
+        assert_eq!(
+            exportar(pdf, &[(0, 1, 0)]).err(),
+            Some(QUEDO_ALGO),
+            "caso {caso}"
+        );
+        let completa = exportar(pdf, &[(0, 2, 0), (0, 1, 0)]).unwrap();
+        assert!(todo(&completa).contains("SECRETO"), "caso {caso}");
+        let otra = exportar(pdf, &[(0, 2, 0)]).unwrap();
+        assert!(todo(&otra).contains("SECRETO"), "caso {caso}");
+    }
+}
+
+#[test]
+fn lo_ilegible_que_tampoco_sale_no_detiene_la_exportacion() {
+    let pdf = con_ilegible(|d, ilegible, _| {
+        let nuevos = dictionary! { "XObject" => dictionary! { "Uno" => ilegible } };
+        let contenido = flujo(d, Dictionary::new(), "0 0 9 9 re f");
+        dictionary! { "Contents" => contenido, "Resources" => nuevos }
+    });
+    let salida = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+    assert!(!todo(&salida).contains("SECRETO"));
+}
+
+#[test]
+fn los_campos_llenos_salen_pintados_y_sin_su_nombre_ni_su_valor() {
+    let mut d = Document::with_version("1.7");
+    let suya = forma(&mut d, "(A LA VISTA) Tj");
+    let ajena = forma(&mut d, "(SECRETO) Tj");
+    let padre = d.new_object_id();
+    let campo = |apariencia: ObjectId, banderas: i64| {
+        let apariencia = dictionary! { "N" => apariencia };
+        dictionary! {
+            "Subtype" => "Widget", "Parent" => padre, "Rect" => caja(), "AP" => apariencia,
+            "F" => banderas,
+        }
+    };
+    let visible = d.add_object(campo(suya, 4));
+    let oculto = d.add_object(campo(ajena, 2));
+    let de_la_otra = d.add_object(campo(ajena, 4));
+    d.set_object(
+        padre,
+        dictionary! {
+            "FT" => "Tx", "T" => Object::string_literal("SECRETO-NOMBRE"),
+            "V" => Object::string_literal("SECRETO-VALOR"),
+            "Kids" => vec![visible.into(), oculto.into(), de_la_otra.into()],
+        },
+    );
+    let contenido = flujo(&mut d, Dictionary::new(), "(la hoja) Tj");
+    let primera = dictionary! {
+        "Contents" => contenido, "Annots" => vec![visible.into(), oculto.into()],
+    };
+    let segunda = dictionary! { "Annots" => vec![de_la_otra.into()] };
+    let formulario = dictionary! { "Fields" => vec![padre.into()] };
+    let pdf = pdf(
+        d,
+        vec![primera, segunda],
+        dictionary! { "AcroForm" => formulario },
+    );
+
+    let salida = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+
+    let dicho = todo(&salida);
+    assert!(dicho.contains("la hoja") && dicho.contains("A LA VISTA"));
+    assert!(
+        !dicho.contains("SECRETO") && !dicho.contains("Widget"),
+        "{dicho}"
+    );
+}
+
+#[test]
+fn las_capas_de_las_hojas_que_no_salen_no_dejan_su_nombre() {
+    let mut d = Document::with_version("1.7");
+    let mut capa = |nombre: &str| {
+        d.add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal(nombre) })
+    };
+    let capas = ["visible", "apagada", "SECRETO"].map(&mut capa);
+    let hoja = |d: &mut Document, usadas: &[ObjectId]| {
+        let suyas: Dictionary = (0..)
+            .map(|numero| format!("C{numero}").into_bytes())
+            .zip(usadas.iter().map(|&capa| capa.into()))
+            .collect();
+        let contenido = flujo(d, Dictionary::new(), "/OC /C0 BDC EMC /OC /C1 BDC EMC");
+        dictionary! {
+            "Contents" => contenido, "Resources" => dictionary! { "Properties" => suyas },
+        }
+    };
+    let hojas = vec![hoja(&mut d, &capas[..2]), hoja(&mut d, &capas[2..])];
+    let todas = capas.map(Object::from).to_vec();
+    let vista = dictionary! { "OFF" => vec![capas[1].into(), capas[2].into()] };
+    let propiedades = dictionary! { "OCGs" => todas, "D" => vista };
+    let pdf = pdf(d, hojas, dictionary! { "OCProperties" => propiedades });
+
+    let salida = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+
+    let dicho = todo(&salida);
+    assert!(dicho.contains("visible") && dicho.contains("apagada"));
+    assert!(!dicho.contains("SECRETO"));
+    let catalogo = salida.catalog().unwrap();
+    let propiedades = catalogo.get(b"OCProperties").unwrap().as_dict().unwrap();
+    assert_eq!(
+        propiedades.get(b"OCGs").unwrap().as_array().unwrap().len(),
+        2
+    );
+    let vista = propiedades.get(b"D").unwrap().as_dict().unwrap();
+    assert_eq!(vista.get(b"OFF").unwrap().as_array().unwrap().len(), 1);
+}
