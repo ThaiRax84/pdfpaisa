@@ -206,7 +206,9 @@ test('no queda cookie, almacenamiento ni PDF guardado', async () => {
     return [document.cookie, localStorage.length, sessionStorage.length, bases.length, rutas.sort()];
   })()`);
   assert.deepEqual(guardado, ['', 0, 0, 0, [
-    '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs', '/motor.mjs',
+    '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs',
+    '/mesa/documento.mjs', '/mesa/entrada.mjs', '/mesa/pedidos.mjs', '/mesa/salida.mjs',
+    '/motor.mjs',
     '/pdf.mjs', '/telefono', '/telefono.mjs',
   ]]);
 });
@@ -297,7 +299,7 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
 
   // La pestaña nueva se navega hasta que la anterior soltó el service worker.
   const nueva = await chrome.abrirPagina();
-  const { activada } = await nueva.vigilarRelevo();
+  const { activada } = await nueva.vigilarRelevo(direccion);
   await pestana.cerrar();
   await activada;
   pestana = nueva;

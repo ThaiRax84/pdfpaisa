@@ -104,11 +104,13 @@ export async function abrirChrome() {
       errores,
       trabajadores,
       // Se llama con la versión nueva ya esperando; la promesa devuelta avisa cuando queda activa.
-      async vigilarRelevo() {
+      // Chrome también cuenta los service workers de sus extensiones, que no son del sitio.
+      async vigilarRelevo(sitio) {
         let esperando;
         const activada = new Promise((listo) => {
           eventos.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
-            for (const { versionId, status } of versions) {
+            const suyas = versions.filter(({ scriptURL }) => scriptURL.startsWith(sitio));
+            for (const { versionId, status } of suyas) {
               if (status === 'installed') esperando = versionId;
               else if (versionId === esperando && status === 'activated') listo();
             }
