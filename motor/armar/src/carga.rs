@@ -190,7 +190,7 @@ fn borrados_en(bytes: &[u8], definiciones: &[Definicion]) -> HashSet<u32> {
     let Some(lugar) = flujos.map(|una| una.lugar).chain(lugar).max() else {
         return HashSet::new();
     };
-    let base = buscar(bytes, b"%PDF-");
+    let base = buscar(&bytes[..lugar], b"%PDF-");
     let cabeza = if base.is_some() { b"" } else { CABEZA };
     let anuncio = cabeza.len() + lugar - base.unwrap_or(0);
     let anuncio = format!("\nstartxref\n{anuncio}\n%%EOF\n");
@@ -670,6 +670,7 @@ pub mod pruebas {
             borrada.replace("startxref", "startxxxx"),
             borrada.replace("startxref\n", "startxref\n9"),
             borrada.replace("%PDF-1.4\n", ""),
+            borrada.replace("%PDF-1.4\n", "") + "%PDF-1.4\n",
         ];
         for (caso, rota) in casos.iter().enumerate() {
             let documento = cargar(rota.as_bytes()).unwrap();
