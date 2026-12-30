@@ -1,7 +1,7 @@
 // Las opciones de descarga y la vista previa de la hoja con su número y su marca de agua.
 import { cadaN, porRangos, soloElegidas, todoJunto, unaPorHoja } from '../mesa/documento.mjs';
 import { plural } from './avisos.mjs';
-import { errorDeEntero, leerEntero, mostrarError } from './campos.mjs';
+import { errorDeEntero, errorDeMarca, leerEntero, mostrarError } from './campos.mjs';
 
 // Las mismas medidas, grises y letra con los que escribe el motor (motor/armar/src/sellos.rs): la
 // vista previa tiene que coincidir con lo que se descarga.
@@ -24,7 +24,7 @@ const ROTULOS = {
 };
 
 // Donde puede haber un error: cada uno tiene su lugar junto al campo.
-const CON_ERROR = ['elegidas', 'cada', 'rangos', 'num-inicio', 'num-tam'];
+const CON_ERROR = ['elegidas', 'cada', 'rangos', 'num-inicio', 'num-tam', 'marca-texto'];
 // Por identificador del campo, el menor y el mayor que admite.
 const LIMITES = { cada: [1, 999], 'num-inicio': [0, 99999], 'num-tam': [6, 36] };
 
@@ -81,31 +81,34 @@ function sellosPara({ numerar, lugar, forma, inicio, tam, marcar, marca, marcaTa
           inicio,
         }
       : undefined,
-    marca:
-      marcar && marca.trim()
-        ? { texto: marca.normalize('NFC'), tamano: marcaTam, opacidad: marcaOpa / 100 }
-        : undefined,
+    marca: marcar
+      ? { texto: marca.normalize('NFC'), tamano: marcaTam, opacidad: marcaOpa / 100 }
+      : undefined,
   };
 }
 
-// Lo que se descargaría y, por campo, lo que está mal. Lo que no se va a usar no cuenta, y un número
+const sinErrores = (errores) => !Object.values(errores).some(Boolean);
+
+// Lo que se descargaría y, por campo, lo que está mal. Lo que no se va a usar no cuenta, y un sello
 // con algo mal no se pone: la vista previa no inventa otro.
 export function planDe(mesa, opciones) {
-  const { modo, numerar, inicio, tam } = opciones;
+  const { modo, numerar, inicio, tam, marcar, marca } = opciones;
   const { salidas, error } = salidasDe(mesa, opciones);
   const delNumero = numerar && {
     'num-inicio': errorDeEntero(inicio, LIMITES['num-inicio']),
     'num-tam': errorDeEntero(tam, LIMITES['num-tam']),
   };
-  const errores = { [modo]: error, ...delNumero };
+  const deLaMarca = marcar && { 'marca-texto': errorDeMarca(marca) };
+  const errores = { [modo]: error, ...delNumero, ...deLaMarca };
   return {
     salidas,
     error,
     errores,
-    vale: !Object.values(errores).some(Boolean) && salidas.flat().length > 0,
+    vale: sinErrores(errores) && salidas.flat().length > 0,
     sellos: sellosPara({
       ...opciones,
-      numerar: numerar && !error && !Object.values(delNumero).some(Boolean),
+      numerar: numerar && !error && sinErrores(delNumero),
+      marcar: marcar && sinErrores(deLaMarca),
     }),
   };
 }

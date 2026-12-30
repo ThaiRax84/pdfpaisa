@@ -167,7 +167,10 @@
         <div class="bloque">
           <label class="prende"><input type="checkbox" id="marcar"><span>Poner marca de agua</span></label>
           <div class="detalle una" id="detalle-marcar" hidden>
-            <label class="campo"><span>Texto</span><input type="text" id="marca-texto" value="COPIA" maxlength="60"></label>
+            <div>
+              <label class="campo"><span>Texto</span><input type="text" id="marca-texto" value="COPIA" aria-describedby="error-marca-texto"></label>
+              <p class="error" id="error-marca-texto" aria-live="polite"></p>
+            </div>
             <label class="campo desliza"><span>Tamaño</span><output id="o-tam"></output><input type="range" id="marca-tam" min="24" max="180" step="4" value="120"></label>
             <label class="campo desliza"><span>Opacidad</span><output id="o-opa"></output><input type="range" id="marca-opa" min="5" max="100" step="5" value="20"></label>
           </div>
