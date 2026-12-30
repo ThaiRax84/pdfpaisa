@@ -347,7 +347,7 @@ function crearArrastre({ lista, superficie, leer, hacer, nodoDe }) {
   return { acabaDeArrastrar: () => acabaDeArrastrar };
 }
 
-function crearVisor({ pedidos, leer, miniaturas, puestoDe, hacer }) {
+function crearVisor({ pedidos, leer, miniaturas, sellar, hacer }) {
   const dialogo = document.querySelector('#d-ver');
   const caja = document.querySelector('#ver-hoja');
   let lugar = 0;
@@ -360,7 +360,6 @@ function crearVisor({ pedidos, leer, miniaturas, puestoDe, hacer }) {
   }
 
   function pintar(hoja, url) {
-    const { opciones } = leer();
     const { medida } = miniaturas.de(hoja.clave);
     const vista = comoSeVe(medida, hoja.giro);
     const svg = copiaDe('t-ver');
@@ -369,7 +368,7 @@ function crearVisor({ pedidos, leer, miniaturas, puestoDe, hacer }) {
     fondo.setAttribute('width', vista.ancho);
     fondo.setAttribute('height', vista.alto);
     pintarPagina(svg.querySelector('.c'), medida, hoja.giro, url);
-    pintarSellos(svg.querySelector('.s'), opciones, vista, puestoDe(hoja, lugar));
+    sellar(svg.querySelector('.s'), hoja, lugar, vista);
     caja.replaceChildren(svg);
   }
 
@@ -482,8 +481,7 @@ const PONER = {
   color: (nodo, clase) => (nodo.querySelector('.pie').className = `pie ${clase}`),
   caja: (nodo, caja) => nodo.querySelector('.papel > svg').setAttribute('viewBox', caja),
   pagina: (nodo, _, { medida, giro, url }) => pintarPagina(nodo.querySelector('.c'), medida, giro, url),
-  sellos: (nodo, _, { opciones, vista, puesto }) =>
-    pintarSellos(nodo.querySelector('.s'), opciones, vista, puesto),
+  sellos: (nodo, _, { sellos, vista, puesto }) => pintarSellos(nodo.querySelector('.s'), sellos, vista, puesto),
 };
 
 const MUEVEN = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
@@ -517,6 +515,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
   const pintado = new WeakMap();
   let lugares = new Map();
   let reparto;
+  let sellos;
 
   const nodoDe = (clave) => nodos.get(clave);
   const miniaturas = crearMiniaturas({
@@ -528,7 +527,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
     alFallar: (archivo, error) => hacer('fallo-de-dibujo', { archivo, error }),
   });
   const arrastre = crearArrastre({ lista, superficie, leer, hacer, nodoDe });
-  const visor = crearVisor({ pedidos, leer, miniaturas, puestoDe, hacer });
+  const visor = crearVisor({ pedidos, leer, miniaturas, sellar, hacer });
 
   // El lugar con el que la hoja se numera; sin reparto válido, el que tiene en la mesa.
   function puestoDe({ clave }, i) {
@@ -538,8 +537,12 @@ export function crearHojas({ pedidos, leer, hacer }) {
     return suyo && { orden: suyo.orden, total };
   }
 
+  function sellar(grupo, hoja, i, vista) {
+    pintarSellos(grupo, sellos, vista, puestoDe(hoja, i));
+  }
+
   function datosDe(hoja, i) {
-    const { mesa, foco, archivos, opciones } = leer();
+    const { mesa, foco, archivos } = leer();
     const { clave, pagina, giro } = hoja;
     const { letra, clase } = archivos.get(hoja.archivo);
     const n = mesa.hojas.length;
@@ -571,9 +574,9 @@ export function crearHojas({ pedidos, leer, hacer }) {
         caja: `0 0 ${vista.ancho} ${vista.alto}`,
         pagina: `${url} ${giro} ${medida.ancho} ${medida.alto}`,
         // Sin imagen la hoja es un hueco en blanco: no lleva número ni marca.
-        sellos: url ? `${claveDeSellos(opciones, puesto)} ${vista.ancho} ${vista.alto}` : '',
+        sellos: url ? `${claveDeSellos(sellos, puesto)} ${vista.ancho} ${vista.alto}` : '',
       },
-      opciones,
+      sellos,
       medida,
       giro,
       url,
@@ -615,6 +618,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
   function pintar(plan, { animar = false } = {}) {
     const { mesa, opciones } = leer();
     reparto = repartoDe(plan, opciones);
+    sellos = plan.sellos;
     lugares = new Map(mesa.hojas.map(({ clave }, i) => [clave, i]));
     for (const clave of [...nodos.keys()]) if (!lugares.has(clave)) retirar(clave);
     const antes =

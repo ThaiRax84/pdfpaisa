@@ -17,9 +17,10 @@ import {
 } from './mesa/documento.mjs';
 import { crearPedidos } from './mesa/pedidos.mjs';
 import { copiaDe, crearAvisos, plural } from './pantalla/avisos.mjs';
+import { errorDeEntero, leerEntero, mostrarError } from './pantalla/campos.mjs';
 import { crearDescarga } from './pantalla/descarga.mjs';
 import { cortarDespues, crearHojas, seguirHojas } from './pantalla/hojas.mjs';
-import { crearPanel, opcionesIniciales, salidasDe, sellosPara } from './pantalla/panel.mjs';
+import { crearPanel, opcionesIniciales, planDe } from './pantalla/panel.mjs';
 
 // Los mismos pasos que guarda la mesa: así cada paso de aquí tiene el suyo allá.
 const PASOS = 100;
@@ -57,7 +58,7 @@ const hojas = crearHojas({ pedidos, leer, hacer });
 const panel = crearPanel({ leer, hacer, lamina: hojas.lamina });
 const descarga = crearDescarga({ pedidos, avisos });
 
-const salidas = () => salidasDe(estado.mesa, estado.opciones);
+const planActual = () => planDe(estado.mesa, estado.opciones);
 const lugarDe = (buscada) => estado.mesa.hojas.findIndex(({ clave }) => clave === buscada);
 const elegidasEnOrden = () =>
   estado.mesa.hojas.filter(({ clave }) => estado.mesa.elegidas.has(clave)).map(({ clave }) => clave);
@@ -155,7 +156,7 @@ function pintar({ animar = false } = {}) {
   if (!hayHojas && panel.abierto()) panel.abrir(false);
   const teniaFoco = hojas.tieneFoco();
   asentarFoco();
-  const plan = salidas();
+  const plan = planActual();
   hojas.pintar(plan, { animar });
   if (teniaFoco) hojas.enfocar(estado.foco);
   pintarCejas();
@@ -278,7 +279,14 @@ function correr(pedido, paso) {
   hojas.asomar(claves[0]);
 }
 
-const lugaresParaMover = (claves) => estado.mesa.hojas.length - claves.length + 1;
+const lugaresParaMover = (claves) => [1, estado.mesa.hojas.length - claves.length + 1];
+
+function revisarMover() {
+  const limites = lugaresParaMover(elegidasEnOrden());
+  const error = errorDeEntero(leerEntero($('#mover-a').value, limites), limites);
+  mostrarError('mover-a', error);
+  $('#f-mover .fuerte').disabled = Boolean(error);
+}
 
 function abrirMover(pedido) {
   tomarElFoco(pedido);
@@ -286,26 +294,26 @@ function abrirMover(pedido) {
   if (!claves.length) return;
   const una = claves.length === 1;
   const primero = lugarDe(claves[0]) + 1;
-  const lugares = lugaresParaMover(claves);
+  const [, ultimo] = lugaresParaMover(claves);
   $('#mover-titulo').textContent = una ? `Mover la hoja ${primero}` : `Mover ${claves.length} hojas`;
-  $('#mover-pide').textContent = `Que ${una ? 'quede' : 'empiecen'} en el lugar (1 a ${lugares})`;
+  $('#mover-pide').textContent = `Que ${una ? 'quede' : 'empiecen'} en el lugar (1 a ${ultimo})`;
   const campo = $('#mover-a');
-  campo.max = lugares;
-  campo.value = Math.min(lugares, primero);
+  campo.max = ultimo;
+  campo.value = Math.min(ultimo, primero);
+  revisarMover();
   $('#d-mover').showModal();
   campo.select();
 }
 
 function moverAlLugarPedido() {
   const claves = elegidasEnOrden();
-  const pedido = Math.max(1, Math.min(Number($('#mover-a').value) || 1, lugaresParaMover(claves)));
-  moverA(claves, pedido - 1);
+  moverA(claves, leerEntero($('#mover-a').value, lugaresParaMover(claves)) - 1);
   hojas.asomar(claves[0]);
 }
 
 function cortarEn(clave) {
   const { modo } = estado.opciones;
-  const { dicho, cambio } = cortarDespues(estado.mesa, salidas(), modo, lugarDe(clave));
+  const { dicho, cambio } = cortarDespues(estado.mesa, planActual(), modo, lugarDe(clave));
   if (cambio) {
     cambiarCortes(cambio);
     pintar();
@@ -379,15 +387,15 @@ function cambiarOpciones({ cambio, anotar: conHistoria }) {
 /* ---------- Bajar ---------- */
 
 function bajar() {
-  const { salidas: van, error } = salidas();
+  const { salidas, sellos, vale } = planActual();
   const { opciones, porAbrir, abriendo, archivos } = estado;
-  if (error || porAbrir || abriendo || !van.flat().length) return;
+  if (!vale || porAbrir || abriendo) return;
   const presentes = conHojas();
   descarga.bajar({
-    salidas: van,
+    salidas,
     formato: opciones.formato,
     ppp: opciones.ppp,
-    sellos: sellosPara(opciones),
+    sellos,
     base: presentes.length === 1 ? presentes[0].nombre : 'PDF unido',
     nombreDe: (clave) => archivos.get(clave)?.nombre,
   });
@@ -532,7 +540,7 @@ const ACCIONES = {
     descarga.reposo();
     if (panel.abierto()) panel.abrir(false);
   },
-  lamina: () => panel.pintar(salidas()),
+  lamina: () => panel.pintar(planActual()),
   'fallo-de-dibujo': ({ archivo, error }) =>
     avisos.fallo(error, 'dibujar', estado.archivos.get(archivo)?.nombre),
 };
@@ -558,6 +566,7 @@ document.addEventListener('keydown', (evento) => {
   recobrarFoco();
 });
 
+$('#mover-a').addEventListener('input', revisarMover);
 $('#f-mover').addEventListener('submit', moverAlLugarPedido);
 $('#selector').addEventListener('change', ({ target }) => {
   recibir([...target.files]);

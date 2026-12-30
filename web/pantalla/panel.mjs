@@ -1,6 +1,7 @@
 // Las opciones de descarga y la vista previa de la hoja con su número y su marca de agua.
 import { cadaN, porRangos, soloElegidas, todoJunto, unaPorHoja } from '../mesa/documento.mjs';
 import { plural } from './avisos.mjs';
+import { errorDeEntero, leerEntero, mostrarError } from './campos.mjs';
 
 // Las mismas medidas, grises y letra con los que escribe el motor (motor/armar/src/sellos.rs): la
 // vista previa tiene que coincidir con lo que se descarga.
@@ -15,11 +16,17 @@ const GRIS_MARCA = '#808080';
 const CERCA = { ancho: 304, alto: 92 };
 
 const LUGARES = { a: 'arriba', b: 'abajo', i: 'izquierda', c: 'centro', d: 'derecha' };
-const FORMAS = {
-  n: { formato: 'numero', rotulo: (numero) => `${numero}` },
-  de: { formato: 'total', rotulo: (numero, total) => `${numero} de ${total}` },
-  pag: { formato: 'pagina', rotulo: (numero, total) => `Página ${numero} de ${total}` },
+const FORMATOS = { n: 'numero', de: 'total', pag: 'pagina' };
+const ROTULOS = {
+  numero: (numero) => `${numero}`,
+  total: (numero, total) => `${numero} de ${total}`,
+  pagina: (numero, total) => `Página ${numero} de ${total}`,
 };
+
+// Donde puede haber un error: cada uno tiene su lugar junto al campo.
+const CON_ERROR = ['elegidas', 'cada', 'rangos', 'num-inicio', 'num-tam'];
+// Por identificador del campo, el menor y el mayor que admite.
+const LIMITES = { cada: [1, 999], 'num-inicio': [0, 99999], 'num-tam': [6, 36] };
 
 export const opcionesIniciales = () => ({
   modo: 'todo',
@@ -52,9 +59,8 @@ export function salidasDe(mesa, opciones) {
   if (opciones.modo === 'elegidas' && !mesa.elegidas.size) {
     return { salidas: [[]], error: 'Elige al menos una hoja en la mesa.' };
   }
-  if (opciones.modo === 'cada' && !(opciones.cada >= 1)) {
-    return conError('Escribe cuántas hojas lleva cada PDF.');
-  }
+  const malCada = opciones.modo === 'cada' && errorDeEntero(opciones.cada, LIMITES.cada);
+  if (malCada) return conError(malCada);
   try {
     return { salidas: MODOS[opciones.modo](mesa, opciones), error: '' };
   } catch (error) {
@@ -64,13 +70,13 @@ export function salidasDe(mesa, opciones) {
 }
 
 // Lo que `exportar` recibe para escribir el número y la marca.
-export function sellosPara({ numerar, lugar, forma, inicio, tam, marcar, marca, marcaTam, marcaOpa }) {
+function sellosPara({ numerar, lugar, forma, inicio, tam, marcar, marca, marcaTam, marcaOpa }) {
   return {
     numerar: numerar
       ? {
           vertical: LUGARES[lugar[0]],
           horizontal: LUGARES[lugar[1]],
-          formato: FORMAS[forma].formato,
+          formato: FORMATOS[forma],
           tamano: tam,
           inicio,
         }
@@ -79,6 +85,28 @@ export function sellosPara({ numerar, lugar, forma, inicio, tam, marcar, marca, 
       marcar && marca.trim()
         ? { texto: marca.normalize('NFC'), tamano: marcaTam, opacidad: marcaOpa / 100 }
         : undefined,
+  };
+}
+
+// Lo que se descargaría y, por campo, lo que está mal. Lo que no se va a usar no cuenta, y un número
+// con algo mal no se pone: la vista previa no inventa otro.
+export function planDe(mesa, opciones) {
+  const { modo, numerar, inicio, tam } = opciones;
+  const { salidas, error } = salidasDe(mesa, opciones);
+  const delNumero = numerar && {
+    'num-inicio': errorDeEntero(inicio, LIMITES['num-inicio']),
+    'num-tam': errorDeEntero(tam, LIMITES['num-tam']),
+  };
+  const errores = { [modo]: error, ...delNumero };
+  return {
+    salidas,
+    error,
+    errores,
+    vale: !Object.values(errores).some(Boolean) && salidas.flat().length > 0,
+    sellos: sellosPara({
+      ...opciones,
+      numerar: numerar && !error && !Object.values(delNumero).some(Boolean),
+    }),
   };
 }
 
@@ -133,43 +161,35 @@ function pintarMarca(grupo, { ancho, alto }, { texto, tamano, opacidad }) {
   }).textContent = texto;
 }
 
-function pintarNumero(grupo, { ancho, alto }, { lugar, forma, inicio, tam }, { orden, total }) {
+function pintarNumero(grupo, { ancho, alto }, { vertical, horizontal, formato, tamano, inicio }, puesto) {
   const [x, ancla] = {
-    i: [MARGEN, 'start'],
-    c: [ancho / 2, 'middle'],
-    d: [ancho - MARGEN, 'end'],
-  }[lugar[1]];
+    izquierda: [MARGEN, 'start'],
+    centro: [ancho / 2, 'middle'],
+    derecha: [ancho - MARGEN, 'end'],
+  }[horizontal];
   crearSvg(grupo, 'text', {
     x,
-    y: lugar[0] === 'a' ? MARGEN + MAYUSCULA * tam : alto - MARGEN,
+    y: vertical === 'arriba' ? MARGEN + MAYUSCULA * tamano : alto - MARGEN,
     'text-anchor': ancla,
     'font-family': LETRA,
-    'font-size': tam,
+    'font-size': tamano,
     fill: GRIS_NUMERO,
-  }).textContent = FORMAS[forma].rotulo(inicio + orden, inicio + total - 1);
+  }).textContent = ROTULOS[formato](inicio + puesto.orden, inicio + puesto.total - 1);
 }
 
 // `puesto` es el lugar de la hoja en la descarga; sin él, no va y no lleva nada.
-export function pintarSellos(grupo, opciones, medida, puesto) {
+export function pintarSellos(grupo, { numerar, marca }, medida, puesto) {
   grupo.replaceChildren();
   if (!puesto) return;
-  const { marca } = sellosPara(opciones);
   if (marca) pintarMarca(grupo, medida, marca);
-  if (opciones.numerar) pintarNumero(grupo, medida, opciones, puesto);
+  if (numerar) pintarNumero(grupo, medida, numerar, puesto);
 }
 
 // Cambia cuando cambia algo de lo que `pintarSellos` dibuja.
-export function claveDeSellos(opciones, puesto) {
-  if (!puesto) return '';
-  const { numerar, lugar, forma, inicio, tam } = opciones;
-  const numero = numerar && [lugar, forma, tam, inicio + puesto.orden, inicio + puesto.total - 1];
-  return JSON.stringify([numero, sellosPara(opciones).marca]);
-}
+export const claveDeSellos = ({ numerar, marca }, puesto) =>
+  puesto ? JSON.stringify([marca, numerar && { ...numerar, ...puesto }]) : '';
 
-const entero = (campo, minimo, maximo, siFalta) => {
-  const valor = Number.parseInt(campo.value, 10);
-  return Number.isFinite(valor) ? Math.min(maximo, Math.max(minimo, valor)) : siFalta;
-};
+const enteroDe = (campo) => leerEntero(campo.value, LIMITES[campo.id]);
 
 // Por nombre o identificador del control: qué cambia en las opciones.
 const CAMBIOS = {
@@ -177,13 +197,13 @@ const CAMBIOS = {
   formato: (campo) => ({ formato: campo.value }),
   ppp: (campo) => ({ ppp: Number(campo.value) }),
   lugar: (campo) => ({ lugar: campo.value }),
-  cada: (campo) => ({ modo: 'cada', cada: Number.parseInt(campo.value, 10) }),
+  cada: (campo) => ({ modo: 'cada', cada: enteroDe(campo) }),
   rangos: (campo) => ({ modo: 'rangos', rangos: campo.value }),
   'con-numero': (campo) => ({ numerar: campo.checked }),
   marcar: (campo) => ({ marcar: campo.checked }),
   'num-forma': (campo) => ({ forma: campo.value }),
-  'num-inicio': (campo) => ({ inicio: entero(campo, 0, 99999, 1) }),
-  'num-tam': (campo) => ({ tam: entero(campo, 6, 36, 11) }),
+  'num-inicio': (campo) => ({ inicio: enteroDe(campo) }),
+  'num-tam': (campo) => ({ tam: enteroDe(campo) }),
   'marca-texto': (campo) => ({ marca: campo.value }),
   'marca-tam': (campo) => ({ marcaTam: Number(campo.value) }),
   'marca-opa': (campo) => ({ marcaOpa: Number(campo.value) }),
@@ -207,6 +227,7 @@ export function crearPanel({ leer, hacer, lamina }) {
   const rangos = $('#rangos');
   const bajar = $('#descargar');
   const botonPanel = $('.b-panel');
+  for (const [campo, [min, max]] of Object.entries(LIMITES)) Object.assign($(`#${campo}`), { min, max });
 
   function pintarModos({ formato, modo, rangos: escritos }, elegidas) {
     const imagen = formato !== 'pdf';
@@ -220,22 +241,23 @@ export function crearPanel({ leer, hacer, lamina }) {
     $('#resolucion').hidden = !imagen;
   }
 
-  function pintarAyuda({ formato, modo, rangos: escritos }, error) {
-    const ayuda = $('#ayuda-rangos');
-    const malRango = modo === 'rangos' && Boolean(error) && Boolean(escritos.trim());
-    rangos.setAttribute('aria-invalid', malRango);
-    $('#cada').setAttribute('aria-invalid', modo === 'cada' && Boolean(error));
-    ayuda.classList.toggle('mal', malRango || (modo !== 'rangos' && Boolean(error)));
-    const sinError =
-      formato !== 'pdf'
-        ? 'Sale una imagen por hoja.'
-        : modo === 'rangos'
-          ? 'Cada coma empieza otro PDF. «8-» llega hasta la última.'
-          : 'También puedes cortar entre dos hojas, sobre la mesa.';
-    ayuda.textContent = error || sinError;
+  const ayudaDe = ({ formato, modo }) => {
+    if (formato !== 'pdf') return 'Sale una imagen por hoja.';
+    return modo === 'rangos'
+      ? 'Cada coma empieza otro PDF. «8-» llega hasta la última.'
+      : 'También puedes cortar entre dos hojas, sobre la mesa.';
+  };
+
+  function pintarErrores(opciones, errores) {
+    // Los rangos recién elegidos no están mal: falta escribirlos, y eso lo pide la ayuda.
+    const falta = opciones.rangos.trim() ? undefined : errores.rangos;
+    const enRojo = falta ? { ...errores, rangos: '' } : errores;
+    for (const campo of CON_ERROR) mostrarError(campo, enRojo[campo] ?? '');
+    const ocupada = enRojo.rangos || enRojo.elegidas;
+    $('#ayuda-rangos').textContent = ocupada ? '' : (falta ?? ayudaDe(opciones));
   }
 
-  function pintarCerca(opciones, mesa, salidas) {
+  function pintarCerca(opciones, mesa, { salidas, sellos }) {
     const van = salidas.flat();
     if (!van.length) return;
     const elegida = van.findIndex(({ clave }) => mesa.elegidas.has(clave));
@@ -249,24 +271,25 @@ export function crearPanel({ leer, hacer, lamina }) {
     const cerca = $('#cerca');
     cerca.setAttribute('viewBox', `${x} ${y} ${CERCA.ancho} ${CERCA.alto}`);
     pintarPagina(cerca.querySelector('.c'), dibujo.medida, hoja.giro, dibujo.url);
-    pintarSellos(cerca.querySelector('.s'), opciones, medida, { orden, total: van.length });
+    pintarSellos(cerca.querySelector('.s'), sellos, medida, { orden, total: van.length });
     $('#cerca-pie').textContent = `Hoja ${mesa.hojas.indexOf(hoja) + 1} de cerca`;
   }
 
-  function pintar({ salidas, error }) {
+  function pintar(plan) {
     const { mesa, opciones, porAbrir, abriendo } = leer();
     pintarModos(opciones, mesa.elegidas.size);
-    pintarAyuda(opciones, error);
+    pintarErrores(opciones, plan.errores);
     $('#detalle-numerar').hidden = !opciones.numerar;
     $('#detalle-marcar').hidden = !opciones.marcar;
     $('#con-numero').checked = opciones.numerar;
     $('#marcar').checked = opciones.marcar;
     $('#o-tam').textContent = `${opciones.marcaTam} pt`;
     $('#o-opa').textContent = `${opciones.marcaOpa} %`;
-    if (opciones.numerar) pintarCerca(opciones, mesa, salidas);
+    if (opciones.numerar) pintarCerca(opciones, mesa, plan);
     const faltan = porAbrir > 0 || Boolean(abriendo);
-    bajar.disabled = faltan || Boolean(error) || !salidas.flat().length;
-    bajar.textContent = faltan ? 'Faltan hojas por abrir' : error ? 'Descargar' : rotuloDeBajar(opciones, salidas);
+    bajar.disabled = faltan || !plan.vale;
+    const listo = plan.vale ? rotuloDeBajar(opciones, plan.salidas) : 'Descargar';
+    bajar.textContent = faltan ? 'Faltan hojas por abrir' : listo;
   }
 
   // En el celular el panel tapa la mesa; en la computadora siempre está a la vista.

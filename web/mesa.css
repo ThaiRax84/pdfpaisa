@@ -216,8 +216,11 @@ input[type="number"], input[type="text"], select {
 .renglon input[type="number"] { width: 62px; height: 28px; }
 .renglon input[type="text"] { height: 28px; flex: 1; width: 0; min-width: 0; }
 input[aria-invalid="true"] { border-color: var(--error); box-shadow: 0 0 0 1.5px var(--error); }
-.ayuda { font-size: 13.5px; line-height: 19px; color: var(--gris); padding-top: 7px; }
-.ayuda.mal { color: var(--error); font-weight: 700; }
+.ayuda, .error { font-size: 13.5px; line-height: 19px; color: var(--gris); padding-top: 7px; }
+.error { color: var(--error); font-weight: 700; }
+.renglones .error { padding-bottom: 6px; }
+/* Vacíos no ocupan lugar, pero siguen ahí: lo que se oculta no se dice en voz alta al llenarse. */
+.ayuda:empty, .error:empty { position: absolute; padding: 0; }
 
 .tres { display: grid; grid-template-columns: repeat(3, 1fr); border: 1.5px solid var(--negro); }
 .tres + .tres { margin-top: 8px; }
