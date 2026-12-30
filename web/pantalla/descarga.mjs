@@ -134,10 +134,22 @@ export function crearDescarga({ pedidos, avisos }) {
     const armado = await pedidos.exportar(paraExportar(esPdf ? salidas : [salidas.flat()]), sellos);
     if (corte.aborted) return CANCELADO;
     if (!armado.ok) return armado;
-    const hayQuePreguntar = armado.camposSinDibujo > 0 || armado.dudas;
-    if (hayQuePreguntar && !(await preguntar(armado, corte))) return CANCELADO;
+    // En una imagen no hay campos que llenar: ahí ese aviso no dice nada.
+    const visto = { ...armado, formularios: esPdf && armado.formularios };
+    const hayQuePreguntar = visto.camposSinDibujo > 0 || visto.dudas;
+    if (hayQuePreguntar && !(await preguntar(visto, corte))) return CANCELADO;
     const hecho = await (esPdf ? enPdf(armado, trabajo) : deSellado(armado.salidas[0], trabajo, corte));
-    return { ...hecho, formularios: armado.formularios };
+    return { ...hecho, formularios: visto.formularios };
+  }
+
+  // La falta de memoria llega como excepción: el panel no se puede quedar armando.
+  async function intentar(trabajo, corte) {
+    try {
+      return await armar(trabajo, corte);
+    } catch (error) {
+      console.error(error);
+      return { ok: false, error: 'no-se-armo' };
+    }
   }
 
   function entregar({ datos, nombre, cuantos, formularios }) {
@@ -162,7 +174,7 @@ export function crearDescarga({ pedidos, avisos }) {
     mostrar('armando');
     avance(queArma(trabajo));
     $('[data-accion="cancelar-armado"]').focus();
-    const hecho = await armar(trabajo, corte);
+    const hecho = await intentar(trabajo, corte);
     // El motor no se puede detener a media exportación: lo que llegue de una cancelada se tira.
     if (corte.aborted) return;
     if (hecho.ok) return entregar(hecho);
