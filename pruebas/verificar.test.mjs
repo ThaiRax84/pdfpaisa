@@ -102,6 +102,14 @@ const CASOS = [
     c.escribir('dist/extra.mjs', 'export default 1;\n');
     c.renovarLista();
   }],
+  [5, 'un archivo ajeno dentro de mesa/', (c) => {
+    c.escribir('dist/mesa/extra.mjs', 'export default 1;\n');
+    c.renovarLista();
+  }],
+  [5, 'un archivo de mesa/ cambiado después de construir', (c) => {
+    c.agregar('dist/mesa/pedidos.mjs', '\n');
+    c.renovarLista();
+  }],
   [5, 'un archivo distinto del de web/ aunque esté en la lista', (c) => {
     c.agregar('dist/app.mjs', '\n');
     c.renovarLista();
