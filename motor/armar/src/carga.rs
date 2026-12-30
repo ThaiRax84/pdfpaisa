@@ -1,6 +1,6 @@
 use crate::errores::{CON_CONTRASENA, DEMASIADO_GRANDE, NO_ES_PDF, Resultado};
 use crate::lectura::{buscar, contiene, filtros, nombre, par, recorrer, resolver};
-use crate::palabras::{Trozos, es_regular};
+use crate::palabras::{Trozos, en_blanco, es_regular, sin_escapes};
 use lopdf::xref::{Xref, XrefEntry};
 use lopdf::{
     DEFAULT_MAX_DECOMPRESSED_SIZE, DecompressError, Document, Error, Object, ObjectId, ObjectStream,
@@ -143,11 +143,29 @@ impl Escrito {
         }
     }
 
+    /// El flujo del objeto que sigue en `desde`, si es uno.
+    fn en(bytes: &[u8], desde: usize, numero: impl Fn(ObjectId) -> Option<usize>) -> Option<Self> {
+        let resto = &bytes[desde..];
+        let palabra = Trozos::de(resto)
+            .find(|trozo| matches!(&resto[trozo.clone()], b"stream" | b"endobj"))?;
+        (resto[palabra.clone()] == *b"stream")
+            .then(|| Self::tras(bytes, desde..desde + palabra.end, numero))
+    }
+
     /// Dónde acaba según su largo, si ahí está su final.
     fn fin_dicho(&self, bytes: &[u8]) -> Option<usize> {
         let fin = self.inicio.checked_add(self.largo?)?;
         let sigue = bytes.get(tras_renglon(bytes, fin)..)?;
         sigue.starts_with(b"endstream").then_some(fin)
+    }
+
+    /// Si dice un largo que se queda antes de `fin` y lo que sigue no es solo espacio: un lector que
+    /// le crea no ve esos bytes.
+    fn dice_menos(&self, bytes: &[u8], fin: usize) -> bool {
+        let sobra = self
+            .largo
+            .and_then(|largo| bytes.get(self.inicio.checked_add(largo)?..fin));
+        sobra.is_some_and(|sobra| !en_blanco(sobra))
     }
 
     /// Dónde acaba sin contar con su largo: en lo primero que lo cierre o que empiece otro objeto. Es
@@ -189,24 +207,28 @@ fn largo_dicho(diccionario: &[u8], numero: impl Fn(ObjectId) -> Option<usize>) -
     let mut dicho = Vec::new();
     for trozo in Trozos::de(diccionario) {
         let escrito = &diccionario[trozo];
+        let es_el_largo = abiertos == 1 && sin_escapes(escrito) == b"/Length";
         match escrito {
             b"<<" => abiertos += 1,
             b">>" => abiertos = abiertos.saturating_sub(1),
-            b"/Length" if abiertos == 1 => dicho.clear(),
+            _ if es_el_largo => dicho.clear(),
             _ if en_el_largo && es_regular(escrito[0]) => {
                 dicho.push(escrito);
                 continue;
             }
             _ => {}
         }
-        en_el_largo = abiertos == 1 && escrito == b"/Length";
+        en_el_largo = es_el_largo;
     }
     match dicho.as_slice() {
         [id, generacion, b"R", ..] => numero((
             natural(id)?.try_into().ok()?,
             natural(generacion)?.try_into().ok()?,
         )),
-        dicho => natural(dicho.first()?),
+        dicho => {
+            let escrito = dicho.first()?;
+            natural(escrito.strip_prefix(b"+").unwrap_or(escrito))
+        }
     }
 }
 
@@ -256,7 +278,8 @@ fn revisar_flujos(documento: &mut Document, bytes: &[u8]) -> HashSet<ObjectId> {
         let indice = Some(documento.xref_start).filter(|&indice| indice > inicio);
         let a_la_vista = || escrito.fin_a_la_vista(&bytes[..indice.unwrap_or(bytes.len())]);
         let (fin, seguro) = dicho.map_or_else(a_la_vista, |fin| (fin, true));
-        dudosos.extend((!seguro).then_some(id));
+        let dudoso = !seguro || escrito.dice_menos(bytes, fin);
+        dudosos.extend(dudoso.then_some(id));
         poner_contenido(documento, id, &bytes[inicio..fin]);
     }
     dudosos
@@ -277,12 +300,12 @@ fn lugares_del_indice(indice: &Xref) -> BTreeSet<usize> {
 fn flujo_en(documento: &Document, bytes: &[u8], lugar: usize) -> Option<(ObjectId, Escrito)> {
     let (id, desde) = objeto_en(bytes, lugar)?;
     documento.get_object(id).ok()?.as_stream().ok()?;
-    let resto = &bytes[desde..];
-    let mut trozos = Trozos::de(resto);
-    let palabra = trozos.find(|trozo| matches!(&resto[trozo.clone()], b"stream" | b"endobj"))?;
-    let numero = |id| usize::try_from(documento.get_object(id).ok()?.as_i64().ok()?).ok();
-    (resto[palabra.clone()] == *b"stream")
-        .then(|| (id, Escrito::tras(bytes, desde..desde + palabra.end, numero)))
+    let escrito = Escrito::en(bytes, desde, |id| largo_aparte(documento, id))?;
+    Some((id, escrito))
+}
+
+fn largo_aparte(documento: &Document, id: ObjectId) -> Option<usize> {
+    usize::try_from(documento.get_object(id).ok()?.as_i64().ok()?).ok()
 }
 
 /// El objeto que empieza en `lugar` y dónde sigue lo que trae.
@@ -592,13 +615,27 @@ fn reconstruir(
         .collect();
     let faltan_aun = faltan(documento);
     if sin_cargar.iter().any(|una| faltan_aun.contains(&una.id)) {
-        // Están donde dice el índice nuevo: lo que lopdf no entiende es cómo están escritos.
+        // Están donde dice el índice nuevo: lo que lopdf no entiende es cómo están escritos. Enmendar
+        // borra el largo de cada flujo: antes se compara con lo que trae.
+        let dice_menos = |una: &Definicion| {
+            let desde = CABEZA.len() + una.cuerpo.start;
+            Escrito::en(&copia, desde, |id| largo_aparte(documento, id)).is_some_and(|escrito| {
+                escrito.fin_dicho(&copia).is_none()
+                    && escrito.dice_menos(&copia, escrito.fin_a_la_vista(&copia).0)
+            })
+        };
+        let cortos: Vec<ObjectId> = sin_cargar
+            .iter()
+            .filter(|una| dice_menos(una))
+            .map(|una| una.id)
+            .collect();
         for una in sin_cargar {
             let cuerpo = CABEZA.len() + una.cuerpo.start..CABEZA.len() + una.cuerpo.end;
             enmendar(&mut copia[..largo][cuerpo]);
         }
         if let Ok(enmendado) = abrir(&copia) {
             cargado = enmendado;
+            cargado.dudosos.extend(cortos);
         }
     }
 
@@ -850,6 +887,41 @@ pub mod pruebas {
                 let documento = documento(format!("{basura}{pdf}").as_bytes());
                 assert_eq!(contenido(&documento, 4), esperado, "{flujo}");
             }
+        }
+    }
+
+    #[test]
+    fn un_largo_que_no_llega_al_final_del_flujo_da_dudas() {
+        let corto = "4 0 obj\n<< /Length 7 >>\nstream\n(uno)Tj%oculto\nendstream\nendobj\n";
+        let largo = "6 0 obj\n7\nendobj\n";
+        let dudosos = |flujo: &str| {
+            let pdf = escribir(&[HOJA[0], HOJA[1], HOJA[2], flujo, NOTA, largo]);
+            [pdf.replace("startxref", "startxxxx"), pdf].map(|pdf| {
+                let cargado = cargar(pdf.as_bytes()).unwrap();
+                let leido = contenido(&cargado.documento, 4);
+                assert!(leido.starts_with("(uno)Tj"), "{flujo}: {leido}");
+                cargado.dudosos.contains(&(4, 0))
+            })
+        };
+        for dicho in [
+            "/Length 7",
+            "/L#65ngth 7",
+            "/Length +7",
+            "/Length 6 0 R",
+            "/Length 7 /Name /Dos palabras",
+        ] {
+            let flujo = corto.replace("/Length 7", dicho);
+            assert_eq!(dudosos(&flujo), [true; 2], "{flujo}");
+        }
+        for (antes, ahora) in [
+            ("%oculto", ""),
+            ("%oculto", " \r\n\t\n"),
+            ("/Length 7", ""),
+            ("/Length 7", "/Length 99 0 R"),
+            ("/Length 7", "/Length 14"),
+        ] {
+            let flujo = corto.replace(antes, ahora);
+            assert_eq!(dudosos(&flujo), [false; 2], "{flujo}");
         }
     }
 

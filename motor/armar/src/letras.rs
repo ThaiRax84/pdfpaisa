@@ -323,7 +323,7 @@ fn operacion(escrita: &[u8]) -> Option<Operation> {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::limpieza::limpiar;
+    use crate::limpieza::{Antes, limpiar};
     use lopdf::{Stream, dictionary};
 
     fn flujo(documento: &mut Document, mut de: Dictionary, contenido: &str) -> ObjectId {
@@ -361,7 +361,7 @@ mod pruebas {
             "Type" => "Page", "Contents" => contenido, "Resources" => recursos,
             "Annots" => anotaciones,
         });
-        let hechos = limpiar(&mut documento, &[hoja], &HashSet::new()).unwrap();
+        let hechos = limpiar(&mut documento, &[hoja], &Antes::default()).unwrap();
         let mut nombres = BTreeSet::new();
         for objeto in documento.objects.values() {
             if let Ok(flujo) = objeto.as_stream() {

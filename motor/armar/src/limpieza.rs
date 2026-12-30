@@ -1,6 +1,7 @@
 use crate::campos;
 use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::hoja::Agregador;
+use crate::incrustadas;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
@@ -8,8 +9,11 @@ use crate::lectura::{
     recorrer, resolver,
 };
 use crate::letras;
+use crate::palabras::sin_escapes;
+use crate::sobras::sin_sobras;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 // Lista de lo que se queda: cualquier otra clave de una página puede traer datos de otra.
 const DE_PAGINA: [&[u8]; 13] = [
@@ -80,6 +84,18 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
 /// Nombres que usa cada flujo de contenido; `None` si no se pudo leer.
 type Lecturas = HashMap<ObjectId, Option<BTreeSet<Vec<u8>>>>;
 
+/// Las categorías y los nombres de unos recursos.
+pub type Nombrados = BTreeSet<(&'static [u8], Vec<u8>)>;
+
+/// Lo que se sabe de los archivos de donde salió un documento.
+#[derive(Default)]
+pub struct Antes {
+    /// Las hojas de los que piden volver a dibujar sus campos.
+    pub por_redibujar: HashSet<ObjectId>,
+    /// Los recursos que tenía cada dueño: hojas, formas, tramas y letras.
+    pub recursos: HashMap<ObjectId, Rc<Nombrados>>,
+}
+
 /// Lo que hay que saber de un documento ya limpio.
 #[derive(Debug, Default, PartialEq)]
 pub struct Limpieza {
@@ -92,12 +108,12 @@ pub struct Limpieza {
     pub campos_sin_dibujo: usize,
 }
 
-/// Deja en el documento solo lo que se ve en `paginas`. De las que están `por_redibujar` se avisa si
-/// sus campos muestran algo distinto de lo que dicen.
+/// Deja en el documento solo lo que se ve en `paginas`. De las que estaban `por_redibujar` se avisa
+/// si sus campos muestran algo distinto de lo que dicen.
 pub fn limpiar(
     documento: &mut Document,
     paginas: &[ObjectId],
-    por_redibujar: &HashSet<ObjectId>,
+    antes: &Antes,
 ) -> Resultado<Limpieza> {
     let conservadas: HashSet<ObjectId> = paginas.iter().copied().collect();
     let sobrantes = sobrantes(documento, &conservadas);
@@ -112,7 +128,7 @@ pub fn limpiar(
             pagina,
             &mut agregador,
             &conservadas,
-            por_redibujar.contains(&pagina),
+            antes.por_redibujar.contains(&pagina),
         )?;
         limpiar_anotaciones(documento, pagina, &conservadas);
     }
@@ -128,12 +144,19 @@ pub fn limpiar(
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
-    let fotos_sin_entender = limpiar_fotos(documento);
+    let incrustadas_sin_entender = limpiar_incrustadas(documento, &recorte.lecturas);
+    let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
     let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
+    let mut duenos = antes.recursos.iter();
+    let sin_recurso = duenos.any(|(&dueno, habia)| recorte.le_falta(documento, dueno, habia));
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
-        dudas: letras_completas || fotos_sin_entender || recorte.lecturas.iter().any(sin_leer),
+        dudas: letras_completas
+            || incrustadas_sin_entender
+            || flujos_sin_entender
+            || sin_recurso
+            || recorte.lecturas.iter().any(sin_leer),
         campos_sin_dibujo,
     })
 }
@@ -395,6 +418,8 @@ struct Recorte {
     lecturas: Lecturas,
     /// Los que se quedaron con todos sus recursos porque su contenido no se pudo leer.
     ilegibles: Vec<ObjectId>,
+    /// Los nombres que usa cada dueño.
+    pedidos: HashMap<ObjectId, BTreeSet<Vec<u8>>>,
 }
 
 impl Recorte {
@@ -428,17 +453,50 @@ impl Recorte {
             contenidos,
             &mut self.lecturas,
         );
-        let Some(recursos) = recursos else {
-            return;
-        };
-        let elegidos = elegir(documento, recursos, usados.as_ref());
-        if usados.is_none() && !elegidos.is_empty() {
-            self.ilegibles.push(dueno);
+        if let Some(recursos) = recursos {
+            let elegidos = elegir(documento, recursos, usados.as_ref());
+            if usados.is_none() && !elegidos.is_empty() {
+                self.ilegibles.push(dueno);
+            }
+            if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
+                de.set("Resources", elegidos);
+            }
         }
-        if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
-            de.set("Resources", elegidos);
+        if let Some(usados) = usados {
+            self.pedidos.insert(dueno, usados);
         }
     }
+
+    /// Si `dueno` usa un recurso que `habia` en su archivo y ya no tiene. Se mira al final, sin
+    /// confiar en lo que lo copió ni en lo que lo limpió.
+    fn le_falta(&self, documento: &Document, dueno: ObjectId, habia: &Nombrados) -> bool {
+        let Some(de) = documento.objects.get(&dueno).and_then(diccionario) else {
+            return false;
+        };
+        let Some(usados) = self.pedidos.get(&dueno) else {
+            return false;
+        };
+        let quedan = nombrados(documento, de);
+        let mut pedidos = habia.iter().filter(|(_, nombre)| usados.contains(nombre));
+        pedidos.any(|pedido| !quedan.contains(pedido))
+    }
+}
+
+/// Los recursos de `dueno` que llevan a algo. De las propiedades basta el nombre: lo que no salió de
+/// ellas no se dibuja.
+pub fn nombrados(documento: &Document, dueno: &Dictionary) -> Nombrados {
+    let Some(recursos) = hijo(documento, dueno, b"Resources") else {
+        return Nombrados::new();
+    };
+    CATEGORIAS
+        .into_iter()
+        .filter_map(|categoria| Some((categoria, hijo(documento, recursos, categoria)?)))
+        .flat_map(|(categoria, suyos)| suyos.iter().map(move |uno| (categoria, uno)))
+        .filter(|(categoria, (_, valor))| {
+            *categoria == b"Properties" || !resolver(documento, valor).is_null()
+        })
+        .map(|(categoria, (nombre, _))| (categoria, nombre.clone()))
+        .collect()
 }
 
 /// Formas, tramas, apariencias y letras Type3 que traen su propio diccionario de recursos.
@@ -633,28 +691,6 @@ fn nombres_en(contenido: &[u8]) -> BTreeSet<Vec<u8>> {
         .collect()
 }
 
-fn sin_escapes(escrito: &[u8]) -> Vec<u8> {
-    let mut partes = escrito.split(|&byte| byte == b'#');
-    let mut claro = partes.next().unwrap_or_default().to_vec();
-    for parte in partes {
-        let codigo = parte
-            .get(..2)
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match codigo {
-            Some(byte) => {
-                claro.push(byte);
-                claro.extend_from_slice(&parte[2..]);
-            }
-            None => {
-                claro.push(b'#');
-                claro.extend_from_slice(parte);
-            }
-        }
-    }
-    claro
-}
-
 fn es_dct(filtro: &[u8]) -> bool {
     matches!(filtro, b"DCTDecode" | b"DCT")
 }
@@ -759,30 +795,128 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-/// Quita los datos de las fotos; dice si alguna no se entendió y quedó como estaba.
-fn limpiar_fotos(documento: &mut Document) -> bool {
-    let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
+/// Limpia las imágenes que van dentro de un contenido como las demás; dice si alguna no se entendió.
+fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
+    let leidos = lecturas
+        .iter()
+        .filter(|(_, nombres)| nombres.as_ref().is_some_and(incrustadas::puede_traer))
+        .map(|(&id, _)| id);
+    // Una forma puede quedarse sin que ningún contenido la nombre.
+    let sin_leer = documento.objects.iter().filter(|(id, objeto)| {
+        let forma = objeto.as_stream().ok();
+        !lecturas.contains_key(id)
+            && forma.is_some_and(|forma| se_dibuja(documento, forma))
+            && leer_nombres(documento, **id).is_none_or(|suyos| incrustadas::puede_traer(&suyos))
+    });
+    let ids: Vec<ObjectId> = leidos.chain(sin_leer.map(|(&id, _)| id)).collect();
     let mut sin_entender = false;
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        // Si los filtros no se pueden leer, `revisar` no lo deja salir.
-        let filtros = filtros(documento, flujo).unwrap_or_default();
-        let Some(encima) = encima_de_la_foto(&filtros) else {
-            continue;
-        };
-        let Some(limpia) = foto_limpia(documento, flujo, &filtros, encima) else {
-            sin_entender = true;
-            continue;
-        };
-        if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
-            flujo.dict.set("Filter", limpia.filtro);
-            flujo.dict.set("DecodeParms", limpia.parametros);
-            flujo.set_content(limpia.contenido);
+        let limpias = completo(documento, flujo).and_then(|contenido| {
+            incrustadas::limpias(&contenido, |imagen| flujo_limpio(documento, imagen, false))
+        });
+        match limpias {
+            None => sin_entender = true,
+            Some(None) => {}
+            Some(Some(contenido)) => {
+                if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
+                    flujo.set_plain_content(contenido);
+                    // Si no se deja comprimir queda como está, que también se lee.
+                    let _ = flujo.compress();
+                }
+            }
         }
     }
     sin_entender
+}
+
+/// Quita los datos de las fotos y los bytes que siguen al final de cada flujo; dice si alguno no se
+/// entendió y quedó como estaba.
+fn limpiar_flujos(documento: &mut Document) -> bool {
+    let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
+    let de_jbig2 = compartidos_de_jbig2(documento);
+    let mut sin_entender = false;
+    for id in ids {
+        let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
+            continue;
+        };
+        let Some(limpio) = flujo_limpio(documento, flujo, de_jbig2.contains(&id)) else {
+            sin_entender = true;
+            continue;
+        };
+        if let Some(limpio) = limpio
+            && let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id)
+        {
+            limpio.poner_en(flujo);
+        }
+    }
+    sin_entender
+}
+
+/// Lo que varias imágenes JBIG2 comparten va en un flujo aparte, que no dice qué es.
+fn compartidos_de_jbig2(documento: &Document) -> HashSet<ObjectId> {
+    let mut compartidos = HashSet::new();
+    recorrer(documento.objects.values(), |objeto| {
+        let suyo = diccionario(objeto).and_then(|de| de.get(b"JBIG2Globals").ok());
+        compartidos.extend(suyo.and_then(|suyo| suyo.as_reference().ok()));
+    });
+    compartidos
+}
+
+pub struct FlujoLimpio {
+    pub contenido: Vec<u8>,
+    filtros: Vec<Vec<u8>>,
+    parametros: Object,
+}
+
+impl FlujoLimpio {
+    pub fn poner_en(self, flujo: &mut Stream) {
+        let mut filtros: Vec<Object> = self.filtros.into_iter().map(Object::Name).collect();
+        let (filtro, parametros) = match (filtros.len(), self.parametros) {
+            (0, _) => (Object::Null, Object::Null),
+            (1, Object::Array(mut partes)) => {
+                let suyo = (!partes.is_empty()).then(|| partes.swap_remove(0));
+                (filtros.swap_remove(0), suyo.unwrap_or(Object::Null))
+            }
+            (1, parametros) => (filtros.swap_remove(0), parametros),
+            (_, parametros) => (filtros.into(), parametros),
+        };
+        flujo.dict.set("Filter", filtro);
+        flujo.dict.set("DecodeParms", parametros);
+        flujo.set_content(self.contenido);
+    }
+}
+
+/// `Some(None)` si no hay nada que quitarle y `None` si no se entiende.
+fn flujo_limpio(
+    documento: &Document,
+    flujo: &Stream,
+    es_de_jbig2: bool,
+) -> Option<Option<FlujoLimpio>> {
+    let mut filtros = filtros(documento, flujo)?;
+    let (contenido, desde) = if let Some(encima) = encima_de_la_foto(&filtros) {
+        let foto = foto_limpia(documento, flujo, &filtros, encima)?;
+        if es_dct(&filtros[encima]) {
+            filtros[encima] = b"DCTDecode".to_vec();
+        }
+        (foto, encima)
+    } else {
+        let Some(limpio) = sin_sobras(documento, flujo, es_de_jbig2)? else {
+            return Some(None);
+        };
+        (limpio.contenido, limpio.desde)
+    };
+    let parametros = match parametros(documento, flujo) {
+        Object::Array(mut partes) => partes.split_off(desde.min(partes.len())).into(),
+        uno => uno,
+    };
+    Some(Some(FlujoLimpio {
+        contenido,
+        filtros: filtros.split_off(desde.min(filtros.len())),
+        parametros,
+    }))
 }
 
 /// Cuántos filtros hay que quitar para llegar a la foto; `None` si no es una.
@@ -791,38 +925,22 @@ fn encima_de_la_foto(filtros: &[Vec<u8>]) -> Option<usize> {
     filtros.iter().position(es_foto)
 }
 
-struct FotoLimpia {
-    contenido: Vec<u8>,
-    filtro: &'static str,
-    parametros: Object,
-}
-
-/// La foto sin datos y con solo su propio filtro; `None` si no se entiende.
+/// La foto sin datos y sin los filtros que trae encima; `None` si no se entiende.
 fn foto_limpia(
     documento: &Document,
     flujo: &Stream,
     filtros: &[Vec<u8>],
     encima: usize,
-) -> Option<FotoLimpia> {
+) -> Option<Vec<u8>> {
     let [filtro] = &filtros[encima..] else {
         return None;
     };
     let foto = decodificar(documento, flujo, encima)?;
-    let (filtro, contenido) = if es_dct(filtro) {
-        ("DCTDecode", jpg_sin_datos(&foto).ok()?)
+    if es_dct(filtro) {
+        jpg_sin_datos(&foto).ok()
     } else {
-        ("JPXDecode", jp2_sin_datos(&foto)?)
-    };
-    let parametros = match parametros(documento, flujo) {
-        Object::Array(mut partes) if encima < partes.len() => partes.swap_remove(encima),
-        Object::Array(_) => Object::Null,
-        uno => uno,
-    };
-    Some(FotoLimpia {
-        contenido,
-        filtro,
-        parametros,
-    })
+        jp2_sin_datos(&foto)
+    }
 }
 
 /// Busca las firmas en toda la imagen, sin leer segmentos ni cajas: un error de los que la limpian
@@ -886,6 +1004,7 @@ fn delata(documento: &Document, de: &Dictionary) -> bool {
 mod pruebas {
     use super::*;
     use crate::errores::NO_ES_IMAGEN;
+    use crate::jp2::pruebas as jp2;
     use crate::lectura::contiene;
 
     const EXIF: &[u8] = b"Exif\0\0GPS-SECRETO";
@@ -949,7 +1068,7 @@ mod pruebas {
     }
 
     fn limpio(documento: &mut Document, paginas: &[ObjectId]) -> Vec<u8> {
-        limpiar(documento, paginas, &HashSet::new()).unwrap();
+        limpiar(documento, paginas, &Antes::default()).unwrap();
         guardado(documento, paginas)
     }
 
@@ -1323,7 +1442,7 @@ mod pruebas {
             .unwrap()
             .set("Parent", quedada);
 
-        limpiar(&mut d, &[quedada], &HashSet::new()).unwrap();
+        limpiar(&mut d, &[quedada], &Antes::default()).unwrap();
 
         assert_eq!(una_revision(&mut d, 1), Ok(()));
     }
@@ -1549,7 +1668,7 @@ mod pruebas {
         let mal_puesto: Object = vec!["DCTDecode".into(), "ASCIIHexDecode".into()].into();
         for filtros in ["DCTDecode".into(), "JPXDecode".into(), mal_puesto] {
             let (mut d, hoja, imagen) = con_imagen(filtros, roto.clone());
-            assert!(limpiar(&mut d, &[hoja], &HashSet::new()).unwrap().dudas);
+            assert!(limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
             assert_eq!(
                 d.get_object(imagen).unwrap().as_stream().unwrap().content,
                 roto
@@ -1559,29 +1678,28 @@ mod pruebas {
 
         let roto_con_datos = [b"xx".as_slice(), EXIF].concat();
         let (mut d, hoja, _) = con_imagen("DCTDecode".into(), roto_con_datos);
-        limpiar(&mut d, &[hoja], &HashSet::new()).unwrap();
+        limpiar(&mut d, &[hoja], &Antes::default()).unwrap();
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
     }
 
     #[test]
     fn el_jpeg_2000_queda_sin_datos_y_el_que_no_se_entiende_no_pasa() {
-        let firma = b"\0\0\0\x0cjP  \r\n\x87\n";
-        let imagen = b"\0\0\0\x0cjp2cdato";
-        let con_datos = [firma, XMP_DE_JP2, imagen].concat();
+        let limpia = jp2::limpio_con(b"datos");
+        let con_datos = [&limpia, XMP_DE_JP2].concat();
         let (mut d, hoja, id) = con_imagen("JPXDecode".into(), con_datos);
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
         limpio(&mut d, &[hoja]);
         let flujo = d.get_object(id).unwrap().as_stream().unwrap();
-        assert_eq!(flujo.content, [firma.as_slice(), imagen].concat());
+        assert_eq!(flujo.content, limpia);
 
         let sin_cajas = [b"\xff\x4f\xff\x51".as_slice(), XMP_DE_JP2].concat();
         let (mut d, hoja, _) = con_imagen("JPXDecode".into(), sin_cajas);
-        limpiar(&mut d, &[hoja], &HashSet::new()).unwrap();
+        assert!(limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
 
-        let sin_datos = b"\xff\x4f\xff\x51imagen".to_vec();
+        let sin_datos = jp2::imagen(b"datos");
         let (mut d, hoja, id) = con_imagen("JPXDecode".into(), sin_datos.clone());
-        assert!(!limpiar(&mut d, &[hoja], &HashSet::new()).unwrap().dudas);
+        assert!(!limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
         let flujo = d.get_object(id).unwrap().as_stream().unwrap();
         assert_eq!(flujo.content, sin_datos);
     }
@@ -1675,9 +1793,9 @@ mod pruebas {
 
         let inicio = std::time::Instant::now();
         let mut todas = d.clone();
-        limpiar(&mut todas, &ids, &HashSet::new()).unwrap();
+        limpiar(&mut todas, &ids, &Antes::default()).unwrap();
         let limpiar_todas = inicio.elapsed();
-        limpiar(&mut d, mitad, &HashSet::new()).unwrap();
+        limpiar(&mut d, mitad, &Antes::default()).unwrap();
         let mut bytes = Vec::new();
         todas.save_modern(&mut bytes).unwrap();
         let inicio = std::time::Instant::now();

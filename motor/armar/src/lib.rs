@@ -2,10 +2,12 @@ mod campos;
 mod carga;
 #[path = "../../comun.rs"]
 mod comun;
+mod deflate;
 mod documento;
 mod errores;
 mod hoja;
 mod imagenes;
+mod incrustadas;
 mod jp2;
 mod jpg;
 mod lectura;
@@ -13,6 +15,7 @@ mod letras;
 mod limpieza;
 mod palabras;
 mod sellos;
+mod sobras;
 mod tablas;
 mod valor;
 mod zip;
@@ -249,7 +252,7 @@ fn una_salida(estado: &mut Estado, esta: usize) -> Resultado<(Vec<u8>, Limpieza)
         .iter()
         .flat_map(|&hoja| documento.get_page_contents(hoja));
     let contenido_dudoso = contenidos.any(|contenido| armado.dudosos.contains(&contenido));
-    let mut avisos = limpieza::limpiar(documento, paginas, &armado.por_redibujar)?;
+    let mut avisos = limpieza::limpiar(documento, paginas, &armado.antes)?;
     let mut dudosos = armado.dudosos.iter();
     avisos.dudas |= contenido_dudoso
         || dudosos.any(|flujo| documento.objects.contains_key(flujo))

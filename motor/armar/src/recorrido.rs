@@ -621,6 +621,48 @@ fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
 }
 
 #[test]
+fn lo_que_sigue_al_final_de_los_datos_de_un_flujo_no_sale() {
+    let con_cola = |datos: &str| {
+        let mut flujo = Stream::new(Dictionary::new(), datos.repeat(20).into_bytes());
+        flujo.compress().unwrap();
+        flujo.set_content([&flujo.content, &b"\nSECRETO"[..]].concat());
+        flujo
+    };
+    let segmento = |tipo, datos: &[u8]| {
+        let largo = datos.len() as u8;
+        [&[0, 0, 0, tipo, tipo, 0, 1, 0, 0, 0, largo], datos].concat()
+    };
+    let mut d = Document::with_version("1.7");
+    let mut foto = con_cola("VISIBLE-FOTO ");
+    foto.dict.set("Subtype", "Image");
+    let foto = d.add_object(foto);
+    let compartido = [segmento(0, b"VISIBLE-SIMBOLOS"), segmento(62, b"SECRETO")];
+    let compartido = d.add_object(Stream::new(Dictionary::new(), compartido.concat()));
+    let de = dictionary! {
+        "Subtype" => "Image", "Filter" => "JBIG2Decode",
+        "DecodeParms" => dictionary! { "JBIG2Globals" => compartido },
+    };
+    let otra = d.add_object(Stream::new(de, segmento(48, b"VISIBLE-OTRA")));
+    let contenido = d.add_object(con_cola("/Una Do /Otra Do % VISIBLE-CONTENIDO\n"));
+    let recursos = dictionary! { "XObject" => dictionary! { "Una" => foto, "Otra" => otra } };
+    let hoja = dictionary! { "Contents" => contenido, "Resources" => recursos };
+
+    let hecho = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+
+    let crudos: Vec<&[u8]> = hecho
+        .objects
+        .values()
+        .filter_map(|objeto| Some(objeto.as_stream().ok()?.content.as_slice()))
+        .collect();
+    let dicho = todo(&hecho);
+    assert!(!lectura::contiene(&crudos.concat(), b"SECRETO"));
+    for visible in ["FOTO", "SIMBOLOS", "OTRA", "CONTENIDO"] {
+        assert!(dicho.contains(&format!("VISIBLE-{visible}")), "{visible}");
+    }
+    assert_eq!(crate::dudas(), 0);
+}
+
+#[test]
 fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
     for aparte in [true, false] {
         let mut d = Document::with_version("1.7");
@@ -671,7 +713,7 @@ fn con_dos_fotos(nodo: &str, primera: &str, suelto: &str) -> Vec<u8> {
         )
     };
     let dibuja = |numero, nombre| {
-        format!("{numero} 0 obj\n<< /Length 6 >>\nstream\n/{nombre} Do\nendstream\nendobj\n")
+        format!("{numero} 0 obj\n<< /Length 7 >>\nstream\n/{nombre} Do\nendstream\nendobj\n")
     };
     let partes = [
         "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into(),
@@ -693,7 +735,7 @@ const LAS_DOS_FOTOS: &str = "/XObject << /Una 7 0 R /Dos 8 0 R /Resources 2 0 R 
 #[test]
 fn unos_recursos_escritos_en_el_arbol_de_paginas_salen_con_su_hoja() {
     let en_la_hoja = format!("/Resources 3 0 R {LAS_DOS_FOTOS}");
-    let forma = "<< /Subtype /Form /BBox [0 0 9 9] /Resources 2 0 R /Length 6 >>\nstream\n/Una Do\nendstream";
+    let forma = "<< /Subtype /Form /BBox [0 0 9 9] /Resources 2 0 R /Length 7 >>\nstream\n/Una Do\nendstream";
     let de_una_forma = "/Resources << /XObject << /Una 9 0 R >> >>";
     for (nodo, primera, suelto) in [
         (LAS_DOS_FOTOS, "/Resources 2 0 R", "null"),
@@ -706,6 +748,238 @@ fn unos_recursos_escritos_en_el_arbol_de_paginas_salen_con_su_hoja() {
         assert!(!dicho.contains("SECRETO"), "{primera}\n{dicho}");
         assert_eq!(crate::dudas(), 0, "{primera}");
     }
+}
+
+const JPG_LIMPIO: &[u8] = b"\xFF\xD8\xFF\xC0\0\x0B\x08\0\x01\0\x01\x01\x01\x11\0\xFF\xDA\0\x08\x01\x01\0\0\x3F\0VISIBLE\xFF\xD9";
+
+/// Con un comentario dentro y algo más después de su fin.
+fn jpg_con_secretos() -> Vec<u8> {
+    let (inicio, resto) = JPG_LIMPIO.split_at(2);
+    [inicio, b"\xFF\xFE\0\x09SECRETO", resto, b"SECRETO"].concat()
+}
+
+fn incrustada(filtro: &str, datos: &[u8]) -> Vec<u8> {
+    let antes = format!("q 9 0 0 9 0 0 cm\nBI /W 1 /H 1 /BPC 8 /CS /G {filtro} ID ");
+    [antes.as_bytes(), datos, b"\nEI Q"].concat()
+}
+
+/// Una hoja con el mismo contenido en todos los lugares donde puede ir uno.
+fn en_todos_lados(contenido: &[u8]) -> Vec<u8> {
+    let mut d = Document::with_version("1.7");
+    let mut poner =
+        |de: Dictionary, antes: &[u8]| d.add_object(Stream::new(de, [antes, contenido].concat()));
+    let caja = || dictionary! { "BBox" => caja() };
+    let forma = |recursos: bool| {
+        let mut de = caja();
+        de.set("Subtype", "Form");
+        if recursos {
+            de.set("Resources", Dictionary::new());
+        }
+        de
+    };
+    let [suya, prestada, normal] =
+        [forma(true), forma(false), forma(false)].map(|de| poner(de, b""));
+    let mut trama = caja();
+    trama.set("PatternType", 1);
+    trama.set("Resources", Dictionary::new());
+    let trama = poner(trama, b"");
+    let glifo = poner(Dictionary::new(), b"9 0 d0 ");
+    let principal = poner(
+        Dictionary::new(),
+        b"/Suya Do /Prestada Do /P scn /F 9 Tf (A) Tj ",
+    );
+    let letra = dictionary! {
+        "Type" => "Font", "Subtype" => "Type3", "CharProcs" => dictionary! { "a" => glifo },
+        "Encoding" => dictionary! { "Differences" => vec![65.into(), "a".into()] },
+    };
+    let nota = dictionary! {
+        "Subtype" => "Stamp", "Rect" => self::caja(), "AP" => dictionary! { "N" => normal },
+    };
+    let recursos = dictionary! {
+        "XObject" => dictionary! { "Suya" => suya, "Prestada" => prestada },
+        "Pattern" => dictionary! { "P" => trama },
+        "Font" => dictionary! { "F" => letra },
+    };
+    let hoja = dictionary! {
+        "Contents" => principal, "Resources" => recursos, "Annots" => vec![nota.into()],
+    };
+    pdf(d, vec![hoja], Dictionary::new())
+}
+
+#[test]
+fn las_imagenes_que_van_dentro_de_un_contenido_salen_sin_datos() {
+    let hexadecimal: String = jpg_con_secretos()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut comprimida = Stream::new(Dictionary::new(), b"VISIBLE".repeat(20));
+    comprimida.compress().unwrap();
+    let comprimida = [&comprimida.content[..], b"\nSECRETO"].concat();
+    for (filtro, datos) in [
+        ("/F /DCT", jpg_con_secretos()),
+        ("/F#69lter [/D#43TDecode] /L 60", jpg_con_secretos()),
+        (
+            "/F [/AHx /DCT] /DP [null null]",
+            [hexadecimal.as_bytes(), b">"].concat(),
+        ),
+        ("/F /Fl", comprimida),
+        ("/F /AHx", b"56495349424c45> SECRETO".to_vec()),
+    ] {
+        let hecho = exportar(&en_todos_lados(&incrustada(filtro, &datos)), &[(0, 1, 0)]).unwrap();
+        let contenidos: Vec<Vec<u8>> = hecho
+            .objects
+            .values()
+            .filter_map(|objeto| lectura::completo(&hecho, objeto.as_stream().ok()?))
+            .map(std::borrow::Cow::into_owned)
+            .filter(|contenido| lectura::contiene(contenido, b"BI "))
+            .collect();
+        assert_eq!(contenidos.len(), 6, "{filtro}");
+        for contenido in contenidos {
+            assert!(!lectura::contiene(&contenido, b"SECRETO"), "{filtro}");
+            assert!(contenido.ends_with(b"\nEI Q"), "{filtro}");
+            let sigue_el_jpg = lectura::contiene(&contenido, JPG_LIMPIO);
+            assert_eq!(sigue_el_jpg, filtro.contains("/D"), "{filtro}");
+        }
+        assert_eq!(crate::dudas(), 0, "{filtro}");
+    }
+}
+
+#[test]
+fn una_imagen_dentro_de_un_contenido_que_no_se_entiende_da_dudas() {
+    let dudas = |contenido: &[u8]| {
+        exportar(&en_todos_lados(contenido), &[(0, 1, 0)]).unwrap();
+        crate::dudas()
+    };
+    for (filtro, datos) in [
+        ("/F /DCT", &b"no es un jpg"[..]),
+        ("/F /DCT /Filter /Fl", JPG_LIMPIO),
+        ("/F [/DCT /DCT]", JPG_LIMPIO),
+        ("/F /CCF", b"sin su cierre"),
+        ("/F /JBIG2Decode", b"no es una imagen"),
+    ] {
+        assert_eq!(dudas(&incrustada(filtro, datos)), 1, "{filtro}");
+    }
+    assert_eq!(dudas(b"BI /W 1 /H 1 /F /DCT"), 1);
+    assert_eq!(dudas(b"/DCT ID datos EI"), 1);
+
+    assert_eq!(dudas(&incrustada("", b"\x07")), 0);
+    assert_eq!(dudas(&incrustada("/F /DCT", JPG_LIMPIO)), 0);
+    assert_eq!(dudas(b"/DCT gs (BI /F /DCT) Tj"), 0);
+}
+
+/// Una hoja que dibuja la foto `nombre` y otra que no; el objeto 5 es una nota de la primera; el 6,
+/// una de la segunda, y el 7, `suelto`. La foto es el 8.
+fn con_una_foto(nombre: &str, de_cada_uno: [&str; 5], primera: &str, suelto: &str) -> Vec<u8> {
+    let [raiz, nodo, hoja, nota, otra] = de_cada_uno;
+    let dibuja = format!("/{nombre} Do");
+    let largo = dibuja.len();
+    let partes = [
+        format!("1 0 obj\n<< /Type /Catalog /Pages 2 0 R {raiz} >>\nendobj\n"),
+        format!(
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 /MediaBox [0 0 99 99] {nodo} >>\nendobj\n"
+        ),
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R] {primera} {hoja} >>\nendobj\n"
+        ),
+        format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dibuja}\nendstream\nendobj\n"),
+        format!("5 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (NOTA) {nota} >>\nendobj\n"),
+        format!(
+            "6 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (SECRETO) {otra} >>\nendobj\n"
+        ),
+        format!("7 0 obj\n{suelto}\nendobj\n"),
+        "8 0 obj\n<< /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream\nendobj\n".into(),
+        "9 0 obj\n<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>\nendobj\n".into(),
+    ];
+    escribir(&partes.each_ref().map(String::as_str)).into_bytes()
+}
+
+#[test]
+fn los_recursos_salen_con_su_hoja_sea_lo_que_sea_ademas_su_objeto() {
+    // Nombres que en una hoja, una nota o el árbol de páginas querrían decir otra cosa.
+    for nombre in [
+        "Im",
+        "Kids",
+        "Parent",
+        "Annots",
+        "M",
+        "T",
+        "A",
+        "AA",
+        "NM",
+        "Popup",
+        "Resources",
+    ] {
+        let formas = format!("/XObject << /{nombre} 8 0 R >>");
+        let sueltas = format!("<< {formas} /Otro (SECRETO) >>");
+        let nombradas = format!("<< /{nombre} 8 0 R /SinUsar 6 0 R >>");
+        for (dueno, clase) in [
+            (1, "raíz"),
+            (2, "nodo"),
+            (3, "hoja"),
+            (5, "nota"),
+            (6, "ajena"),
+        ] {
+            let mut de_cada_uno = [""; 5];
+            de_cada_uno[[0, 0, 1, 2, 0, 3, 4][dueno]] = &formas;
+            let primera = format!("/Resources {dueno} 0 R");
+            for (primera, suelto) in [
+                (primera.as_str(), "null"),
+                ("/Resources 7 0 R", &format!("{dueno} 0 R")),
+            ] {
+                let pdf = con_una_foto(nombre, de_cada_uno, primera, suelto);
+                for hojas in [&[(0, 1, 0)][..], &[(0, 1, 0), (0, 1, 0)]] {
+                    let hecho = exportar(&pdf, hojas).unwrap();
+                    revisar_la_foto(&hecho, nombre, clase);
+                }
+            }
+        }
+        for (primera, suelto) in [
+            ("/Resources 7 0 R", &sueltas),
+            ("/Resources << /XObject 7 0 R >>", &nombradas),
+        ] {
+            let hecho = exportar(
+                &con_una_foto(nombre, [""; 5], primera, suelto),
+                &[(0, 1, 0)],
+            );
+            revisar_la_foto(&hecho.unwrap(), nombre, "suelto");
+        }
+    }
+}
+
+fn revisar_la_foto(hecho: &Document, nombre: &str, clase: &str) {
+    for hoja in hecho.page_iter() {
+        let hoja = hecho.get_dictionary(hoja).unwrap();
+        let formas = lectura::hijo(hecho, hoja, b"Resources")
+            .and_then(|recursos| lectura::hijo(hecho, recursos, b"XObject"));
+        let foto = formas.and_then(|formas| lectura::hijo(hecho, formas, nombre.as_bytes()));
+        assert!(foto.is_some(), "{nombre} de {clase}: {hoja:?}");
+        assert_eq!(formas.unwrap().len(), 1, "{nombre} de {clase}");
+    }
+    let dicho = todo(hecho);
+    assert!(
+        dicho.contains("NOTA") && !dicho.contains("SECRETO"),
+        "{dicho}"
+    );
+    assert_eq!(crate::dudas(), 0, "{nombre} de {clase}");
+}
+
+#[test]
+fn un_recurso_que_habia_y_no_salio_da_dudas() {
+    let con = |nombre: &str, formas: &str| {
+        let primera = format!("/Resources << /XObject << {formas} >> >>");
+        exportar(
+            &con_una_foto(nombre, [""; 5], &primera, "null"),
+            &[(0, 1, 0)],
+        )
+        .unwrap();
+        crate::dudas()
+    };
+    // Con ese nombre se quita de cualquier diccionario.
+    assert_eq!(con("Metadata", "/Metadata 8 0 R"), 1);
+    assert_eq!(con("Im", "/Metadata 8 0 R /Im 8 0 R"), 0);
+    // Lo que ya faltaba en su archivo no es de ahora.
+    assert_eq!(con("Im", ""), 0);
+    assert_eq!(con("Im", "/Im null"), 0);
 }
 
 #[test]
