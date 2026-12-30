@@ -421,3 +421,23 @@ dialog .par { margin-top: 20px; }
   .hoja[aria-selected="true"] .papel { outline-color: Highlight; }
   .renglon:has(:checked), .opcion:has(:checked) { outline: 3px solid Highlight; }
 }
+
+/* ---------- Logo ---------- */
+.logo { position: absolute; left: 0; top: 0; z-index: 1; width: auto; height: calc(var(--alto-encabezado) + var(--alto-utiles) - 3px); border-right: var(--filo); }
+.encabezado:has(.logo) { padding-left: 156px; }
+.encabezado:has(.logo) + .utiles { padding-left: 131px; }
+@media (max-width: 1200px) {
+  .encabezado:has(.logo) { padding-left: 146px; }
+  .encabezado:has(.logo) + .utiles { padding-left: 128px; }
+}
+@media (min-width: 901px) and (max-height: 700px) {
+  .encabezado:has(.logo) { padding-left: 128px; }
+  .encabezado:has(.logo) + .utiles { padding-left: 110px; }
+}
+@media (max-width: 900px) {
+  .logo { position: static; grid-area: 1 / 1 / span 2; height: 74px; border: var(--filo); border-radius: 5px; }
+  .encabezado:has(.logo) { grid-template-columns: auto 1fr auto; padding-left: 14px; }
+  .encabezado:has(.logo) .noes { grid-column-start: 2; }
+  .encabezado:has(.logo) + .utiles { padding-left: 0; }
+}
+@media (max-width: 379.98px) { .logo { height: 62px; } }

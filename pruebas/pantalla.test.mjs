@@ -331,7 +331,7 @@ test('4. un nombre de archivo con etiquetas sale como texto y no crea nada', asy
     ceja: document.querySelector('.ceja .rotulo').textContent,
     nota: document.querySelector('.nota h2').textContent,
     visor: document.querySelector('#ver-titulo').textContent,
-    imagenes: document.querySelectorAll('img').length,
+    imagenes: document.querySelectorAll('img:not(.logo)').length,
     colado: window.colado ?? null,
   })`);
   assert.equal(visto.ceja, nombre);
