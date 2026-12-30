@@ -83,6 +83,33 @@ pub fn es_regular(byte: u8) -> bool {
     !ESPACIOS.contains(&byte) && !DELIMITADORES.contains(&byte)
 }
 
+pub fn en_blanco(datos: &[u8]) -> bool {
+    datos.iter().all(|byte| ESPACIOS.contains(byte))
+}
+
+/// Un nombre con sus `#XX` ya cambiados por el byte que dicen.
+pub fn sin_escapes(escrito: &[u8]) -> Vec<u8> {
+    let mut partes = escrito.split(|&byte| byte == b'#');
+    let mut claro = partes.next().unwrap_or_default().to_vec();
+    for parte in partes {
+        let codigo = parte
+            .get(..2)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match codigo {
+            Some(byte) => {
+                claro.push(byte);
+                claro.extend_from_slice(&parte[2..]);
+            }
+            None => {
+                claro.push(b'#');
+                claro.extend_from_slice(parte);
+            }
+        }
+    }
+    claro
+}
+
 /// Si un trozo de un contenido es una operación y no algo que se le da.
 pub fn es_operador(trozo: &[u8]) -> bool {
     let empieza =

@@ -8,6 +8,7 @@ use crate::lectura::{
     recorrer, resolver,
 };
 use crate::letras;
+use crate::palabras::sin_escapes;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -631,28 +632,6 @@ fn nombres_en(contenido: &[u8]) -> BTreeSet<Vec<u8>> {
             sin_escapes(&resto[..fin.unwrap_or(resto.len())])
         })
         .collect()
-}
-
-fn sin_escapes(escrito: &[u8]) -> Vec<u8> {
-    let mut partes = escrito.split(|&byte| byte == b'#');
-    let mut claro = partes.next().unwrap_or_default().to_vec();
-    for parte in partes {
-        let codigo = parte
-            .get(..2)
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match codigo {
-            Some(byte) => {
-                claro.push(byte);
-                claro.extend_from_slice(&parte[2..]);
-            }
-            None => {
-                claro.push(b'#');
-                claro.extend_from_slice(parte);
-            }
-        }
-    }
-    claro
 }
 
 fn es_dct(filtro: &[u8]) -> bool {

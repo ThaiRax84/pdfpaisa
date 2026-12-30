@@ -671,7 +671,7 @@ fn con_dos_fotos(nodo: &str, primera: &str, suelto: &str) -> Vec<u8> {
         )
     };
     let dibuja = |numero, nombre| {
-        format!("{numero} 0 obj\n<< /Length 6 >>\nstream\n/{nombre} Do\nendstream\nendobj\n")
+        format!("{numero} 0 obj\n<< /Length 7 >>\nstream\n/{nombre} Do\nendstream\nendobj\n")
     };
     let partes = [
         "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into(),
@@ -693,7 +693,7 @@ const LAS_DOS_FOTOS: &str = "/XObject << /Una 7 0 R /Dos 8 0 R /Resources 2 0 R 
 #[test]
 fn unos_recursos_escritos_en_el_arbol_de_paginas_salen_con_su_hoja() {
     let en_la_hoja = format!("/Resources 3 0 R {LAS_DOS_FOTOS}");
-    let forma = "<< /Subtype /Form /BBox [0 0 9 9] /Resources 2 0 R /Length 6 >>\nstream\n/Una Do\nendstream";
+    let forma = "<< /Subtype /Form /BBox [0 0 9 9] /Resources 2 0 R /Length 7 >>\nstream\n/Una Do\nendstream";
     let de_una_forma = "/Resources << /XObject << /Una 9 0 R >> >>";
     for (nodo, primera, suelto) in [
         (LAS_DOS_FOTOS, "/Resources 2 0 R", "null"),
