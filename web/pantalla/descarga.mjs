@@ -5,10 +5,9 @@ import { copiaDe, plural } from './avisos.mjs';
 
 const PARTES = { para: '#listo-para', armando: '#caja-armando', revisa: '#revisa', hecho: '#hecho' };
 const CANCELADO = { ok: false, error: 'cancelado' };
-const CAMPOS_FIJOS = ['El formulario ya no se podrá llenar.', 'Se ve igual, pero sus campos quedan fijos.'];
 
-// Lo que la persona tiene que saber de lo que se armó.
-function porRevisar({ camposSinDibujo, dudas, formularios }) {
+// Lo que la persona tiene que saber antes de bajar lo que se armó.
+function porRevisar({ camposSinDibujo, dudas, formularios }, esPdf) {
   const lista = [];
   if (camposSinDibujo > 0) {
     const campos =
@@ -20,7 +19,13 @@ function porRevisar({ camposSinDibujo, dudas, formularios }) {
   if (dudas) {
     lista.push(['Revisa el archivo antes de borrar tu original.', 'Una parte del PDF no se pudo leer completa.']);
   }
-  if (formularios) lista.push(CAMPOS_FIJOS);
+  // En una imagen no hay campos que llenar: ahí este aviso no dice nada.
+  if (formularios && esPdf) {
+    lista.push([
+      'El formulario ya no se podrá llenar.',
+      'Se ve igual, pero sus campos quedan fijos. Si te falta llenarlo, hazlo antes en el archivo original.',
+    ]);
+  }
   return lista;
 }
 
@@ -53,8 +58,8 @@ export function crearDescarga({ pedidos, avisos }) {
     barra.value = hechas;
   }
 
-  function preguntar(armado, corte) {
-    const parrafos = porRevisar(armado).map(([titulo, texto]) => {
+  function preguntar(lista, corte) {
+    const parrafos = lista.map(([titulo, texto]) => {
       const parrafo = copiaDe('t-aviso');
       parrafo.querySelector('strong').textContent = titulo;
       parrafo.querySelector('span').textContent = texto;
@@ -134,12 +139,9 @@ export function crearDescarga({ pedidos, avisos }) {
     const pedido = paraExportar(esPdf ? salidas : [salidas.flat()]);
     const armado = await pedidos.exportar(pedido, sellos, { signal: corte });
     if (!armado.ok) return armado;
-    // En una imagen no hay campos que llenar: ahí ese aviso no dice nada.
-    const visto = { ...armado, formularios: esPdf && armado.formularios };
-    const hayQuePreguntar = visto.camposSinDibujo > 0 || visto.dudas;
-    if (hayQuePreguntar && !(await preguntar(visto, corte))) return CANCELADO;
-    const hecho = await (esPdf ? enPdf : enImagenes)(armado, trabajo, corte);
-    return { ...hecho, formularios: visto.formularios };
+    const lista = porRevisar(armado, esPdf);
+    if (lista.length && !(await preguntar(lista, corte))) return CANCELADO;
+    return (esPdf ? enPdf : enImagenes)(armado, trabajo, corte);
   }
 
   // La falta de memoria llega como excepción: el panel no se puede quedar armando.
@@ -152,13 +154,12 @@ export function crearDescarga({ pedidos, avisos }) {
     }
   }
 
-  function entregar({ datos, nombre, cuantos, formularios }) {
+  function entregar({ datos, nombre, cuantos }) {
     descargar(datos, nombre);
     mostrar('hecho');
-    const fijos = formularios ? ` ${CAMPOS_FIJOS.join(' ')}` : '';
     $('#hecho-titulo').textContent = 'Descarga lista';
     $('#hecho-texto').textContent =
-      `«${nombre}» está en tus descargas. ${cuantos}, sin autor, fechas ni ubicación.${fijos}`;
+      `«${nombre}» está en tus descargas. ${cuantos}, sin autor, fechas ni ubicación.`;
     $('[data-accion="seguir"]').focus();
   }
 
