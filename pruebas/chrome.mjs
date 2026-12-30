@@ -23,6 +23,12 @@ const direccionDeDepuracion = (proceso) =>
     proceso.on('exit', () => fallar(new Error(`Chrome se cerró al abrir: ${salida}`)));
   });
 
+// La página puede cerrar un worker recién nacido antes de que oiga lo que se le pide.
+export const siSigueAbierto = (pedido) =>
+  pedido.catch((error) => {
+    if (!error.message.includes('Session with given id not found')) throw error;
+  });
+
 export async function abrirChrome() {
   const perfil = mkdtempSync(join(tmpdir(), 'pdfpaisa-chrome-'));
   const proceso = spawn(
@@ -83,8 +89,8 @@ export async function abrirChrome() {
       trabajadores.push(hijo.sessionId);
       if (!antesDelWorker) return;
       // El worker nace detenido: se prepara y se suelta.
-      await evaluar(antesDelWorker, hijo.sessionId);
-      await enviar('Runtime.runIfWaitingForDebugger', {}, hijo.sessionId);
+      await siSigueAbierto(evaluar(antesDelWorker, hijo.sessionId));
+      await siSigueAbierto(enviar('Runtime.runIfWaitingForDebugger', {}, hijo.sessionId));
     });
     await enviar('Runtime.enable', {}, sessionId);
     await enviar('Page.enable', {}, sessionId);

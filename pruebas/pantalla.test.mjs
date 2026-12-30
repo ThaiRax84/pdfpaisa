@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { after, before, test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { RAIZ } from '../herramientas/comun.mjs';
-import { abrirChrome } from './chrome.mjs';
+import { abrirChrome, siSigueAbierto } from './chrome.mjs';
 import { dentroDelZip, hojasDe } from './leer.mjs';
 import { armarPdf, flujo, pdfDePaginas } from './telefono/pdf.mjs';
 
@@ -55,8 +55,9 @@ before(async () => {
   // Los workers nacen detenidos para oír sus pedidos desde el primero; al service worker solo se
   // le suelta aquí.
   chrome.eventos.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
-    chrome.enviar('Network.enable', {}, sessionId);
-    if (targetInfo.type !== 'worker') chrome.enviar('Runtime.runIfWaitingForDebugger', {}, sessionId);
+    siSigueAbierto(chrome.enviar('Network.enable', {}, sessionId));
+    if (targetInfo.type === 'worker') return;
+    siSigueAbierto(chrome.enviar('Runtime.runIfWaitingForDebugger', {}, sessionId));
   });
   chrome.eventos.on('Network.requestWillBeSent', ({ request }) => pedidos.push(request.url));
   chrome.eventos.on('Browser.downloadWillBegin', ({ guid, suggestedFilename }) => {
