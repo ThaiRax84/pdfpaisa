@@ -86,7 +86,7 @@ pub struct Limpieza {
     /// Si quedó un contenido que no se pudo leer y que conserva todos sus recursos, porque no se
     /// sabe cuáles usa.
     pub conserva_de_mas: bool,
-    /// Si quedó un contenido, una forma o una letra que no se pudo leer.
+    /// Si quedó un contenido, una forma, una letra o una foto que no se pudo leer.
     pub dudas: bool,
     /// Campos que decían algo que su dibujo no muestra.
     pub campos_sin_dibujo: usize,
@@ -128,12 +128,12 @@ pub fn limpiar(
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
-    limpiar_imagenes(documento);
+    let fotos_sin_entender = limpiar_fotos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
     let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
-        dudas: letras_completas || recorte.lecturas.iter().any(sin_leer),
+        dudas: letras_completas || fotos_sin_entender || recorte.lecturas.iter().any(sin_leer),
         campos_sin_dibujo,
     })
 }
@@ -733,13 +733,21 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-fn limpiar_imagenes(documento: &mut Document) {
+/// Quita los datos de las fotos; dice si alguna no se entendió y quedó como estaba.
+fn limpiar_fotos(documento: &mut Document) -> bool {
     let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
+    let mut sin_entender = false;
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        let Some(limpia) = imagen_limpia(documento, flujo) else {
+        // Si los filtros no se pueden leer, `revisar` no lo deja salir.
+        let filtros = filtros(documento, flujo).unwrap_or_default();
+        let Some(encima) = encima_de_la_foto(&filtros) else {
+            continue;
+        };
+        let Some(limpia) = foto_limpia(documento, flujo, &filtros, encima) else {
+            sin_entender = true;
             continue;
         };
         if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
@@ -748,35 +756,43 @@ fn limpiar_imagenes(documento: &mut Document) {
             flujo.set_content(limpia.contenido);
         }
     }
+    sin_entender
 }
 
-struct ImagenLimpia {
+/// Cuántos filtros hay que quitar para llegar a la foto; `None` si no es una.
+fn encima_de_la_foto(filtros: &[Vec<u8>]) -> Option<usize> {
+    let es_foto = |filtro: &Vec<u8>| es_dct(filtro) || filtro == b"JPXDecode";
+    filtros.iter().position(es_foto)
+}
+
+struct FotoLimpia {
     contenido: Vec<u8>,
     filtro: &'static str,
     parametros: Object,
 }
 
-/// La imagen sin datos y con solo su propio filtro; `None` si no es de las que traen datos o si no
-/// se entiende: entonces decide `revisar`.
-fn imagen_limpia(documento: &Document, flujo: &Stream) -> Option<ImagenLimpia> {
-    let mut filtros = filtros(documento, flujo)?;
-    let filtro = filtros.pop()?;
-    let encima = filtros.len();
-    let (filtro, contenido) = if es_dct(&filtro) {
-        let jpg = decodificar(documento, flujo, encima)?;
-        ("DCTDecode", jpg_sin_datos(&jpg).ok()?)
-    } else if filtro == b"JPXDecode" {
-        let jp2 = decodificar(documento, flujo, encima)?;
-        ("JPXDecode", jp2_sin_datos(&jp2)?)
-    } else {
+/// La foto sin datos y con solo su propio filtro; `None` si no se entiende.
+fn foto_limpia(
+    documento: &Document,
+    flujo: &Stream,
+    filtros: &[Vec<u8>],
+    encima: usize,
+) -> Option<FotoLimpia> {
+    let [filtro] = &filtros[encima..] else {
         return None;
+    };
+    let foto = decodificar(documento, flujo, encima)?;
+    let (filtro, contenido) = if es_dct(filtro) {
+        ("DCTDecode", jpg_sin_datos(&foto).ok()?)
+    } else {
+        ("JPXDecode", jp2_sin_datos(&foto)?)
     };
     let parametros = match parametros(documento, flujo) {
         Object::Array(mut partes) if encima < partes.len() => partes.swap_remove(encima),
         Object::Array(_) => Object::Null,
         uno => uno,
     };
-    Some(ImagenLimpia {
+    Some(FotoLimpia {
         contenido,
         filtro,
         parametros,
@@ -789,10 +805,7 @@ fn imagen_con_datos(documento: &Document, flujo: &Stream) -> bool {
     let Some(filtros) = filtros(documento, flujo) else {
         return true;
     };
-    let Some(encima) = filtros
-        .iter()
-        .position(|filtro| es_dct(filtro) || filtro == b"JPXDecode")
-    else {
+    let Some(encima) = encima_de_la_foto(&filtros) else {
         return false;
     };
     decodificar(documento, flujo, encima).is_none_or(|imagen| trae_datos(&imagen))
@@ -1351,18 +1364,25 @@ mod pruebas {
 
     // Miniatura de un pixel.
     const CON_MINIATURA: &[u8] = b"JFIF\0\x01\x02\0\0\x01\0\x01\x01\x01rgb";
-    const SIN_MINIATURA: &[u8] = b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0";
     const XMP_DE_JP2: &[u8] =
         b"\0\0\0\x1buuid\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xacxmp";
     const COMPRIMIDO: &[u8] = &[1, 2, 0xFF, 0x00, 0xFF, 0xD0, 3, 0xFF, 0xD7, 4];
+
+    fn marco() -> Vec<u8> {
+        segmento_de(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0])
+    }
+
+    fn barrido() -> Vec<u8> {
+        segmento_de(0xDA, &[1, 1, 0, 0, 63, 0])
+    }
 
     #[test]
     fn el_jpg_pierde_sus_datos_y_nada_mas() {
         let jfif = segmento_de(0xE0, b"JFIF\0..");
         let icc = segmento_de(0xE2, b"ICC_PROFILE\0\x01\x01perfil");
-        let adobe = segmento_de(0xEE, b"Adobe....");
-        let tabla = segmento_de(0xDB, &[7; 65]);
-        let barrido = segmento_de(0xDA, &[1, 1, 0, 0, 63, 0]);
+        let adobe = segmento_de(0xEE, b"Adobe\0\x64\0\0\0\0\x01");
+        let tabla = segmento_de(0xDB, &[&[0], [7; 64].as_slice()].concat());
+        let (marco, barrido) = (marco(), barrido());
         let exif = segmento_de(0xE1, EXIF);
         let fuera: Vec<u8> = [
             exif.clone(),
@@ -1379,6 +1399,7 @@ mod pruebas {
             &icc,
             &adobe,
             &tabla,
+            &marco,
             &barrido,
             COMPRIMIDO,
             &exif,
@@ -1390,14 +1411,14 @@ mod pruebas {
             &exif,
         ]);
         let sin_datos = jpg_de(&[
-            &jfif, &icc, &adobe, &tabla, &barrido, COMPRIMIDO, &barrido, COMPRIMIDO, fin,
+            &adobe, &tabla, &marco, &barrido, COMPRIMIDO, &barrido, COMPRIMIDO, fin,
         ]);
         assert_eq!(jpg_sin_datos(&con_datos), Ok(sin_datos));
     }
 
     #[test]
     fn el_jpg_pierde_sus_miniaturas_y_lo_que_no_se_usa_para_verlo() {
-        let imagen = [&segmento_de(0xDA, &[0]), COMPRIMIDO, &[0xFF, 0xD9]].concat();
+        let imagen = [&marco(), &barrido(), COMPRIMIDO, &[0xFF, 0xD9]].concat();
         let con_todo = jpg_de(&[
             &segmento_de(0xE0, CON_MINIATURA),
             &segmento_de(0xE0, b"JFXX\0\x10mini"),
@@ -1406,11 +1427,7 @@ mod pruebas {
             &segmento_de(0xF0, b"SECRETO"),
             &imagen,
         ]);
-        let limpio = jpg_de(&[
-            &segmento_de(0xE0, SIN_MINIATURA),
-            &segmento_de(0xEE, b"Adobe\0\x64\0\0\0\0\x01"),
-            &imagen,
-        ]);
+        let limpio = jpg_de(&[&segmento_de(0xEE, b"Adobe\0\x64\0\0\0\0\x01"), &imagen]);
         assert_eq!(jpg_sin_datos(&con_todo), Ok(limpio.clone()));
         assert!(trae_datos(&con_todo) && !trae_datos(&limpio));
     }
@@ -1418,9 +1435,9 @@ mod pruebas {
     #[test]
     fn el_jpg_sin_final_se_limpia_y_el_que_no_se_entiende_se_rechaza() {
         let exif = segmento_de(0xE1, EXIF);
-        let barrido = segmento_de(0xDA, &[1, 1, 0, 0, 63, 0]);
-        let cortado = jpg_de(&[&exif, &barrido, COMPRIMIDO]);
-        assert_eq!(jpg_sin_datos(&cortado), Ok(jpg_de(&[&barrido, COMPRIMIDO])));
+        let imagen = [&marco(), &barrido(), COMPRIMIDO].concat();
+        let cortado = jpg_de(&[&exif, &imagen]);
+        assert_eq!(jpg_sin_datos(&cortado), Ok(jpg_de(&[&imagen])));
         let malos: [&[u8]; 7] = [
             b"PNG",
             &[0xFF, 0xD8],
@@ -1454,7 +1471,8 @@ mod pruebas {
     fn jpg_con_exif() -> Vec<u8> {
         jpg_de(&[
             &segmento_de(0xE1, EXIF),
-            &segmento_de(0xDA, &[0]),
+            &marco(),
+            &barrido(),
             COMPRIMIDO,
             &[0xFF, 0xD9],
         ])
@@ -1500,14 +1518,18 @@ mod pruebas {
     }
 
     #[test]
-    fn el_jpg_que_no_se_entiende_se_queda_como_estaba() {
-        let roto = b"no soy un jpg".to_vec();
-        let (mut d, hoja, imagen) = con_imagen("DCTDecode".into(), roto.clone());
-        limpio(&mut d, &[hoja]);
-        assert_eq!(
-            d.get_object(imagen).unwrap().as_stream().unwrap().content,
-            roto
-        );
+    fn la_foto_que_no_se_entiende_se_queda_como_estaba_y_hay_dudas() {
+        let roto = b"no soy una foto".to_vec();
+        let mal_puesto: Object = vec!["DCTDecode".into(), "ASCIIHexDecode".into()].into();
+        for filtros in ["DCTDecode".into(), "JPXDecode".into(), mal_puesto] {
+            let (mut d, hoja, imagen) = con_imagen(filtros, roto.clone());
+            assert!(limpiar(&mut d, &[hoja], &HashSet::new()).unwrap().dudas);
+            assert_eq!(
+                d.get_object(imagen).unwrap().as_stream().unwrap().content,
+                roto
+            );
+            assert_eq!(una_revision(&mut d, 1), Ok(()));
+        }
 
         let roto_con_datos = [b"xx".as_slice(), EXIF].concat();
         let (mut d, hoja, _) = con_imagen("DCTDecode".into(), roto_con_datos);
@@ -1533,7 +1555,7 @@ mod pruebas {
 
         let sin_datos = b"\xff\x4f\xff\x51imagen".to_vec();
         let (mut d, hoja, id) = con_imagen("JPXDecode".into(), sin_datos.clone());
-        limpio(&mut d, &[hoja]);
+        assert!(!limpiar(&mut d, &[hoja], &HashSet::new()).unwrap().dudas);
         let flujo = d.get_object(id).unwrap().as_stream().unwrap();
         assert_eq!(flujo.content, sin_datos);
     }

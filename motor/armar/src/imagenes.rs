@@ -1,5 +1,5 @@
 use crate::errores::{DEMASIADO_GRANDE, NO_ES_IMAGEN, Resultado};
-use crate::jpg::{self, APP1, APP2, APP14, BARRIDO, FIRMA_DE_ADOBE, FIRMA_DE_PERFIL, Segmento};
+use crate::jpg::{self, APP1, APP2, APP14, FIRMA_DE_ADOBE, FIRMA_DE_PERFIL, Segmento};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
@@ -10,7 +10,6 @@ const LADO_LARGO: f64 = 792.0;
 const LADO_MINIMO: f64 = 3.0;
 const PIXELES_MAXIMOS: u64 = 100_000_000;
 
-const MARCO_PROGRESIVO: u8 = 0xC2;
 const ETIQUETA_ORIENTACION: u16 = 0x0112;
 
 struct Jpg {
@@ -166,10 +165,11 @@ fn nombres_del_color(colores: u8) -> (&'static str, &'static [u8]) {
 fn leer_jpg(jpg: &[u8]) -> Option<Jpg> {
     let jpg = jpg::leer(jpg).filter(|jpg| jpg.termina)?;
     let segmentos = jpg.segmentos.as_slice();
-    let (ancho, alto, colores) = medidas(segmentos)?;
+    let marco = jpg::marco(segmentos)?;
+    let colores = u8::try_from(marco.componentes.len()).ok()?;
     Some(Jpg {
-        ancho,
-        alto,
+        ancho: marco.ancho,
+        alto: marco.alto,
         colores,
         adobe: datos_de(segmentos, APP14, FIRMA_DE_ADOBE).next().is_some(),
         orientacion: datos_de(segmentos, APP1, b"Exif\0\0")
@@ -178,34 +178,6 @@ fn leer_jpg(jpg: &[u8]) -> Option<Jpg> {
             .unwrap_or(1),
         perfil: perfil_de_color(segmentos, colores),
     })
-}
-
-/// Ancho, alto y colores; `None` si no es un JPG de los que `DCTDecode` sabe leer.
-fn medidas(segmentos: &[Segmento]) -> Option<(u32, u32, u8)> {
-    let barrido = segmentos.iter().position(|uno| uno.codigo == BARRIDO)?;
-    let mut marcos = segmentos[..barrido].iter().filter(|uno| {
-        matches!(uno.codigo, 0xC0..=0xCF) && !matches!(uno.codigo, 0xC4 | 0xC8 | 0xCC)
-    });
-    let marco = marcos.next()?;
-    if marco.codigo > MARCO_PROGRESIVO || marcos.next().is_some() {
-        return None;
-    }
-    let &[
-        8,
-        a1,
-        a2,
-        w1,
-        w2,
-        colores @ (1 | 3 | 4),
-        ref componentes @ ..,
-    ] = marco.datos
-    else {
-        return None;
-    };
-    let ancho = u32::from(u16::from_be_bytes([w1, w2]));
-    let alto = u32::from(u16::from_be_bytes([a1, a2]));
-    let completo = componentes.len() == 3 * usize::from(colores);
-    (completo && ancho > 0 && alto > 0).then_some((ancho, alto, colores))
 }
 
 fn datos_de<'a>(
@@ -266,6 +238,7 @@ fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::jpg::BARRIDO;
 
     const INICIO: u8 = 0xD8;
     const FIN: u8 = 0xD9;
