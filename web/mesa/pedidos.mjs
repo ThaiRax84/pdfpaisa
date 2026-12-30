@@ -149,8 +149,8 @@ async function aPdf(tipo, bytes, corte) {
   const preparado = await paraMotor({ tipo, bytes });
   if (!preparado.ok) return preparado;
   const { archivo } = preparado;
-  // Los pixeles se acaban de crear y se entregan; los bytes de la persona se copian.
-  const entregados = archivo.tipo === 'pixeles' ? [archivo.bytes.buffer] : [];
+  // Lo que se acaba de crear se entrega; los bytes de la persona se copian.
+  const entregados = archivo.bytes === bytes ? [] : [archivo.bytes.buffer];
   const pedido = { accion: 'exportar', archivos: [archivo], salidas: conNumeros(UNA_HOJA) };
   const { ok, error, salidas } = await enWorkerNuevo(pedido, corte, entregados);
   return ok ? { ok, bytes: salidas[0] } : { ok, error };

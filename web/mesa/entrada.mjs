@@ -3,6 +3,8 @@ const TOPE_PIXELES = 100_000_000;
 const MARCAS_HEIC = new Set(['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'mif1', 'msf1']);
 const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const DIRECTOS = new Set(['pdf', 'jpg']);
+const CALIDAD_JPG = 0.92;
+const ALFA_EN_HEIC = ['auxiliary:alpha', 'hevc:2015:auxid:1'];
 
 const empieza = (bytes, firma, desde = 0) => firma.every((valor, i) => bytes[desde + i] === valor);
 const letras = (bytes, desde, largo) =>
@@ -84,6 +86,32 @@ function medidaHeic(bytes) {
   return medidas.sort((a, b) => b[0] * b[1] - a[0] * a[1])[0] ?? null;
 }
 
+// Los tipos de los trozos de un WebP. Los cuadros de una animación traen los suyos adentro.
+function* trozosWebp(bytes, desde = 12) {
+  const datos = vista(bytes);
+  while (desde + 8 <= bytes.length) {
+    const tipo = letras(bytes, desde, 4);
+    yield tipo;
+    const largo = datos.getUint32(desde + 4, true);
+    desde += tipo === 'ANMF' ? 24 : 8 + largo + (largo % 2);
+  }
+}
+
+function webpEsFoto(bytes) {
+  const conTransparencia = letras(bytes, 12, 4) === 'VP8X' && bytes[20] & 0x10;
+  const imagen = [...trozosWebp(bytes)].find((tipo) => tipo === 'VP8 ' || tipo === 'VP8L');
+  return imagen === 'VP8 ' && !conTransparencia;
+}
+
+const heicEsFoto = (bytes) =>
+  !buscar(bytes, ['meta', 'iprp', 'ipco', 'auxC']).some(({ desde, hasta }) => {
+    const clase = letras(bytes, desde, Math.min(hasta - desde, 64));
+    return ALFA_EN_HEIC.some((alfa) => clase.includes(alfa));
+  });
+
+// Las que ya perdieron detalle al guardarse y no tienen transparencia: como JPG pesan una fracción.
+const ES_FOTO = { png: () => false, webp: webpEsFoto, heic: heicEsFoto };
+
 const MEDIDAS = { png: medidaPng, webp: medidaWebp, heic: medidaHeic };
 
 // La medida se lee antes de abrir: una imagen enorme agotaría la memoria al decodificarla.
@@ -114,11 +142,16 @@ export async function reconocer(bytes) {
   return { ok: true, tipo };
 }
 
-function aPixeles(mapa) {
+async function dibujada(mapa, esFoto) {
   const { width: ancho, height: alto } = mapa;
   try {
-    const pincel = new OffscreenCanvas(ancho, alto).getContext('2d', { willReadFrequently: true });
+    const lienzo = new OffscreenCanvas(ancho, alto);
+    const pincel = lienzo.getContext('2d', { willReadFrequently: !esFoto });
     pincel.drawImage(mapa, 0, 0);
+    if (esFoto) {
+      const jpg = await lienzo.convertToBlob({ type: 'image/jpeg', quality: CALIDAD_JPG });
+      return { ok: true, archivo: { tipo: 'jpg', bytes: new Uint8Array(await jpg.arrayBuffer()) } };
+    }
     const { data } = pincel.getImageData(0, 0, ancho, alto);
     const bytes = new Uint8Array(data.buffer);
     return { ok: true, archivo: { tipo: 'pixeles', bytes, ancho, alto } };
@@ -130,9 +163,9 @@ function aPixeles(mapa) {
   }
 }
 
-// El motor recibe PDF y JPG tal cual; lo demás, ya decodificado.
+// El motor recibe PDF y JPG tal cual; lo demás, ya como JPG o como pixeles.
 export async function paraMotor({ tipo, bytes }) {
   if (DIRECTOS.has(tipo)) return { ok: true, archivo: { tipo, bytes } };
   const abierta = await abrirImagen(tipo, bytes);
-  return abierta.ok ? aPixeles(abierta.mapa) : abierta;
+  return abierta.ok ? dibujada(abierta.mapa, ES_FOTO[tipo](bytes)) : abierta;
 }

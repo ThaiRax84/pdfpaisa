@@ -69,6 +69,46 @@ test('PDF y JPG pasan sin decodificar', async () => {
   assert.equal(abiertas.length, 0);
 });
 
+test('solo las fotos sin transparencia pasan a JPG', async () => {
+  const pedidos = [];
+  globalThis.OffscreenCanvas = class {
+    getContext = () => ({
+      drawImage: () => {},
+      getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+    });
+    convertToBlob = async (opciones) => {
+      pedidos.push(opciones);
+      return new Blob([Uint8Array.of(0xff, 0xd8, 0xff)]);
+    };
+  };
+  const foto = conPerdida(8, 8).subarray(12);
+  const con = (banderas, ...trozos) =>
+    unir(latin('RIFF'), le(100, 4), latin('WEBP'), latin('VP8X'), le(10, 4), [banderas, 0, 0, 0],
+      le(7, 3), le(7, 3), ...trozos);
+  const cuadro = unir(latin('ANMF'), le(16 + foto.length, 4), new Uint8Array(16), foto);
+  const auxiliar = (clase) => caja('auxC', be32(0), latin(`${clase}\0`));
+  const casos = [
+    ['heic', heic(ispe(8, 8)), 'jpg'],
+    ['heic', heic(ispe(8, 8), auxiliar('urn:mpeg:hevc:2015:auxid:2')), 'jpg'],
+    ['heic', heic(ispe(8, 8), auxiliar('urn:mpeg:hevc:2015:auxid:1')), 'pixeles'],
+    ['heic', heic(ispe(8, 8), auxiliar('urn:mpeg:mpegB:cicp:systems:auxiliary:alpha')), 'pixeles'],
+    ['webp', conPerdida(8, 8), 'jpg'],
+    ['webp', con(0x08, unir(latin('ICCP'), le(3, 4), [1, 2, 3, 0]), foto), 'jpg'],
+    ['webp', con(0x02, cuadro), 'jpg'],
+    ['webp', con(0x10, unir(latin('ALPH'), le(2, 4), [0, 0]), foto), 'pixeles'],
+    ['webp', con(0, sinPerdida(8, 8).subarray(12)), 'pixeles'],
+    ['webp', sinPerdida(8, 8), 'pixeles'],
+    ['png', png(8, 8), 'pixeles'],
+  ];
+  for (const [i, [tipo, bytes, esperado]] of casos.entries()) {
+    const { archivo } = await paraMotor({ tipo, bytes });
+    assert.equal(archivo.tipo, esperado, `caso ${i}`);
+  }
+  delete globalThis.OffscreenCanvas;
+  assert.equal(pedidos.length, 5);
+  assert.deepEqual(pedidos[0], { type: 'image/jpeg', quality: 0.92 });
+});
+
 test('el tope de 100 megapíxeles se lee antes de abrir', async () => {
   for (const hacer of [png, conPerdida, sinPerdida, extendido, (a, al) => heic(ispe(a, al))]) {
     assert.deepEqual(await reconocer(hacer(10_000, 10_000)), {
