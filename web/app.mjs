@@ -167,9 +167,13 @@ function pintar({ animar = false } = {}) {
 }
 
 // El botón que se acaba de usar pudo apagarse, esconderse o quitarse.
-function recobrarFoco() {
+function sePerdioElFoco() {
   const activo = document.activeElement;
-  if (activo !== document.body && !activo.disabled && activo.getClientRects().length) return;
+  return activo === document.body || activo.disabled || !activo.getClientRects().length;
+}
+
+function recobrarFoco() {
+  if (!sePerdioElFoco()) return;
   if (estado.foco) hojas.enfocar(estado.foco);
   else $('.hoja-entrada .fuerte').focus();
 }
@@ -445,9 +449,19 @@ async function abrirUno(archivo, corte, puestas) {
   else pintar();
 }
 
-function anunciar(puestas, corte) {
-  if (corte.aborted || !puestas.length) return;
+// Si nadie movió el foco de donde se eligieron los archivos, pasa a la primera hoja nueva. Quien no lo
+// tenía en nada, como al soltarlos con el ratón, se queda igual.
+function pasarFoco(desde, primera) {
+  if (desde === document.body) return;
+  if (document.activeElement === desde || sePerdioElFoco()) hojas.enfocar(primera);
+  recobrarFoco();
+}
+
+function anunciar(puestas, corte, desde) {
+  if (corte.aborted) return;
+  pasarFoco(desde, puestas[0]);
   const n = puestas.length;
+  if (!n) return;
   avisos.decir(n === 1 ? 'Se agregó 1 hoja.' : `Se agregaron ${n} hojas.`);
   hojas.asomar(puestas[0]);
 }
@@ -456,10 +470,11 @@ function anunciar(puestas, corte) {
 function recibir(archivos) {
   if (!archivos.length || document.body.classList.contains('sin-soporte')) return;
   const { signal } = tanda;
+  const desde = document.activeElement;
   const puestas = [];
   estado.porAbrir += archivos.length;
   for (const archivo of archivos) turno = turno.then(() => abrirUno(archivo, signal, puestas));
-  turno = turno.then(() => anunciar(puestas, signal));
+  turno = turno.then(() => anunciar(puestas, signal, desde));
   pintar();
 }
 
