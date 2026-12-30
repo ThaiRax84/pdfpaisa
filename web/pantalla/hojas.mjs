@@ -1,7 +1,7 @@
 // La cuadrícula: las hojas con sus miniaturas, cortarlas, arrastrarlas, verlas en grande y el teclado.
 import { aImagen, anchoAPpp } from '../mesa/salida.mjs';
 import { copiaDe, plural } from './avisos.mjs';
-import { claveDeSellos, comoSeVe, pintarPagina, pintarSellos, salidasDe } from './panel.mjs';
+import { borrarPagina, claveDeSellos, comoSeVe, pintarPagina, pintarSellos, salidasDe } from './panel.mjs';
 
 const CONSERVADAS = 120;
 // Antes de medir una hoja se le guarda el hueco de una carta.
@@ -391,6 +391,7 @@ function crearVisor({ leer, miniaturas, sellar, hacer }) {
   const dialogo = document.querySelector('#d-ver');
   const caja = document.querySelector('#ver-hoja');
   const svg = caja.querySelector('svg');
+  const titulo = document.querySelector('#ver-titulo');
   const nitida = crearNitida({ miniaturas, alCambiar: pintar });
   let lugar = 0;
 
@@ -420,8 +421,7 @@ function crearVisor({ leer, miniaturas, sellar, hacer }) {
     lugar = (cual + total) % total;
     const hoja = mesa.hojas[lugar];
     const { nombre } = archivos.get(hoja.archivo);
-    document.querySelector('#ver-titulo').textContent =
-      `Hoja ${lugar + 1} de ${total}. ${nombre}, hoja ${hoja.pagina}`;
+    titulo.textContent = `Hoja ${lugar + 1} de ${total}. ${nombre}, hoja ${hoja.pagina}`;
     if (!dialogo.open) dialogo.showModal();
     nitida.pedir(hoja, escalaCon(hoja.giro));
     pintar();
@@ -437,7 +437,8 @@ function crearVisor({ leer, miniaturas, sellar, hacer }) {
   });
   dialogo.addEventListener('close', () => {
     nitida.soltar();
-    svg.querySelector('.c').replaceChildren();
+    borrarPagina(svg);
+    titulo.textContent = '';
     hacer('ver-cerrado', leer().mesa.hojas[lugar]?.clave);
   });
 

@@ -484,13 +484,15 @@ function vaciarMesa() {
   estado.abriendo?.cancelar();
   tanda = new AbortController();
   turno = Promise.resolve();
-  descarga.reposo();
+  descarga.vaciar();
   pedidos.vaciar();
   Object.assign(estado, estadoInicial());
   hojas.vaciar();
   avisos.limpiar();
   panel.reiniciar();
   pintar();
+  // El navegador recuerda el último texto buscado (`RegExp.input`), y era el nombre de un archivo.
+  /^/.test('');
   $('.hoja-entrada .fuerte').focus();
 }
 

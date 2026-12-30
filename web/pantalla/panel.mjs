@@ -139,6 +139,11 @@ export function pintarPagina(grupo, medida, giro, url) {
   });
 }
 
+// Quita la imagen de la página y lo que lleva encima.
+export function borrarPagina(svg) {
+  for (const grupo of svg.querySelectorAll('g')) grupo.replaceChildren();
+}
+
 let regla;
 // El largo del texto con letra de un punto. Arial mide lo mismo que la Helvetica del motor.
 function largoDe(texto) {
@@ -351,6 +356,9 @@ export function crearPanel({ leer, hacer, lamina }) {
     abrir,
     abierto: () => document.body.classList.contains('con-panel'),
     enfocarBajar: () => bajar.focus(),
-    reiniciar: () => formulario.reset(),
+    reiniciar() {
+      formulario.reset();
+      borrarPagina($('#cerca'));
+    },
   };
 }

@@ -25,6 +25,13 @@ export function nombreDeSalida(original, extension, numero = 1, total = 1) {
   return `${nombreLimpio(original)}${sufijo}.${extension}`;
 }
 
+const entregadas = new Set();
+
+function soltar(direccion) {
+  URL.revokeObjectURL(direccion);
+  entregadas.delete(direccion);
+}
+
 export function descargar(datos, nombre) {
   const tipo = TIPOS[nombre.slice(nombre.lastIndexOf('.') + 1)];
   const direccion = URL.createObjectURL(new Blob([datos], { type: tipo }));
@@ -32,9 +39,13 @@ export function descargar(datos, nombre) {
   liga.href = direccion;
   liga.download = nombre;
   liga.click();
+  entregadas.add(direccion);
   // No hay aviso de descarga terminada, y Safari lee la dirección después del clic.
-  setTimeout(() => URL.revokeObjectURL(direccion), 60_000);
+  setTimeout(soltar, 60_000, direccion);
 }
+
+// Las descargas entregadas, sin esperar su minuto.
+export const soltarDescargas = () => entregadas.forEach(soltar);
 
 // Ancho en pixeles de una hoja medida en puntos, achicado hasta que quepa en el tope.
 export function anchoAPpp({ ancho, alto }, ppp) {

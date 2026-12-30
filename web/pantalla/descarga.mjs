@@ -1,6 +1,6 @@
 // Lo que se baja: armar el PDF o las imágenes, avisar antes de entregarlo y decir en qué va.
 import { paraExportar } from '../mesa/documento.mjs';
-import { descargar, hojaAImagen, nombreDeSalida } from '../mesa/salida.mjs';
+import { descargar, hojaAImagen, nombreDeSalida, soltarDescargas } from '../mesa/salida.mjs';
 import { copiaDe, plural } from './avisos.mjs';
 
 const PARTES = { para: '#listo-para', armando: '#caja-armando', revisa: '#revisa', hecho: '#hecho' };
@@ -190,6 +190,12 @@ export function crearDescarga({ pedidos, avisos }) {
   return {
     bajar,
     reposo,
+    // Lo ya entregado también salió de los archivos, y sus textos llevan el nombre.
+    vaciar() {
+      reposo();
+      soltarDescargas();
+      for (const texto of ['#hecho-texto', '#armando-texto', '#revisa-avisos']) $(texto).replaceChildren();
+    },
     aceptar: () => aceptar?.(),
     // Un aviso pendiente ya no vale si la mesa o las opciones cambiaron.
     descartarAviso() {

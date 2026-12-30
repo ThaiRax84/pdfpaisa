@@ -2,6 +2,7 @@
 // La última prueba revisa lo que pidió y dejó el navegador en todas las anteriores.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1035,6 +1036,75 @@ test('27. la hoja dice el nombre completo de su archivo, su giro, su corte y si 
     `Hoja 4 de 4, hoja 4 de ${nombre}, no se descarga`,
   ]);
   assert.equal(await pagina.evaluar(`document.querySelectorAll('.hoja b').length`), 4);
+});
+
+// De cada dirección `blob:` que sigue viva, el tipo de lo que guarda.
+const DIRECCIONES = `
+  window.direcciones = new Map();
+  const { createObjectURL, revokeObjectURL } = URL;
+  URL.createObjectURL = (dato) => {
+    const direccion = createObjectURL.call(URL, dato);
+    direcciones.set(direccion, dato.type);
+    return direccion;
+  };
+  URL.revokeObjectURL = (direccion) => {
+    direcciones.delete(direccion);
+    revokeObjectURL.call(URL, direccion);
+  };`;
+const vivasDe = (tipo) => `[...direcciones.values()].filter((tipo) => tipo === '${tipo}').length`;
+// Lo que queda con el nombre de un archivo o con la dirección de algo suyo: en el documento, aunque
+// no se vea, en los campos y en el último texto que buscó el navegador.
+const RASTROS = `[
+  ...[...document.querySelectorAll('body *')].flatMap((nodo) => [
+    ...[...nodo.attributes].map(({ value }) => value),
+    ...[...nodo.childNodes].map(({ data }) => data),
+    nodo.value,
+  ]),
+  RegExp.input,
+].filter((texto) => /testigo|blob:/i.test(texto))`;
+
+test('28. vaciar suelta todo lo que salió de los archivos y no corta la descarga', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: DIRECCIONES });
+  const lado = 3000;
+  const grande = armarPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /XObject << /X 5 0 R >> >> >>',
+    flujo('300 0 0 300 0 0 cm /X Do'),
+    flujo(
+      randomBytes(lado * lado).toString('latin1'),
+      `/Type /XObject /Subtype /Image /Width ${lado} /Height ${lado} /ColorSpace /DeviceGray /BitsPerComponent 8`,
+    ),
+  ]);
+  await elegirArchivos(pagina, [archivo('Testigo.pdf', grande)], 1);
+  await meter(pagina, 'Testigo roto.pdf', Buffer.from('%PDF-roto'));
+  await pagina.evaluar(hasta(`document.querySelector('.nota.mal')`));
+  await pagina.evaluar(MINIATURAS(1));
+  await clic(pagina, '#con-numero');
+  await clic(pagina, '#marcar');
+  await escribir(pagina, '#marca-texto', 'testigo');
+  await clic(pagina, hoja(1));
+  await clic(pagina, '[data-accion="ver"]');
+  await pagina.evaluar(hasta(`document.querySelector('#d-ver image')`));
+  await clic(pagina, '#d-ver [data-cierra]');
+
+  const entera = await bajar(() => clic(pagina, '#descargar'));
+  assert.ok(entera.bytes.length > lado * lado);
+  assert.equal(await pagina.evaluar(vivasDe('application/pdf')), 1);
+  // En el mismo instante en que se entrega, antes de que el navegador la termine de leer.
+  const cortada = await bajar(() =>
+    pagina.evaluar(`(async () => {
+      document.querySelector('#descargar').click();
+      await ${hasta(`!document.querySelector('#hecho').hidden`)};
+      window.entregadas = ${vivasDe('application/pdf')};
+      document.querySelector('[data-accion="vaciar"]').click();
+      document.querySelector('[data-accion="vaciar-ya"]').click();
+    })()`),
+  );
+  assert.equal(await pagina.evaluar('entregadas'), 2);
+  assert.ok(cortada.bytes.equals(entera.bytes));
+  assert.equal(await pagina.evaluar('direcciones.size'), 0);
+  assert.deepEqual(await pagina.evaluar(RASTROS), []);
 });
 
 test('8. nada se pidió a otro sitio y no quedan cookies ni almacenamiento', async () => {
