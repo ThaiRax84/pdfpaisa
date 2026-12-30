@@ -621,6 +621,48 @@ fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
 }
 
 #[test]
+fn lo_que_sigue_al_final_de_los_datos_de_un_flujo_no_sale() {
+    let con_cola = |datos: &str| {
+        let mut flujo = Stream::new(Dictionary::new(), datos.repeat(20).into_bytes());
+        flujo.compress().unwrap();
+        flujo.set_content([&flujo.content, &b"\nSECRETO"[..]].concat());
+        flujo
+    };
+    let segmento = |tipo, datos: &[u8]| {
+        let largo = datos.len() as u8;
+        [&[0, 0, 0, tipo, tipo, 0, 1, 0, 0, 0, largo], datos].concat()
+    };
+    let mut d = Document::with_version("1.7");
+    let mut foto = con_cola("VISIBLE-FOTO ");
+    foto.dict.set("Subtype", "Image");
+    let foto = d.add_object(foto);
+    let compartido = [segmento(0, b"VISIBLE-SIMBOLOS"), segmento(62, b"SECRETO")];
+    let compartido = d.add_object(Stream::new(Dictionary::new(), compartido.concat()));
+    let de = dictionary! {
+        "Subtype" => "Image", "Filter" => "JBIG2Decode",
+        "DecodeParms" => dictionary! { "JBIG2Globals" => compartido },
+    };
+    let otra = d.add_object(Stream::new(de, segmento(48, b"VISIBLE-OTRA")));
+    let contenido = d.add_object(con_cola("/Una Do /Otra Do % VISIBLE-CONTENIDO\n"));
+    let recursos = dictionary! { "XObject" => dictionary! { "Una" => foto, "Otra" => otra } };
+    let hoja = dictionary! { "Contents" => contenido, "Resources" => recursos };
+
+    let hecho = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+
+    let crudos: Vec<&[u8]> = hecho
+        .objects
+        .values()
+        .filter_map(|objeto| Some(objeto.as_stream().ok()?.content.as_slice()))
+        .collect();
+    let dicho = todo(&hecho);
+    assert!(!lectura::contiene(&crudos.concat(), b"SECRETO"));
+    for visible in ["FOTO", "SIMBOLOS", "OTRA", "CONTENIDO"] {
+        assert!(dicho.contains(&format!("VISIBLE-{visible}")), "{visible}");
+    }
+    assert_eq!(crate::dudas(), 0);
+}
+
+#[test]
 fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
     for aparte in [true, false] {
         let mut d = Document::with_version("1.7");

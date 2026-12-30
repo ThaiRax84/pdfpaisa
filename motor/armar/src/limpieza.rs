@@ -9,6 +9,7 @@ use crate::lectura::{
 };
 use crate::letras;
 use crate::palabras::sin_escapes;
+use crate::sobras::Medidor;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -129,12 +130,12 @@ pub fn limpiar(
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
-    let fotos_sin_entender = limpiar_fotos(documento);
+    let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
     let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
-        dudas: letras_completas || fotos_sin_entender || recorte.lecturas.iter().any(sin_leer),
+        dudas: letras_completas || flujos_sin_entender || recorte.lecturas.iter().any(sin_leer),
         campos_sin_dibujo,
     })
 }
@@ -738,30 +739,92 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-/// Quita los datos de las fotos; dice si alguna no se entendió y quedó como estaba.
-fn limpiar_fotos(documento: &mut Document) -> bool {
+/// Quita los datos de las fotos y los bytes que siguen al final de cada flujo; dice si alguno no se
+/// entendió y quedó como estaba.
+fn limpiar_flujos(documento: &mut Document) -> bool {
     let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
+    let de_jbig2 = compartidos_de_jbig2(documento);
+    let mut medidor = Medidor::default();
     let mut sin_entender = false;
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        // Si los filtros no se pueden leer, `revisar` no lo deja salir.
-        let filtros = filtros(documento, flujo).unwrap_or_default();
-        let Some(encima) = encima_de_la_foto(&filtros) else {
-            continue;
-        };
-        let Some(limpia) = foto_limpia(documento, flujo, &filtros, encima) else {
+        let Some(limpio) = flujo_limpio(documento, flujo, &mut medidor, de_jbig2.contains(&id))
+        else {
             sin_entender = true;
             continue;
         };
-        if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
-            flujo.dict.set("Filter", limpia.filtro);
-            flujo.dict.set("DecodeParms", limpia.parametros);
-            flujo.set_content(limpia.contenido);
+        if let Some(limpio) = limpio
+            && let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id)
+        {
+            poner_limpio(flujo, limpio);
         }
     }
     sin_entender
+}
+
+/// Lo que varias imágenes JBIG2 comparten va en un flujo aparte, que no dice qué es.
+fn compartidos_de_jbig2(documento: &Document) -> HashSet<ObjectId> {
+    let mut compartidos = HashSet::new();
+    recorrer(documento.objects.values(), |objeto| {
+        let suyo = diccionario(objeto).and_then(|de| de.get(b"JBIG2Globals").ok());
+        compartidos.extend(suyo.and_then(|suyo| suyo.as_reference().ok()));
+    });
+    compartidos
+}
+
+struct FlujoLimpio {
+    contenido: Vec<u8>,
+    filtros: Vec<Vec<u8>>,
+    parametros: Object,
+}
+
+fn poner_limpio(flujo: &mut Stream, limpio: FlujoLimpio) {
+    let mut filtros: Vec<Object> = limpio.filtros.into_iter().map(Object::Name).collect();
+    let (filtro, parametros) = match (filtros.len(), limpio.parametros) {
+        (0, _) => (Object::Null, Object::Null),
+        (1, Object::Array(mut partes)) => {
+            let suyo = (!partes.is_empty()).then(|| partes.swap_remove(0));
+            (filtros.swap_remove(0), suyo.unwrap_or(Object::Null))
+        }
+        (1, parametros) => (filtros.swap_remove(0), parametros),
+        (_, parametros) => (filtros.into(), parametros),
+    };
+    flujo.dict.set("Filter", filtro);
+    flujo.dict.set("DecodeParms", parametros);
+    flujo.set_content(limpio.contenido);
+}
+
+/// `Some(None)` si no hay nada que quitarle y `None` si no se entiende.
+fn flujo_limpio(
+    documento: &Document,
+    flujo: &Stream,
+    medidor: &mut Medidor,
+    es_de_jbig2: bool,
+) -> Option<Option<FlujoLimpio>> {
+    let mut filtros = filtros(documento, flujo)?;
+    let (contenido, desde) = if let Some(encima) = encima_de_la_foto(&filtros) {
+        let foto = foto_limpia(documento, flujo, &filtros, encima)?;
+        if es_dct(&filtros[encima]) {
+            filtros[encima] = b"DCTDecode".to_vec();
+        }
+        (foto, encima)
+    } else {
+        let Some(limpio) = medidor.sin_sobras(documento, flujo, es_de_jbig2)? else {
+            return Some(None);
+        };
+        (limpio.contenido, limpio.desde)
+    };
+    let parametros = match parametros(documento, flujo) {
+        Object::Array(mut partes) => partes.split_off(desde.min(partes.len())).into(),
+        uno => uno,
+    };
+    Some(Some(FlujoLimpio {
+        contenido,
+        filtros: filtros.split_off(desde.min(filtros.len())),
+        parametros,
+    }))
 }
 
 /// Cuántos filtros hay que quitar para llegar a la foto; `None` si no es una.
@@ -770,38 +833,22 @@ fn encima_de_la_foto(filtros: &[Vec<u8>]) -> Option<usize> {
     filtros.iter().position(es_foto)
 }
 
-struct FotoLimpia {
-    contenido: Vec<u8>,
-    filtro: &'static str,
-    parametros: Object,
-}
-
-/// La foto sin datos y con solo su propio filtro; `None` si no se entiende.
+/// La foto sin datos y sin los filtros que trae encima; `None` si no se entiende.
 fn foto_limpia(
     documento: &Document,
     flujo: &Stream,
     filtros: &[Vec<u8>],
     encima: usize,
-) -> Option<FotoLimpia> {
+) -> Option<Vec<u8>> {
     let [filtro] = &filtros[encima..] else {
         return None;
     };
     let foto = decodificar(documento, flujo, encima)?;
-    let (filtro, contenido) = if es_dct(filtro) {
-        ("DCTDecode", jpg_sin_datos(&foto).ok()?)
+    if es_dct(filtro) {
+        jpg_sin_datos(&foto).ok()
     } else {
-        ("JPXDecode", jp2_sin_datos(&foto)?)
-    };
-    let parametros = match parametros(documento, flujo) {
-        Object::Array(mut partes) if encima < partes.len() => partes.swap_remove(encima),
-        Object::Array(_) => Object::Null,
-        uno => uno,
-    };
-    Some(FotoLimpia {
-        contenido,
-        filtro,
-        parametros,
-    })
+        jp2_sin_datos(&foto)
+    }
 }
 
 /// Busca las firmas en toda la imagen, sin leer segmentos ni cajas: un error de los que la limpian

@@ -13,6 +13,7 @@ mod letras;
 mod limpieza;
 mod palabras;
 mod sellos;
+mod sobras;
 mod tablas;
 mod valor;
 mod zip;
