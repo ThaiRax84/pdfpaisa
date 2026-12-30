@@ -28,6 +28,23 @@ function pintar(bytes, pagina = 1, ancho = 100) {
   return { codigo, ancho: dibujar.ancho(), alto: dibujar.alto(), imagen };
 }
 
+test('la memoria crece en pedazos grandes y no de página en página', async () => {
+  const motor = new WebAssembly.Instance(await compilar('armar')).exports;
+  const bytes = armarPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R >>',
+    ...Array.from({ length: 300 }, (_, i) => `<< /A ${i} /B [1 2 3] >>`),
+  ]);
+  const medidas = new Set();
+  for (let i = 0; i < 200; i++) {
+    assert.equal(motor.agregar_pdf(meter(motor, bytes), bytes.length), 1);
+    medidas.add(motor.memory.buffer.byteLength);
+  }
+  // Con el reparto de siempre crece en cada una de las doscientas.
+  assert.ok(medidas.size < 40, `creció ${medidas.size} veces`);
+});
+
 const tono = ({ imagen, ancho }, x, y) => [...imagen.slice(4 * (y * ancho + x)).slice(0, 4)];
 const NEGRO = [0, 0, 0, 255];
 const BLANCO = [255, 255, 255, 255];
