@@ -3,9 +3,7 @@ use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::hoja::Agregador;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
-use crate::lectura::{
-    completo, contiene, decodificar, filtros, lista, nombre, par, parametros, resolver,
-};
+use crate::lectura::{completo, decodificar, filtros, lista, nombre, par, parametros, resolver};
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -63,6 +61,8 @@ const CATEGORIAS: [&[u8]; 7] = [
 ];
 // Se usan sin que el contenido los nombre.
 const ESPACIOS_IMPLICITOS: [&[u8]; 3] = [b"DefaultCMYK", b"DefaultGray", b"DefaultRGB"];
+// Lo que abre un encabezado `JFIF`, que puede traer miniatura.
+const FIRMA_DE_APP0: &[u8] = b"\xFF\xE0";
 // Exif, XMP, Photoshop, miniatura JFXX y varias fotos en una; Exif y XMP dentro de JPEG 2000.
 const FIRMAS_DE_DATOS: [&[u8]; 8] = [
     b"Exif\0\0",
@@ -726,24 +726,34 @@ fn imagen_con_datos(documento: &Document, flujo: &Stream) -> bool {
     else {
         return false;
     };
-    decodificar(documento, flujo, encima).is_none_or(|imagen| {
-        con_miniatura(&imagen) || FIRMAS_DE_DATOS.iter().any(|firma| contiene(&imagen, firma))
-    })
+    decodificar(documento, flujo, encima).is_none_or(|imagen| trae_datos(&imagen))
 }
 
-/// `FF E0`, el largo, `JFIF`, siete bytes y las medidas de la miniatura.
-fn con_miniatura(imagen: &[u8]) -> bool {
+/// Un solo recorrido para todas las firmas: las imágenes son casi todo el peso de un escaneo.
+fn trae_datos(imagen: &[u8]) -> bool {
+    let empieza_una = |a, b| {
+        let app0 = (a == FIRMA_DE_APP0[0]) & (b == FIRMA_DE_APP0[1]);
+        FIRMAS_DE_DATOS
+            .iter()
+            .fold(app0, |hay, firma| hay | ((firma[0] == a) & (firma[1] == b)))
+    };
     let mut desde = 0;
-    while let Some(inicio) = par(imagen, desde, |a, b| (a == 0xFF) & (b == 0xE0)) {
+    while let Some(inicio) = par(imagen, desde, empieza_una) {
         let cola = &imagen[inicio..];
-        let es_jfif = cola.get(4..9) == Some(b"JFIF\0");
-        let trae_medidas = cola.get(2..4) >= Some(&[0, 16]);
-        if es_jfif && trae_medidas && cola.get(16..18) != Some(&[0, 0]) {
+        if con_miniatura(cola) || FIRMAS_DE_DATOS.iter().any(|firma| cola.starts_with(firma)) {
             return true;
         }
         desde = inicio + 1;
     }
     false
+}
+
+/// `FF E0`, el largo, `JFIF`, siete bytes y las medidas de la miniatura.
+fn con_miniatura(segmento: &[u8]) -> bool {
+    segmento.starts_with(FIRMA_DE_APP0)
+        && segmento.get(4..9) == Some(b"JFIF\0")
+        && segmento.get(2..4) >= Some(&[0, 16])
+        && segmento.get(16..18) != Some(&[0, 0])
 }
 
 /// Lo que nunca debe quedar en un diccionario del archivo que sale.
@@ -768,6 +778,7 @@ fn delata(documento: &Document, de: &Dictionary) -> bool {
 mod pruebas {
     use super::*;
     use crate::errores::NO_ES_IMAGEN;
+    use crate::lectura::contiene;
 
     const EXIF: &[u8] = b"Exif\0\0GPS-SECRETO";
 
@@ -1332,7 +1343,7 @@ mod pruebas {
             &imagen,
         ]);
         assert_eq!(jpg_sin_datos(&con_todo), Ok(limpio.clone()));
-        assert!(con_miniatura(&con_todo) && !con_miniatura(&limpio));
+        assert!(trae_datos(&con_todo) && !trae_datos(&limpio));
     }
 
     #[test]

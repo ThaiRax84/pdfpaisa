@@ -649,8 +649,19 @@ fn cadena(bytes: &[u8], formato: StringFormat) -> Object {
     Object::String(bytes.to_vec(), formato)
 }
 
+// Un vector que crece pide cada vez el doble: con dos escaneos de 100 MB pasaba de 1.5 GB.
+fn peso_estimado(documento: &Document) -> usize {
+    const POR_OBJETO: usize = 256;
+    let flujos = documento
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok());
+    let contenidos: usize = flujos.map(|flujo| flujo.content.len()).sum();
+    contenidos + POR_OBJETO * documento.objects.len()
+}
+
 pub fn guardar(mut armado: Armado) -> Resultado<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(peso_estimado(&armado.documento));
     armado
         .documento
         .save_modern(&mut bytes)
