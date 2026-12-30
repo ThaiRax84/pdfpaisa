@@ -1,11 +1,20 @@
-// Cada regla de verificar.mjs tiene que fallar cuando se la rompe. Pide dist/ ya construido.
+// Cada regla de verificar.mjs y la lista de archivos protegidos tienen que fallar cuando se
+// las rompe. Pide dist/ ya construido.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  appendFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { RAIZ } from '../herramientas/comun.mjs';
+import { prologoSw, RAIZ } from '../herramientas/comun.mjs';
 
 const PARTES = [
   '.cargo',
@@ -20,9 +29,14 @@ const PARTES = [
 const copias = [];
 after(() => copias.forEach((copia) => rmSync(copia, { recursive: true, force: true })));
 
-function verificarCopia(romper) {
+function carpetaNueva() {
   const copia = mkdtempSync(join(tmpdir(), 'pdfpaisa-verificar-'));
   copias.push(copia);
+  return copia;
+}
+
+function verificarCopia(romper, opciones = []) {
+  const copia = carpetaNueva();
   for (const parte of PARTES) cpSync(join(RAIZ, parte), join(copia, parte), { recursive: true });
   romper?.({
     agregar: (archivo, texto) => appendFileSync(join(copia, archivo), texto),
@@ -33,9 +47,17 @@ function verificarCopia(romper) {
       writeFileSync(join(copia, archivo), texto.replace(de, a));
     },
     borrar: (archivo) => rmSync(join(copia, archivo)),
+    agregarDiagnostico: () =>
+      cpSync(join(RAIZ, 'pruebas', 'telefono'), join(copia, 'dist'), { recursive: true }),
+    // Como construir.mjs: la lista queda al día y solo puede fallar por lo que trae dist/.
+    renovarLista: () =>
+      writeFileSync(
+        join(copia, 'dist', 'sw.js'),
+        prologoSw(join(copia, 'dist')) + readFileSync(join(copia, 'web', 'sw.js'), 'utf8'),
+      ),
   });
   const programa = join(RAIZ, 'herramientas', 'verificar.mjs');
-  return spawnSync(process.execPath, [programa, copia], { encoding: 'utf8' });
+  return spawnSync(process.execPath, [programa, copia, ...opciones], { encoding: 'utf8' });
 }
 
 // Un módulo mínimo que importa env.f
@@ -76,6 +98,18 @@ const CASOS = [
     c.cambiar('web/index.html', "connect-src 'none'", 'connect-src *')],
   [5, 'un archivo de más', (c) => c.escribir('dist/extra.mjs', 'export default 1;\n')],
   [5, 'un archivo cambiado después de construir', (c) => c.agregar('dist/app.mjs', '\n')],
+  [5, 'un archivo ajeno aunque esté en la lista', (c) => {
+    c.escribir('dist/extra.mjs', 'export default 1;\n');
+    c.renovarLista();
+  }],
+  [5, 'un archivo distinto del de web/ aunque esté en la lista', (c) => {
+    c.agregar('dist/app.mjs', '\n');
+    c.renovarLista();
+  }],
+  [5, 'la página de diagnóstico', (c) => {
+    c.agregarDiagnostico();
+    c.renovarLista();
+  }],
   [5, 'un archivo que falta', (c) => c.borrar('dist/motor.mjs')],
   [6, 'la carpeta personal en un archivo', (c) =>
     c.agregar('dist/app.mjs', `// ${homedir()}\n`)],
@@ -102,3 +136,101 @@ for (const [regla, nombre, romper] of CASOS) {
     assert.match(stderr, new RegExp(`regla ${regla}: `));
   });
 }
+
+test('la página de diagnóstico pasa solo con --telefono, y nada ajeno con ella', () => {
+  const conDiagnostico = (c) => {
+    c.agregarDiagnostico();
+    c.renovarLista();
+  };
+  const permitida = verificarCopia(conDiagnostico, ['--telefono']);
+  assert.equal(permitida.status, 0, permitida.stderr);
+
+  const alterada = verificarCopia((c) => {
+    c.agregarDiagnostico();
+    c.agregar('dist/telefono.mjs', '\n');
+    c.renovarLista();
+  }, ['--telefono']);
+  assert.equal(alterada.status, 1);
+  assert.match(alterada.stderr, /regla 5: dist\/telefono\.mjs/);
+});
+
+const DUENOS = '.github/CODEOWNERS';
+const PROTEGIDOS = [
+  '.cargo/config.toml',
+  '.clippy.toml',
+  '.gitattributes',
+  '.github/workflows/otro.yml',
+  'Cargo.lock',
+  'Cargo.toml',
+  'clippy.toml',
+  'deny.toml',
+  'herramientas/verificar.mjs',
+  'motor/armar/Cargo.toml',
+  'motor/armar/build.rs',
+  'motor/armar/clippy.toml',
+  'package.json',
+  'permitido.json',
+  'pruebas/chrome.mjs',
+  'pruebas/navegador.test.mjs',
+  'pruebas/verificar.test.mjs',
+  'rust-toolchain',
+  'rust-toolchain.toml',
+  'web/_headers',
+  'web/sw.js',
+];
+const LIBRES = ['docs/plan.md', 'motor/armar/src/lib.rs', 'pruebas/motor.test.mjs', 'web/app.mjs'];
+
+// En Windows, `bash` a secas puede ser el de WSL.
+const BASH =
+  process.platform === 'win32'
+    ? join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../../bin/bash.exe')
+    : 'bash';
+
+function pasoDeProteccion() {
+  const flujo = readFileSync(join(RAIZ, '.github', 'workflows', 'revisar.yml'), 'utf8');
+  const [, paso] = flujo
+    .replaceAll('\r\n', '\n')
+    .match(/- name: Archivos que necesitan[^\n]*\n(?: {8}if:[^\n]*\n) {8}run: \|\n((?: {10}[^\n]*\n)+)/);
+  return paso.replace(/^ {10}/gm, '');
+}
+
+test('un cambio a lo que construye o revisa necesita a ThaiRax84', () => {
+  const repo = carpetaNueva();
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@x', ...args], { cwd: repo });
+  const cambiar = (archivo, texto) => {
+    mkdirSync(dirname(join(repo, archivo)), { recursive: true });
+    writeFileSync(join(repo, archivo), texto);
+  };
+  const guardar = () => {
+    git('add', '--all', '--force');
+    git('commit', '--quiet', '--no-verify', '--message=x');
+  };
+  const paso = pasoDeProteccion();
+  const revisar = () => spawnSync(BASH, ['-e', '-c', paso], { cwd: repo, encoding: 'utf8' });
+
+  git('init', '--quiet');
+  cambiar(DUENOS, readFileSync(join(RAIZ, DUENOS), 'utf8'));
+  guardar();
+  for (const [archivos, estado] of [[PROTEGIDOS, 1], [LIBRES, 0]]) {
+    for (const archivo of archivos) {
+      cambiar(archivo, 'x');
+      guardar();
+      const { status, stdout, stderr } = revisar();
+      assert.equal(status, estado, `${archivo}: ${stdout}${stderr}`);
+      assert.equal(stdout.includes('necesita revisión de ThaiRax84'), estado === 1, archivo);
+    }
+  }
+
+  cambiar(DUENOS, '');
+  cambiar('herramientas/verificar.mjs', 'y');
+  guardar();
+  assert.equal(revisar().status, 1, 'el PR no puede vaciar la lista que lo revisa');
+});
+
+test('cada archivo de CODEOWNERS tiene a ThaiRax84 como dueño', () => {
+  const reglas = readFileSync(join(RAIZ, DUENOS), 'utf8')
+    .split(/\r?\n/)
+    .filter((linea) => linea && !linea.startsWith('#'));
+  for (const regla of reglas) assert.match(regla, /^\/\S+ @ThaiRax84$/);
+});

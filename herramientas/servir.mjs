@@ -1,15 +1,14 @@
 import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, resolve, sep } from 'node:path';
-import { encabezadosDe, leerReglas, RAIZ } from './comun.mjs';
+import { extname, join, resolve } from 'node:path';
+import { encabezadosDe, entradasDe, leerReglas, publicados, RAIZ } from './comun.mjs';
 
 const TIPOS = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
 };
-const NO_HAY = new Set(['ENOENT', 'EISDIR', 'ENOTDIR']);
 
 const carpeta = resolve(process.argv[2] ?? join(RAIZ, 'dist'));
 if (!statSync(carpeta, { throwIfNoEntry: false })?.isDirectory()) {
@@ -17,13 +16,16 @@ if (!statSync(carpeta, { throwIfNoEntry: false })?.isDirectory()) {
   process.exit(1);
 }
 
-const rutaPedida = (url) => {
+const leerPedido = (url) => {
   try {
-    return decodeURIComponent(new URL(`http://127.0.0.1${url}`).pathname);
+    const { pathname, search } = new URL(`http://127.0.0.1${url}`);
+    return { pathname, search, ruta: decodeURIComponent(pathname).replace(/\/+/g, '/') };
   } catch {
     return null;
   }
 };
+
+const codificar = (ruta) => ruta.split('/').map(encodeURIComponent).join('/');
 
 const leerPolitica = async () => {
   try {
@@ -35,17 +37,23 @@ const leerPolitica = async () => {
 };
 
 async function responder({ method, url }, respuesta) {
-  if (method !== 'GET' && method !== 'HEAD') return respuesta.writeHead(405).end();
-  const ruta = rutaPedida(url);
-  if (ruta === null) return respuesta.writeHead(400).end();
-  const archivo = join(carpeta, ruta === '/' ? 'index.html' : ruta);
-  if (!archivo.startsWith(carpeta + sep) || ruta === '/_headers') {
-    return respuesta.writeHead(404).end();
+  const pedido = leerPedido(url);
+  if (pedido === null) return respuesta.writeHead(400).end();
+  const { pathname, search, ruta } = pedido;
+  const paginas = publicados(carpeta);
+  const direccion = entradasDe(paginas)[ruta] ?? ruta;
+  const nombre = paginas.get(direccion);
+  const encabezados = encabezadosDe(leerReglas(await leerPolitica()), pathname);
+  if (!nombre) return respuesta.writeHead(404, encabezados).end();
+  if (method !== 'GET' && method !== 'HEAD') return respuesta.writeHead(405, encabezados).end();
+  const canonica = codificar(direccion);
+  if (canonica !== pathname) {
+    return respuesta.writeHead(307, { ...encabezados, location: canonica + search }).end();
   }
-  const [contenido, politica] = await Promise.all([readFile(archivo), leerPolitica()]);
+  const contenido = await readFile(join(carpeta, nombre));
   respuesta.writeHead(200, {
-    'content-type': TIPOS[extname(archivo)] ?? 'application/octet-stream',
-    ...encabezadosDe(leerReglas(politica), ruta),
+    'content-type': TIPOS[extname(nombre)] ?? 'application/octet-stream',
+    ...encabezados,
   });
   respuesta.end(method === 'HEAD' ? undefined : contenido);
 }
@@ -53,8 +61,8 @@ async function responder({ method, url }, respuesta) {
 const servidor = createServer((pedido, respuesta) => {
   respuesta.on('finish', () => console.log(pedido.method, pedido.url, respuesta.statusCode));
   responder(pedido, respuesta).catch((error) => {
-    if (!NO_HAY.has(error.code)) console.error(error);
-    respuesta.writeHead(NO_HAY.has(error.code) ? 404 : 500).end();
+    console.error(error);
+    respuesta.writeHead(500).end();
   });
 });
 servidor.listen(0, '127.0.0.1', () => {

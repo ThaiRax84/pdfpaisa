@@ -1,0 +1,13 @@
+# Lo que cambia cómo se construye, se revisa o se bloquea. revisar.yml lee de aquí su lista:
+# cada renglón empieza con / y las carpetas terminan en /.
+/* @ThaiRax84
+/.cargo/ @ThaiRax84
+/.github/ @ThaiRax84
+/herramientas/ @ThaiRax84
+/**/*.toml @ThaiRax84
+/**/build.rs @ThaiRax84
+/pruebas/chrome.mjs @ThaiRax84
+/pruebas/navegador.test.mjs @ThaiRax84
+/pruebas/verificar.test.mjs @ThaiRax84
+/web/_headers @ThaiRax84
+/web/sw.js @ThaiRax84

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import {
   archivos,
   CARPETA_CARGO,
@@ -29,7 +30,13 @@ const PROHIBIDAS = [
 ];
 const RUTA_AJENA = [/\b[a-z]:[\\/]+users[\\/]/i, /\/(?:home|users)\/[\w.-]+\//i];
 
-const raiz = resolve(process.argv[2] ?? RAIZ);
+const GENERADOS = ['armar.mjs', 'dibujar.mjs'];
+
+const { values: opciones, positionals } = parseArgs({
+  options: { telefono: { type: 'boolean' } },
+  allowPositionals: true,
+});
+const raiz = resolve(positionals[0] ?? RAIZ);
 const dist = join(raiz, 'dist');
 const web = join(raiz, 'web');
 const telefono = join(raiz, 'pruebas', 'telefono');
@@ -42,7 +49,7 @@ const correr = (programa, args) =>
 async function modulosDeDist() {
   const sueltos = archivos(dist).filter((nombre) => nombre.endsWith('.wasm'));
   const modulos = [];
-  for (const nombre of ['armar.mjs', 'dibujar.mjs', ...sueltos]) {
+  for (const nombre of [...GENERADOS, ...sueltos]) {
     try {
       const ruta = join(dist, nombre);
       const bytes = nombre.endsWith('.wasm')
@@ -63,8 +70,14 @@ function sinImportaciones(modulos) {
   }
 }
 
-const esDiagnostico = (nombre) =>
-  existsSync(join(telefono, nombre)) && leer(telefono, nombre) === leer(dist, nombre);
+// En latin1 cada byte es un carácter, así también se comparan archivos que no son texto.
+const contenidoDe = (...partes) =>
+  readFileSync(join(...partes), 'latin1').replaceAll('\r\n', '\n');
+
+const esCopiaDe = (carpeta, nombre) =>
+  existsSync(join(carpeta, nombre)) && contenidoDe(carpeta, nombre) === contenidoDe(dist, nombre);
+
+const esDiagnostico = (nombre) => Boolean(opciones.telefono) && esCopiaDe(telefono, nombre);
 
 function textosPublicables() {
   return [
@@ -154,6 +167,16 @@ function politicaIntacta({ encabezados }) {
   }
 }
 
+function soloElProducto() {
+  for (const nombre of archivos(dist)) {
+    // sw.js no es copia: lleva la lista, y listaDelServiceWorker lo compara entero.
+    if (nombre === 'sw.js' || GENERADOS.includes(nombre)) continue;
+    if (!esCopiaDe(web, nombre) && !esDiagnostico(nombre)) {
+      fallar(5, `dist/${nombre} no es del producto o no es igual al de web/`);
+    }
+  }
+}
+
 function listaDelServiceWorker() {
   if (leer(dist, 'sw.js') !== prologoSw(dist) + leer(web, 'sw.js')) {
     fallar(5, 'la lista de dist/sw.js no coincide con los archivos de dist/; vuelve a construir');
@@ -201,6 +224,7 @@ revisar(2, () => sinDireccionesExternas(textosPublicables(), permitido));
 revisar(3, sinRedNiAlmacenamiento);
 revisar(4, () => sinDependenciasNuevas(permitido));
 revisar(4, () => politicaIntacta(permitido));
+revisar(5, soloElProducto);
 revisar(5, listaDelServiceWorker);
 revisar(6, () => sinRutasLocales(modulos));
 
