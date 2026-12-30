@@ -20,19 +20,46 @@ export const archivos = (carpeta) =>
 
 const sha256 = (datos) => createHash('sha256').update(datos);
 
+// Como Cloudflare con `auto-trailing-slash`: cada archivo tiene una sola dirección, sin
+// `index.html` ni `.html`.
+export const publicados = (carpeta) =>
+  new Map(
+    archivos(carpeta)
+      .filter((nombre) => nombre !== '_headers')
+      .map((nombre) => [`/${nombre}`.replace(/(?<=\/)index\.html$|\.html$/, ''), nombre]),
+  );
+
+// Las otras formas de pedir cada página, que Cloudflare redirige a su dirección.
+export function entradasDe(paginas) {
+  const entradas = {};
+  for (const [direccion, nombre] of paginas) {
+    if (!nombre.endsWith('.html')) continue;
+    const base = direccion.replace(/\/$/, '');
+    for (const final of ['', '/', '.html', '/index', '/index.html']) {
+      const entrada = base + final;
+      if (entrada.startsWith('/') && !paginas.has(entrada)) entradas[entrada] = direccion;
+    }
+  }
+  return entradas;
+}
+
 export function prologoSw(dist) {
-  const lista = archivos(dist)
-    .filter((nombre) => nombre !== 'sw.js' && nombre !== '_headers')
-    .map((nombre) => [
-      nombre === 'index.html' ? '/' : `/${nombre}`,
-      `sha256-${sha256(readFileSync(join(dist, nombre))).digest('base64')}`,
-    ]);
+  const paginas = publicados(dist);
+  paginas.delete('/sw.js');
+  const lista = [...paginas].map(([direccion, nombre]) => [
+    direccion,
+    `sha256-${sha256(readFileSync(join(dist, nombre))).digest('base64')}`,
+  ]);
   // La política va en la huella: la caché guarda los encabezados con los que llegó cada archivo.
   const huella = sha256(JSON.stringify(lista))
     .update(readFileSync(join(dist, '_headers')))
     .digest('hex')
     .slice(0, 16);
-  return `const CACHE = 'pdfpaisa-${huella}';\nconst LISTA = ${JSON.stringify(lista)};\n`;
+  return [
+    `const CACHE = 'pdfpaisa-${huella}';`,
+    `const LISTA = ${JSON.stringify(lista)};`,
+    `const ENTRADAS = ${JSON.stringify(entradasDe(paginas))};\n`,
+  ].join('\n');
 }
 
 export function leerReglas(texto) {

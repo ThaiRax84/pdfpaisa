@@ -1,4 +1,5 @@
-// construir.mjs antepone CACHE y LISTA, que salen del contenido de dist/.
+// construir.mjs antepone CACHE, LISTA y ENTRADAS, que salen del contenido de dist/.
+const CARGA = 2000;
 const RUTAS = new Set(LISTA.map(([ruta]) => ruta));
 
 // La huella impide guardar mezclados archivos de dos versiones.
@@ -20,11 +21,19 @@ const activar = async () => {
 
 const servir = async (ruta) => (await caches.open(CACHE)).match(ruta);
 
+// Con otra versión en espera y sin pestañas, Chrome apaga este worker en cuanto queda libre. Si
+// lo hace entre el HTML y sus módulos, los pide a la red y llegan los de la versión nueva.
+const seguirVivo = () => new Promise((listo) => setTimeout(listo, CARGA));
+
 addEventListener('install', (evento) => evento.waitUntil(guardar()));
 addEventListener('activate', (evento) => evento.waitUntil(activar()));
 addEventListener('fetch', (evento) => {
-  const { origin, pathname } = new URL(evento.request.url);
-  if (evento.request.method === 'GET' && origin === location.origin && RUTAS.has(pathname)) {
+  const { origin, pathname, search } = new URL(evento.request.url);
+  if (evento.request.method !== 'GET' || origin !== location.origin) return;
+  if (RUTAS.has(pathname)) {
     evento.respondWith(servir(pathname));
+    evento.waitUntil(seguirVivo());
+  } else if (pathname in ENTRADAS) {
+    evento.respondWith(Response.redirect(ENTRADAS[pathname] + search, 307));
   }
 });

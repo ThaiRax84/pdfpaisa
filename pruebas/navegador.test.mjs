@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -110,6 +110,31 @@ test('el servidor pone los encabezados como Cloudflare y no entrega _headers', a
   }
 });
 
+test('cada página tiene una sola dirección, como en Cloudflare', async () => {
+  const pedir = async (ruta) => {
+    const { status, headers } = await fetch(new URL(ruta, direccion), { redirect: 'manual' });
+    return [status, headers.get('location')];
+  };
+  for (const [ruta, destino] of [
+    ['/index.html', '/'],
+    ['/index', '/'],
+    ['/index.html?a=1', '/?a=1'],
+    ['/%69ndex.html', '/'],
+    ['/telefono.html', '/telefono'],
+    ['/telefono/', '/telefono'],
+    ['/telefono/index.html', '/telefono'],
+    ['/app%2Emjs', '/app.mjs'],
+  ]) {
+    assert.deepEqual(await pedir(ruta), [307, destino], ruta);
+  }
+  for (const ruta of ['/', '/?a=1', '/telefono', '/app.mjs', '/sw.js']) {
+    assert.deepEqual(await pedir(ruta), [200, null], ruta);
+  }
+  for (const ruta of ['/no-hay', '/no-hay.html', '/INDEX.html', '/app.mjs/', '/app']) {
+    assert.deepEqual(await pedir(ruta), [404, null], ruta);
+  }
+});
+
 test('la página arranca sin errores y queda guardada', async () => {
   pestana = await chrome.abrirPagina();
   await pestana.navegar(direccion);
@@ -182,7 +207,7 @@ test('no queda cookie, almacenamiento ni PDF guardado', async () => {
   })()`);
   assert.deepEqual(guardado, ['', 0, 0, 0, [
     '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs', '/motor.mjs',
-    '/pdf.mjs', '/telefono.html', '/telefono.mjs',
+    '/pdf.mjs', '/telefono', '/telefono.mjs',
   ]]);
 });
 
@@ -232,12 +257,32 @@ function revisarDiagnostico(informe) {
 const texto = () => pestana.evaluar('document.body.innerText');
 const cachés = () => pestana.evaluar('caches.keys()');
 
+const ENTRADAS = ['', 'index.html', 'index', 'index.html?a=1#b', '?a=1', '#b'];
+
+// Abre cada entrada y exige que el HTML y la aplicación sean de la misma versión.
+async function todasAbren(html, aplicacion) {
+  for (const entrada of ENTRADAS) {
+    await pestana.navegar('about:blank');
+    await pestana.navegar(direccion + entrada);
+    assert.match(await texto(), html, `/${entrada}`);
+    assert.equal(await pestana.evaluar('document.body.dataset.version'), aplicacion, `/${entrada}`);
+    assert.equal(
+      await pestana.evaluar('location.href'),
+      direccion + entrada.replace(/^index(\.html)?/, ''),
+    );
+    // Si se deja la página con un worker a medio arrancar, Chrome lo deja vivo y la versión
+    // vieja no suelta.
+    assert.deepEqual(await pestana.evaluar(USAR_MOTOR), MOTOR_BIEN, `/${entrada}`);
+  }
+}
+
 test('una versión nueva espera y no se mezcla con la abierta', async () => {
   const [anterior] = await cachés();
   writeFileSync(
     join(carpeta, 'index.html'),
     readFileSync(join(carpeta, 'index.html'), 'utf8').replace('En construcción.', 'Versión dos.'),
   );
+  appendFileSync(join(carpeta, 'app.mjs'), "document.body.dataset.version = 'dos';\n");
   publicar();
   await pestana.recargar();
   await pestana.evaluar(`(async () => {
@@ -248,11 +293,8 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
     return Boolean(registro.waiting);
   })()`);
   assert.equal((await cachés()).length, 2);
-  await pestana.recargar();
-  assert.match(await texto(), /En construcción/);
+  await todasAbren(/En construcción/, undefined);
 
-  // Si se cierra con un worker a medio arrancar, Chrome lo deja vivo y la versión vieja no suelta.
-  await pestana.evaluar(USAR_MOTOR);
   // La pestaña nueva se navega hasta que la anterior soltó el service worker.
   const nueva = await chrome.abrirPagina();
   const { activada } = await nueva.vigilarRelevo();
@@ -261,7 +303,7 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
   pestana = nueva;
   await pestana.navegar(direccion);
   await pestana.evaluar(CONTROLADA);
-  assert.match(await texto(), /Versión dos/);
+  await todasAbren(/Versión dos/, 'dos');
   const nuevas = await cachés();
   assert.equal(nuevas.length, 1);
   assert.notEqual(nuevas[0], anterior);
@@ -296,8 +338,7 @@ test('abre y funciona con el servidor apagado', async () => {
   await salida;
   await assert.rejects(fetch(direccion));
 
-  await pestana.recargar();
-  assert.match(await texto(), /Versión dos/);
+  await todasAbren(/Versión dos/, 'dos');
   assert.equal(await pestana.evaluar(`document.querySelector('[role=alert]')`), null);
   assert.deepEqual(await pestana.evaluar(USAR_MOTOR), MOTOR_BIEN);
 
