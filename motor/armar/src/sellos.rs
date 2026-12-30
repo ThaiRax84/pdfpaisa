@@ -1,6 +1,8 @@
 use crate::errores::{DEMASIADO_GRANDE, NO_ES_PDF, Resultado, SIN_ESA_PAGINA, TEXTO_IMPOSIBLE};
+use crate::hoja::{Agregador, agregar_recursos, copia_de, crear};
+use crate::lectura::{caja, con_area, numero};
 use lopdf::content::{Content, Operation};
-use lopdf::{Dictionary, Document, Error, Object, ObjectId, Stream, StringFormat, dictionary};
+use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat, dictionary};
 use std::collections::BTreeMap;
 
 const MARGEN: f64 = 28.0;
@@ -50,7 +52,6 @@ pub struct Numeracion {
     pub vertical: Vertical,
     pub horizontal: Horizontal,
     pub formato: Formato,
-    pub inicio: u32,
     pub tamano: f32,
 }
 
@@ -64,14 +65,15 @@ pub fn numerar(
     documento: &mut Document,
     paginas: &[ObjectId],
     numeracion: &Numeracion,
+    inicio: u32,
+    total: u32,
 ) -> Resultado<()> {
     if !(6.0..=72.0).contains(&numeracion.tamano) {
         return Err(DEMASIADO_GRANDE);
     }
     let tamano = f64::from(numeracion.tamano);
-    let total = (u64::from(numeracion.inicio) + paginas.len() as u64).saturating_sub(1);
     let mut sellador = Sellador::nuevo(documento, None)?;
-    for (numero, &pagina) in (u64::from(numeracion.inicio)..).zip(paginas) {
+    for (numero, &pagina) in (u64::from(inicio)..).zip(paginas) {
         let hoja = Hoja::de(documento, pagina)?;
         let texto = a_winansi(&rotulo(&numeracion.formato, numero, total))?;
         let (x, y) = lugar(numeracion, &hoja, ancho_de(&texto) * tamano);
@@ -160,29 +162,6 @@ fn heredado<'a>(
     None
 }
 
-fn numero(documento: &Document, valor: &Object) -> Option<f64> {
-    let (_, valor) = documento.dereference(valor).ok()?;
-    valor
-        .as_float_f64()
-        .ok()
-        .filter(|numero| numero.is_finite())
-}
-
-/// `[izquierda, abajo, derecha, arriba]`, solo si es un rectángulo con área.
-fn caja(documento: &Document, valor: Option<&Object>) -> Option<[f64; 4]> {
-    let (_, valor) = documento.dereference(valor?).ok()?;
-    let lados = valor
-        .as_array()
-        .ok()?
-        .iter()
-        .map(|lado| numero(documento, lado))
-        .collect::<Option<Vec<f64>>>()?;
-    let &[x1, y1, x2, y2] = lados.as_slice() else {
-        return None;
-    };
-    con_area([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)])
-}
-
 fn cruce(una: [f64; 4], otra: [f64; 4]) -> Option<[f64; 4]> {
     con_area([
         una[0].max(otra[0]),
@@ -192,11 +171,7 @@ fn cruce(una: [f64; 4], otra: [f64; 4]) -> Option<[f64; 4]> {
     ])
 }
 
-fn con_area(caja: [f64; 4]) -> Option<[f64; 4]> {
-    (caja[2] > caja[0] && caja[3] > caja[1]).then_some(caja)
-}
-
-fn rotulo(formato: &Formato, numero: u64, total: u64) -> String {
+fn rotulo(formato: &Formato, numero: u64, total: u32) -> String {
     match formato {
         Formato::Numero => numero.to_string(),
         Formato::NumeroDeTotal => format!("{numero} de {total}"),
@@ -293,17 +268,16 @@ fn byte_winansi(letra: char) -> Resultado<u8> {
     })
 }
 
-/// Con qué nombres quedaron la letra y la transparencia en los recursos de una hoja.
+/// Con qué nombres quedaron la letra y la transparencia, si la hay, en los recursos de una hoja.
 #[derive(Clone)]
 struct Nombres {
-    letra: Vec<u8>,
-    transparencia: Option<Vec<u8>>,
+    letra: Vec<Vec<u8>>,
+    transparencia: Vec<Vec<u8>>,
 }
 
 /// Los objetos que todas las hojas de una pasada usan en común.
 struct Sellador {
-    abre: ObjectId,
-    cierra: ObjectId,
+    agregador: Agregador,
     letra: ObjectId,
     transparencia: Option<ObjectId>,
     // Los recursos que comparten cientos de hojas se copian una sola vez: una copia por hoja
@@ -324,9 +298,8 @@ impl Sellador {
             crear(documento, estado)
         });
         Ok(Self {
+            agregador: Agregador::default(),
             transparencia: transparencia.transpose()?,
-            abre: crear(documento, Stream::new(Dictionary::new(), b"q\n".to_vec()))?,
-            cierra: crear(documento, Stream::new(Dictionary::new(), b"\nQ\n".to_vec()))?,
             letra: crear(documento, letra)?,
             copiados: BTreeMap::new(),
         })
@@ -341,16 +314,7 @@ impl Sellador {
     ) -> Resultado<()> {
         let (recursos, nombres) = self.recursos_para(documento, pagina)?;
         let dibujo = dibujar(hoja, trazo, nombres)?;
-        let sello = crear(documento, Stream::new(Dictionary::new(), dibujo))?;
-        let mut contenidos = vec![Object::Reference(self.abre)];
-        contenidos.extend(originales(documento, pagina)?);
-        contenidos.extend([self.cierra.into(), sello.into()]);
-        let pagina = documento
-            .get_dictionary_mut(pagina)
-            .map_err(|_| SIN_ESA_PAGINA)?;
-        pagina.set("Contents", contenidos);
-        pagina.set("Resources", recursos);
-        Ok(())
+        self.agregador.agregar(documento, pagina, dibujo, recursos)
     }
 
     /// Una copia de los recursos de la hoja, con la letra y la transparencia agregadas.
@@ -371,11 +335,20 @@ impl Sellador {
         }
         let mut recursos = copia_de(documento, actuales.as_ref())?;
         let nombres = Nombres {
-            letra: agregar(documento, &mut recursos, "Font", "PaisaLetra", self.letra)?,
-            transparencia: self
-                .transparencia
-                .map(|id| agregar(documento, &mut recursos, "ExtGState", "PaisaVelo", id))
-                .transpose()?,
+            letra: agregar_recursos(
+                documento,
+                &mut recursos,
+                "Font",
+                "PaisaLetra",
+                [self.letra.into()],
+            )?,
+            transparencia: agregar_recursos(
+                documento,
+                &mut recursos,
+                "ExtGState",
+                "PaisaVelo",
+                self.transparencia.map(Object::from),
+            )?,
         };
         let Some(compartidos) = compartidos else {
             return Ok((recursos.into(), nombres));
@@ -386,73 +359,20 @@ impl Sellador {
     }
 }
 
-// `add_object` de lopdf entra en pánico cuando un PDF ya gastó los números de objeto.
-fn crear(documento: &mut Document, objeto: impl Into<Object>) -> Resultado<ObjectId> {
-    documento
-        .try_add_object(objeto)
-        .map_err(|_| DEMASIADO_GRANDE)
-}
-
-/// Copia un diccionario que puede faltar; si hay otra cosa en su lugar, el PDF está roto.
-fn copia_de(documento: &Document, valor: Option<&Object>) -> Resultado<Dictionary> {
-    let Some(valor) = valor else {
-        return Ok(Dictionary::new());
-    };
-    match documento.dereference(valor) {
-        Ok((_, Object::Dictionary(diccionario))) => Ok(diccionario.clone()),
-        Ok((_, Object::Null)) | Err(Error::ObjectNotFound(_)) => Ok(Dictionary::new()),
-        _ => Err(NO_ES_PDF),
-    }
-}
-
-/// Agrega el objeto a una clase de recursos y devuelve el nombre libre que le tocó.
-fn agregar(
-    documento: &Document,
-    recursos: &mut Dictionary,
-    clase: &str,
-    base: &str,
-    objeto: ObjectId,
-) -> Resultado<Vec<u8>> {
-    let mut grupo = copia_de(documento, recursos.get(clase.as_bytes()).ok())?;
-    let mut nombre = base.as_bytes().to_vec();
-    let mut intento = 0;
-    while grupo.has(&nombre) {
-        intento += 1;
-        nombre = format!("{base}{intento}").into_bytes();
-    }
-    grupo.set(nombre.clone(), objeto);
-    recursos.set(clase, grupo);
-    Ok(nombre)
-}
-
-fn originales(documento: &Document, pagina: ObjectId) -> Resultado<Vec<Object>> {
-    let pagina = documento
-        .get_dictionary(pagina)
-        .map_err(|_| SIN_ESA_PAGINA)?;
-    match pagina.get(b"Contents") {
-        Err(_) | Ok(Object::Null) => Ok(Vec::new()),
-        Ok(Object::Array(lista)) => Ok(lista.clone()),
-        // La referencia puede ser a un flujo o a un objeto que guarda la lista.
-        Ok(&Object::Reference(id)) => Ok(match documento.get_object(id) {
-            Ok(Object::Array(lista)) => lista.clone(),
-            _ => vec![id.into()],
-        }),
-        Ok(_) => Err(NO_ES_PDF),
-    }
-}
-
 fn dibujar(hoja: &Hoja, trazo: Trazo, nombres: Nombres) -> Resultado<Vec<u8>> {
     let mut operaciones = vec![
         Operation::new("q", Vec::new()),
         Operation::new("cm", hoja.a_pdf.map(Object::from).to_vec()),
     ];
-    if let Some(nombre) = nombres.transparencia {
-        operaciones.push(Operation::new("gs", vec![Object::Name(nombre)]));
+    if !nombres.transparencia.is_empty() {
+        operaciones.push(Operation::new("gs", como_nombres(nombres.transparencia)));
     }
+    let mut letra = como_nombres(nombres.letra);
+    letra.push(trazo.tamano.into());
     let texto = Object::String(trazo.texto, StringFormat::Hexadecimal);
     operaciones.extend([
         Operation::new("BT", Vec::new()),
-        Operation::new("Tf", vec![Object::Name(nombres.letra), trazo.tamano.into()]),
+        Operation::new("Tf", letra),
         Operation::new("g", vec![trazo.gris.into()]),
         Operation::new("Tm", trazo.matriz.map(Object::from).to_vec()),
         Operation::new("Tj", vec![texto]),
@@ -465,9 +385,14 @@ fn dibujar(hoja: &Hoja, trazo: Trazo, nombres: Nombres) -> Resultado<Vec<u8>> {
     contenido.encode().map_err(|_| NO_ES_PDF)
 }
 
+fn como_nombres(nombres: Vec<Vec<u8>>) -> Vec<Object> {
+    nombres.into_iter().map(Object::Name).collect()
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use lopdf::Stream;
 
     const RECORTE: [f64; 4] = [30.0, 100.0, 430.0, 700.0];
 
@@ -517,9 +442,12 @@ mod pruebas {
             vertical,
             horizontal,
             formato,
-            inicio: 1,
             tamano: 10.0,
         }
+    }
+
+    fn numerar(documento: &mut Document, hojas: &[ObjectId], pedido: &Numeracion) -> Resultado<()> {
+        super::numerar(documento, hojas, pedido, 1, hojas.len() as u32)
     }
 
     fn abajo_derecha() -> Numeracion {
@@ -661,13 +589,20 @@ mod pruebas {
         let (mut documento, hojas) = documento_con(vec![recortada(0); 18], Dictionary::new());
         let mut pedido = abajo_derecha();
         pedido.formato = Formato::PaginaNumeroDeTotal;
-        pedido.inicio = 3;
-        numerar(&mut documento, &hojas, &pedido).unwrap();
+        super::numerar(&mut documento, &hojas, &pedido, 3, 20).unwrap();
         assert_eq!(texto(&documento, hojas[0]), b"P\xe1gina 3 de 20");
         assert_eq!(texto(&documento, hojas[17]), b"P\xe1gina 20 de 20");
         // Los anchos de «Página 3 de 20» suman 6,727 milésimas.
         let inicio = arranque(&documento, hojas[0], 0, 1.0)[0];
         cerca(inicio, [400.0 - 28.0 - 67.27, 28.0]);
+    }
+
+    #[test]
+    fn el_total_es_el_que_se_pide_aunque_no_sea_el_de_la_salida() {
+        let (mut documento, hojas) = una(carta());
+        let pedido = numeracion(Vertical::Abajo, Horizontal::Centro, Formato::NumeroDeTotal);
+        super::numerar(&mut documento, &hojas, &pedido, 41, 90).unwrap();
+        assert_eq!(texto(&documento, hojas[0]), b"41 de 90");
     }
 
     #[test]

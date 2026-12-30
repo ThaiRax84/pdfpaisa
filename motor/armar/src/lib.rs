@@ -2,7 +2,9 @@
 mod comun;
 mod documento;
 mod errores;
+mod hoja;
 mod imagenes;
+mod lectura;
 mod limpieza;
 mod sellos;
 mod zip;
@@ -20,10 +22,17 @@ const _: () = assert!(
     comun::NO_ES_PDF == errores::NO_ES_PDF && comun::CON_CONTRASENA == errores::CON_CONTRASENA
 );
 
+struct Salida {
+    hojas: Vec<Eleccion>,
+    /// Número de su primera hoja y el total que se escribe: pueden contar varias salidas.
+    inicio: u32,
+    total: u32,
+}
+
 #[derive(Default)]
 struct Estado {
     fuentes: Vec<Fuente>,
-    salidas: Vec<Vec<Eleccion>>,
+    salidas: Vec<Salida>,
     numeracion: Option<Numeracion>,
     marca: Option<Marca>,
     nombre: Option<String>,
@@ -121,9 +130,13 @@ pub extern "C" fn formularios() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nueva_salida() -> i32 {
+pub extern "C" fn nueva_salida(inicio: u32, total: u32) -> i32 {
     con_estado(|estado| {
-        estado.salidas.push(Vec::new());
+        estado.salidas.push(Salida {
+            hojas: Vec::new(),
+            inicio,
+            total,
+        });
         Ok(estado.salidas.len() - 1)
     })
 }
@@ -131,38 +144,26 @@ pub extern "C" fn nueva_salida() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pagina(archivo: usize, pagina: usize, giro: i32) -> i32 {
     con_estado(|estado| {
-        let salida = estado.salidas.last_mut().ok_or(SIN_PAGINAS)?;
-        salida.push(Eleccion {
+        let hojas = &mut estado.salidas.last_mut().ok_or(SIN_PAGINAS)?.hojas;
+        hojas.push(Eleccion {
             archivo,
             pagina,
             giro: giro.into(),
         });
-        Ok(salida.len())
+        Ok(hojas.len())
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn numerar(
-    vertical: u32,
-    horizontal: u32,
-    formato: u32,
-    inicio: u32,
-    tamano: f32,
-) -> i32 {
+pub extern "C" fn numerar(vertical: u32, horizontal: u32, formato: u32, tamano: f32) -> i32 {
     con_estado(|estado| {
-        let pedida = numeracion(vertical, horizontal, formato, inicio, tamano);
+        let pedida = numeracion(vertical, horizontal, formato, tamano);
         estado.numeracion = Some(pedida.ok_or(DEMASIADO_GRANDE)?);
         Ok(0)
     })
 }
 
-fn numeracion(
-    vertical: u32,
-    horizontal: u32,
-    formato: u32,
-    inicio: u32,
-    tamano: f32,
-) -> Option<Numeracion> {
+fn numeracion(vertical: u32, horizontal: u32, formato: u32, tamano: f32) -> Option<Numeracion> {
     Some(Numeracion {
         vertical: match vertical {
             0 => Vertical::Arriba,
@@ -181,7 +182,6 @@ fn numeracion(
             2 => Formato::PaginaNumeroDeTotal,
             _ => return None,
         },
-        inicio,
         tamano,
     })
 }
@@ -208,23 +208,24 @@ pub extern "C" fn exportar() -> i32 {
         let exportadas = estado
             .salidas
             .iter()
-            .map(|elegidas| una_salida(estado, elegidas))
+            .map(|salida| una_salida(estado, salida))
             .collect::<Resultado<_>>()?;
         estado.exportadas = exportadas;
         Ok(estado.exportadas.len())
     })
 }
 
-fn una_salida(estado: &Estado, elegidas: &[Eleccion]) -> Resultado<Vec<u8>> {
-    let mut armado = documento::armar(&estado.fuentes, elegidas)?;
+fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<Vec<u8>> {
+    let mut armado = documento::armar(&estado.fuentes, &salida.hojas)?;
+    let (documento, paginas) = (&mut armado.documento, &armado.paginas);
     if let Some(numeracion) = &estado.numeracion {
-        sellos::numerar(&mut armado.documento, &armado.paginas, numeracion)?;
+        sellos::numerar(documento, paginas, numeracion, salida.inicio, salida.total)?;
     }
     if let Some(marca) = &estado.marca {
-        sellos::marcar(&mut armado.documento, &armado.paginas, marca)?;
+        sellos::marcar(documento, paginas, marca)?;
     }
-    limpieza::limpiar(&mut armado.documento, &armado.paginas);
-    let esperadas = armado.paginas.len();
+    limpieza::limpiar(documento, paginas);
+    let esperadas = paginas.len();
     let bytes = documento::guardar(armado)?;
     limpieza::revisar(&bytes, esperadas)?;
     Ok(bytes)
@@ -357,7 +358,7 @@ mod pruebas {
         assert_eq!(exportar(), SIN_PAGINAS);
         assert_eq!(pagina(0, 1, 0), SIN_PAGINAS);
         assert_eq!(con(agregar_pdf, &pdf(2)), 2);
-        assert_eq!(nueva_salida(), 0);
+        assert_eq!(nueva_salida(1, 1), 0);
         assert_eq!(exportar(), SIN_PAGINAS);
         assert_eq!(pagina(0, 3, 0), 1);
         assert_eq!(exportar(), SIN_ESA_PAGINA);
@@ -370,11 +371,11 @@ mod pruebas {
         reiniciar();
         for (vertical, horizontal, formato) in [(2, 0, 0), (0, 3, 0), (0, 0, 3)] {
             assert_eq!(
-                numerar(vertical, horizontal, formato, 1, 12.0),
+                numerar(vertical, horizontal, formato, 12.0),
                 DEMASIADO_GRANDE
             );
         }
-        assert_eq!(numerar(1, 2, 2, 1, 12.0), 0);
+        assert_eq!(numerar(1, 2, 2, 12.0), 0);
         let (puntero, largo) = meter(&[0xff]);
         assert_eq!(marcar(puntero, largo, 48.0, 0.5), TEXTO_IMPOSIBLE);
         assert_eq!(con(nombre, &[0xff]), TEXTO_IMPOSIBLE);
@@ -391,13 +392,13 @@ mod pruebas {
         let (puntero, largo) = meter(&[255; 16]);
         assert_eq!(agregar_pixeles(puntero, largo, 2, 2), 1);
 
-        assert_eq!(nueva_salida(), 0);
+        assert_eq!(nueva_salida(1, 1), 0);
         for (archivo, hoja, giro) in [(0, 2, 90), (1, 1, 0), (2, 1, 0)] {
             assert!(pagina(archivo, hoja, giro) > 0);
         }
-        assert_eq!(nueva_salida(), 1);
+        assert_eq!(nueva_salida(1, 1), 1);
         assert_eq!(pagina(0, 1, 0), 1);
-        assert_eq!(numerar(1, 1, 2, 1, 12.0), 0);
+        assert_eq!(numerar(1, 1, 2, 12.0), 0);
         let (puntero, largo) = meter(b"Borrador");
         assert_eq!(marcar(puntero, largo, 48.0, 0.3), 0);
 
