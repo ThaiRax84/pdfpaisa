@@ -1,5 +1,19 @@
-use crate::errores::Resultado;
-use lopdf::{Document, ObjectId};
+use crate::errores::{
+    CON_CONTRASENA, DEMASIADO_GRANDE, NO_ES_PDF, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS,
+};
+use lopdf::{
+    DecompressError, Dictionary, Document, Error, Object, ObjectId, Stream, StringFormat,
+    dictionary,
+};
+use std::collections::{HashMap, HashSet};
+use std::iter;
+
+const HEREDABLES: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+// El mismo tope de profundidad con el que lopdf recorre el árbol de páginas.
+const NIVELES_DEL_ARBOL: usize = 256;
+const ESCAPES_DE_UNA_CADENA: usize = 32;
+
+type Destinos = HashMap<Vec<u8>, Object>;
 
 pub struct Fuente {
     documento: Document,
@@ -17,13 +31,38 @@ pub struct Armado {
     pub paginas: Vec<ObjectId>,
 }
 
+pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
+    let documento = Document::load_mem(bytes).map_err(clasificar)?;
+    // lopdf carga sin descifrar el que pide contraseña y le deja puesto el /Encrypt.
+    if documento.trailer.has(b"Encrypt") {
+        return Err(CON_CONTRASENA);
+    }
+    Ok(documento)
+}
+
+fn clasificar(error: Error) -> i32 {
+    match error {
+        Error::InvalidPassword | Error::Decryption(_) | Error::UnsupportedSecurityHandler(_) => {
+            CON_CONTRASENA
+        }
+        Error::Decompress(DecompressError::MemoryLimitExceeded { .. }) => DEMASIADO_GRANDE,
+        _ => NO_ES_PDF,
+    }
+}
+
 impl Fuente {
     pub fn abrir(bytes: &[u8]) -> Resultado<Self> {
-        todo!()
+        Self::de_documento(cargar(bytes)?)
     }
 
-    pub fn de_documento(documento: Document) -> Resultado<Self> {
-        todo!()
+    pub fn de_documento(mut documento: Document) -> Resultado<Self> {
+        let paginas: Vec<ObjectId> = documento.page_iter().collect();
+        if paginas.is_empty() {
+            return Err(SIN_PAGINAS);
+        }
+        heredar(&mut documento, &paginas)?;
+        hacer_directos_los_destinos(&mut documento);
+        Ok(Self { documento, paginas })
     }
 
     pub fn total(&self) -> usize {
@@ -31,14 +70,1206 @@ impl Fuente {
     }
 
     pub fn tiene_formulario(&self) -> bool {
-        todo!()
+        self.documento
+            .catalog()
+            .and_then(|catalogo| self.documento.get_dict_in_dict(catalogo, b"AcroForm"))
+            .and_then(|formulario| formulario.get(b"Fields"))
+            .and_then(|campos| self.documento.dereference(campos))
+            .and_then(|(_, campos)| campos.as_array())
+            .is_ok_and(|campos| !campos.is_empty())
     }
 }
 
-pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
-    todo!()
+fn heredar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<()> {
+    // El /Size del archivo puede mentir: los números nuevos salen de los objetos que sí hay.
+    documento.max_id = documento.objects.keys().next_back().map_or(0, |id| id.0);
+    for &pagina in paginas {
+        for clave in HEREDABLES {
+            let Some(valor) = heredado(documento, pagina, clave)? else {
+                continue;
+            };
+            if let Ok(diccionario) = documento.get_dictionary_mut(pagina) {
+                diccionario.set(clave, valor);
+            }
+        }
+    }
+    Ok(())
 }
 
-pub fn guardar(armado: Armado) -> Resultado<Vec<u8>> {
-    todo!()
+fn heredado(documento: &mut Document, pagina: ObjectId, clave: &[u8]) -> Resultado<Option<Object>> {
+    let Some(ancestro) = ancestro_con(documento, pagina, clave) else {
+        return Ok(None);
+    };
+    let Ok(valor) = documento
+        .get_dictionary(ancestro)
+        .and_then(|d| d.get(clave))
+    else {
+        return Ok(None);
+    };
+    if se_repite_barato(valor) {
+        return Ok(Some(valor.clone()));
+    }
+    // Lo grande pasa a un objeto aparte: así mil páginas comparten una copia en vez de repetirla.
+    let id = documento
+        .try_new_object_id()
+        .map_err(|_| DEMASIADO_GRANDE)?;
+    let referencia = Object::Reference(id);
+    let Ok(lugar) = documento
+        .get_dictionary_mut(ancestro)
+        .and_then(|d| d.get_mut(clave))
+    else {
+        return Ok(None);
+    };
+    let valor = std::mem::replace(lugar, referencia.clone());
+    documento.objects.insert(id, valor);
+    Ok(Some(referencia))
+}
+
+fn ancestro_con(documento: &Document, pagina: ObjectId, clave: &[u8]) -> Option<ObjectId> {
+    let mut nodo = pagina;
+    for _ in 0..NIVELES_DEL_ARBOL {
+        let diccionario = documento.get_dictionary(nodo).ok()?;
+        if diccionario.has(clave) {
+            return (nodo != pagina).then_some(nodo);
+        }
+        nodo = diccionario
+            .get(b"Parent")
+            .and_then(Object::as_reference)
+            .ok()?;
+    }
+    None
+}
+
+fn se_repite_barato(valor: &Object) -> bool {
+    match valor {
+        Object::Reference(_) | Object::Integer(_) | Object::Real(_) => true,
+        Object::Array(lista) => {
+            lista.len() <= 4
+                && lista
+                    .iter()
+                    .all(|x| x.as_float().is_ok() || x.as_reference().is_ok())
+        }
+        _ => false,
+    }
+}
+
+fn hacer_directos_los_destinos(documento: &mut Document) {
+    let destinos = destinos_con_nombre(documento);
+    // El nombre de una liga también puede venir en un objeto aparte.
+    let apartes: HashMap<ObjectId, Vec<u8>> = documento
+        .objects
+        .iter()
+        .filter_map(|(&id, objeto)| Some((id, bytes_del_nombre(objeto)?.to_vec())))
+        .collect();
+    documento.traverse_objects(|objeto| {
+        if let Object::Dictionary(diccionario) = objeto {
+            hacer_directo(diccionario, &destinos, &apartes);
+        }
+    });
+}
+
+fn hacer_directo(
+    diccionario: &mut Dictionary,
+    destinos: &Destinos,
+    apartes: &HashMap<ObjectId, Vec<u8>>,
+) {
+    let clave: &[u8] = if vale(diccionario, b"Subtype", b"Link") {
+        b"Dest"
+    } else if vale(diccionario, b"S", b"GoTo") {
+        b"D"
+    } else {
+        return;
+    };
+    let Ok(valor) = diccionario.get(clave) else {
+        return;
+    };
+    let aparte = || apartes.get(&valor.as_reference().ok()?).map(Vec::as_slice);
+    let Some(nombre) = bytes_del_nombre(valor).or_else(aparte) else {
+        return;
+    };
+    let directo = destinos.get(nombre).cloned();
+    match directo {
+        Some(destino) => diccionario.set(clave, destino),
+        None => {
+            diccionario.remove(clave);
+        }
+    }
+}
+
+fn vale(diccionario: &Dictionary, clave: &[u8], nombre: &[u8]) -> bool {
+    diccionario.get(clave).and_then(Object::as_name).ok() == Some(nombre)
+}
+
+fn bytes_del_nombre(objeto: &Object) -> Option<&[u8]> {
+    match objeto {
+        Object::Name(bytes) | Object::String(bytes, _) => Some(bytes),
+        _ => None,
+    }
+}
+
+fn destinos_con_nombre(documento: &Document) -> Destinos {
+    let mut destinos = Destinos::new();
+    let Ok(catalogo) = documento.catalog() else {
+        return destinos;
+    };
+    if let Ok(nombres) = documento.get_dict_in_dict(catalogo, b"Names")
+        && let Ok(arbol) = nombres.get(b"Dests")
+    {
+        leer_arbol(documento, arbol, &mut destinos);
+    }
+    if let Ok(antiguos) = documento.get_dict_in_dict(catalogo, b"Dests") {
+        for (nombre, valor) in antiguos.iter() {
+            anotar_destino(documento, &mut destinos, nombre, valor);
+        }
+    }
+    destinos
+}
+
+fn leer_arbol(documento: &Document, raiz: &Object, destinos: &mut Destinos) {
+    let mut vistos = HashSet::new();
+    let mut pila = vec![raiz];
+    while let Some(objeto) = pila.pop() {
+        match objeto {
+            Object::Reference(id) if vistos.insert(*id) => pila.extend(documento.objects.get(id)),
+            Object::Array(hijos) => pila.extend(hijos),
+            Object::Dictionary(nodo) => {
+                pila.extend(nodo.get(b"Kids").ok());
+                if let Ok(pares) = nodo.get(b"Names")
+                    && pares.as_reference().map_or(true, |id| vistos.insert(id))
+                {
+                    anotar_pares(documento, pares, destinos);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn anotar_pares(documento: &Document, pares: &Object, destinos: &mut Destinos) {
+    let Ok((_, Object::Array(pares))) = documento.dereference(pares) else {
+        return;
+    };
+    for [nombre, valor] in pares.as_chunks().0 {
+        if let Some(nombre) = bytes_del_nombre(nombre) {
+            anotar_destino(documento, destinos, nombre, valor);
+        }
+    }
+}
+
+fn anotar_destino(documento: &Document, destinos: &mut Destinos, nombre: &[u8], valor: &Object) {
+    if let Some(destino) = destino_directo(documento, valor) {
+        destinos.entry(nombre.to_vec()).or_insert(destino);
+    }
+}
+
+// Solo la página, el modo y sus números: lo demás que traiga la lista no se repite en cada liga.
+fn destino_directo(documento: &Document, valor: &Object) -> Option<Object> {
+    let (_, mut valor) = documento.dereference(valor).ok()?;
+    if let Ok(diccionario) = valor.as_dict() {
+        valor = documento.dereference(diccionario.get(b"D").ok()?).ok()?.1;
+    }
+    let lista = valor.as_array().ok()?;
+    let pagina = lista.first()?.as_reference().ok()?;
+    let vista = lista.iter().skip(1).take(5).map(|x| match x {
+        Object::Name(modo) if modo.len() <= 8 => x.clone(),
+        Object::Integer(_) | Object::Real(_) => x.clone(),
+        _ => Object::Null,
+    });
+    Some(Object::Array(
+        iter::once(Object::Reference(pagina)).chain(vista).collect(),
+    ))
+}
+
+pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
+    validar(fuentes, elegidas)?;
+    let mut documento = Document::with_version("1.7");
+    let raiz = documento.new_object_id();
+    // Número que nunca se define: ahí apunta lo que llevaba a una página que no sale.
+    let ausente = documento.new_object_id();
+    let paginas: Vec<ObjectId> = elegidas.iter().map(|_| documento.new_object_id()).collect();
+    let mut capas = Capas::default();
+    for (archivo, fuente) in fuentes.iter().enumerate() {
+        let suyas: Vec<Hoja> = elegidas
+            .iter()
+            .zip(&paginas)
+            .filter(|(eleccion, _)| eleccion.archivo == archivo)
+            .map(|(eleccion, &nueva)| Hoja {
+                origen: fuente.paginas[eleccion.pagina - 1],
+                nueva,
+                giro: eleccion.giro,
+            })
+            .collect();
+        if !suyas.is_empty() {
+            Copia::nueva(&fuente.documento, &mut documento, ausente).copiar(
+                &fuente.paginas,
+                &suyas,
+                raiz,
+                &mut capas,
+            );
+        }
+    }
+    cerrar(&mut documento, raiz, &paginas, capas);
+    Ok(Armado { documento, paginas })
+}
+
+fn validar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<()> {
+    if elegidas.is_empty() {
+        return Err(SIN_PAGINAS);
+    }
+    let existe = |eleccion: &Eleccion| {
+        fuentes
+            .get(eleccion.archivo)
+            .is_some_and(|fuente| (1..=fuente.total()).contains(&eleccion.pagina))
+            && matches!(eleccion.giro, 0 | 90 | 180 | 270)
+    };
+    if elegidas.iter().all(existe) {
+        Ok(())
+    } else {
+        Err(SIN_ESA_PAGINA)
+    }
+}
+
+fn cerrar(documento: &mut Document, raiz: ObjectId, paginas: &[ObjectId], capas: Capas) {
+    let hijos: Vec<Object> = paginas.iter().map(|&id| id.into()).collect();
+    let arbol = dictionary! { "Type" => "Pages", "Count" => paginas.len() as i64, "Kids" => hijos };
+    documento.objects.insert(raiz, arbol.into());
+    let mut catalogo = dictionary! { "Type" => "Catalog", "Pages" => raiz };
+    if !capas.todas.is_empty() {
+        let vista = dictionary! { "ON" => capas.encendidas, "OFF" => capas.apagadas };
+        catalogo.set(
+            "OCProperties",
+            dictionary! { "OCGs" => capas.todas, "D" => vista },
+        );
+    }
+    let catalogo = documento.add_object(catalogo);
+    documento.trailer.set("Root", catalogo);
+}
+
+#[derive(Default)]
+struct Capas {
+    todas: Vec<Object>,
+    encendidas: Vec<Object>,
+    apagadas: Vec<Object>,
+}
+
+struct Hoja {
+    origen: ObjectId,
+    nueva: ObjectId,
+    giro: i64,
+}
+
+// Lo que se lleva de un archivo: cada objeto suyo se copia una sola vez.
+struct Copia<'a> {
+    origen: &'a Document,
+    destino: &'a mut Document,
+    nuevos: HashMap<ObjectId, ObjectId>,
+    // Anotaciones de la página repetida que se está copiando: mandan sobre `nuevos`.
+    propios: HashMap<ObjectId, ObjectId>,
+    pendientes: Vec<(ObjectId, ObjectId)>,
+    ausente: ObjectId,
+}
+
+impl<'a> Copia<'a> {
+    fn nueva(origen: &'a Document, destino: &'a mut Document, ausente: ObjectId) -> Self {
+        Self {
+            origen,
+            destino,
+            nuevos: HashMap::new(),
+            propios: HashMap::new(),
+            pendientes: Vec::new(),
+            ausente,
+        }
+    }
+
+    fn copiar(mut self, todas: &[ObjectId], hojas: &[Hoja], raiz: ObjectId, capas: &mut Capas) {
+        self.apartar(todas, hojas);
+        for hoja in hojas {
+            self.copiar_pagina(hoja, raiz);
+        }
+        self.copiar_capas(capas);
+        while let Some((origen, nuevo)) = self.pendientes.pop() {
+            if let Some(copia) = self.copia_de(origen) {
+                self.destino.objects.insert(nuevo, copia);
+            }
+        }
+    }
+
+    // Antes de copiar se decide qué no sale: las páginas no elegidas y sus anotaciones.
+    fn apartar(&mut self, todas: &[ObjectId], hojas: &[Hoja]) {
+        let mut primeras = HashMap::new();
+        for hoja in hojas {
+            primeras.entry(hoja.origen).or_insert(hoja.nueva);
+        }
+        let (elegidas, fuera): (Vec<ObjectId>, Vec<ObjectId>) =
+            todas.iter().partition(|id| primeras.contains_key(id));
+        for id in anotaciones_de(self.origen, &fuera) {
+            self.nuevos.insert(id, self.ausente);
+        }
+        for id in anotaciones_de(self.origen, &elegidas) {
+            self.nuevos.remove(&id);
+        }
+        for id in fuera {
+            self.nuevos.insert(id, self.ausente);
+        }
+        self.nuevos.extend(primeras);
+    }
+
+    fn copiar_pagina(&mut self, hoja: &Hoja, raiz: ObjectId) {
+        let mut pagina = self
+            .origen
+            .get_dictionary(hoja.origen)
+            .cloned()
+            .unwrap_or_default();
+        pagina.remove(b"Parent");
+        let rotacion = grados(self.origen, pagina.remove(b"Rotate"));
+        let repetida = self.nuevos.get(&hoja.origen) != Some(&hoja.nueva);
+        let anotaciones = repetida.then(|| pagina.remove(b"Annots")).flatten();
+        let mut pagina = self.diccionario(&pagina);
+        if let Some(lista) = anotaciones {
+            pagina.set("Annots", self.anotaciones_propias(&lista, hoja.nueva));
+        }
+        pagina.set("Type", "Page");
+        pagina.set("Parent", raiz);
+        pagina.set("Rotate", (rotacion + hoja.giro) % 360);
+        self.destino.objects.insert(hoja.nueva, pagina.into());
+    }
+
+    // Una página repetida lleva anotaciones suyas: se puede tocar las de una sin tocar la otra.
+    fn anotaciones_propias(&mut self, lista: &Object, pagina: ObjectId) -> Object {
+        let elementos = match self.origen.dereference(lista) {
+            Ok((_, Object::Array(elementos))) => elementos.as_slice(),
+            _ => &[],
+        };
+        for id in elementos.iter().filter_map(|x| x.as_reference().ok()) {
+            if self.se_copia(id) {
+                self.propios
+                    .entry(id)
+                    .or_insert_with(|| self.destino.new_object_id());
+            }
+        }
+        let propios: Vec<(ObjectId, ObjectId)> =
+            self.propios.iter().map(|(&a, &b)| (a, b)).collect();
+        for (origen, nuevo) in propios {
+            if let Some(mut anotacion) = self.copia_de(origen) {
+                cambiar_de_pagina(&mut anotacion, pagina);
+                self.destino.objects.insert(nuevo, anotacion);
+            }
+        }
+        let mut copias: Vec<Object> = elementos.iter().map(|x| self.traducir(x)).collect();
+        for copia in &mut copias {
+            cambiar_de_pagina(copia, pagina);
+        }
+        self.propios.clear();
+        Object::Array(copias)
+    }
+
+    fn se_copia(&self, id: ObjectId) -> bool {
+        self.nuevos.get(&id) != Some(&self.ausente)
+            && self
+                .origen
+                .objects
+                .get(&id)
+                .is_some_and(|objeto| !es_del_arbol(objeto))
+    }
+
+    fn referencia(&mut self, origen: ObjectId) -> ObjectId {
+        if let Some(&nuevo) = self
+            .propios
+            .get(&origen)
+            .or_else(|| self.nuevos.get(&origen))
+        {
+            return nuevo;
+        }
+        let nuevo = if self.se_copia(origen) {
+            let nuevo = self.destino.new_object_id();
+            self.pendientes.push((origen, nuevo));
+            nuevo
+        } else {
+            self.ausente
+        };
+        self.nuevos.insert(origen, nuevo);
+        nuevo
+    }
+
+    fn copia_de(&mut self, origen: ObjectId) -> Option<Object> {
+        match self.origen.objects.get(&origen)? {
+            // Un campo trae en `Kids` sus demás casillas, que pueden estar en páginas que no
+            // salen. Nada más de lo que alcanza una página usa esa clave.
+            Object::Dictionary(diccionario) => {
+                let mut diccionario = diccionario.clone();
+                diccionario.remove(b"Kids");
+                Some(self.diccionario(&diccionario).into())
+            }
+            otro => Some(self.traducir(otro)),
+        }
+    }
+
+    // Solo baja por lo que está escrito dentro del objeto, que el lector ya limita en profundidad;
+    // las referencias esperan su turno en `pendientes`.
+    fn traducir(&mut self, objeto: &Object) -> Object {
+        match objeto {
+            Object::Reference(id) => Object::Reference(self.referencia(*id)),
+            Object::Array(lista) => Object::Array(lista.iter().map(|x| self.traducir(x)).collect()),
+            Object::Dictionary(diccionario) => Object::Dictionary(self.diccionario(diccionario)),
+            Object::Stream(flujo) => {
+                let mut propiedades = flujo.dict.clone();
+                propiedades.remove(b"Length");
+                let propiedades = self.diccionario(&propiedades);
+                Object::Stream(Stream::new(propiedades, flujo.content.clone()))
+            }
+            Object::String(bytes, formato) => cadena(bytes, *formato),
+            otro => otro.clone(),
+        }
+    }
+
+    fn diccionario(&mut self, origen: &Dictionary) -> Dictionary {
+        origen
+            .iter()
+            .map(|(clave, valor)| (clave.clone(), self.traducir(valor)))
+            .collect()
+    }
+
+    fn copiar_capas(&mut self, capas: &mut Capas) {
+        let origen = self.origen;
+        let Ok(propiedades) = origen
+            .catalog()
+            .and_then(|catalogo| origen.get_dict_in_dict(catalogo, b"OCProperties"))
+        else {
+            return;
+        };
+        let vista = origen.get_dict_in_dict(propiedades, b"D").ok();
+        let todas = referencias_en(origen, Some(propiedades), b"OCGs");
+        let encendidas = referencias_en(origen, vista, b"ON");
+        let mut apagadas = referencias_en(origen, vista, b"OFF");
+        // Con `BaseState OFF` nace apagado lo que no está en `ON`, y el catálogo nuevo no lo dice.
+        if vista.is_some_and(|vista| vale(vista, b"BaseState", b"OFF")) {
+            let listadas: HashSet<ObjectId> = encendidas.iter().chain(&apagadas).copied().collect();
+            apagadas.extend(todas.iter().filter(|id| !listadas.contains(id)));
+        }
+        capas.todas.extend(self.referencias(&todas));
+        capas.encendidas.extend(self.referencias(&encendidas));
+        capas.apagadas.extend(self.referencias(&apagadas));
+    }
+
+    fn referencias(&mut self, origenes: &[ObjectId]) -> Vec<Object> {
+        let ausente = self.ausente;
+        origenes
+            .iter()
+            .map(|&id| self.referencia(id))
+            .filter(|&id| id != ausente)
+            .map(Object::Reference)
+            .collect()
+    }
+}
+
+fn referencias_en(
+    documento: &Document,
+    diccionario: Option<&Dictionary>,
+    clave: &[u8],
+) -> Vec<ObjectId> {
+    diccionario
+        .and_then(|d| d.get(clave).ok())
+        .and_then(|lista| documento.dereference(lista).ok())
+        .and_then(|(_, lista)| lista.as_array().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_reference().ok())
+        .collect()
+}
+
+// Muchas páginas pueden compartir una lista de anotaciones: cada lista se lee una vez.
+fn anotaciones_de(documento: &Document, paginas: &[ObjectId]) -> Vec<ObjectId> {
+    let mut vistas = HashSet::new();
+    paginas
+        .iter()
+        .filter_map(|&pagina| {
+            let lista = documento.get_dictionary(pagina).ok()?.get(b"Annots").ok()?;
+            documento.dereference(lista).ok()
+        })
+        .filter(|(id, _)| id.is_none_or(|id| vistas.insert(id)))
+        .filter_map(|(_, lista)| lista.as_array().ok())
+        .flatten()
+        .filter_map(|x| x.as_reference().ok())
+        .collect()
+}
+
+// Seguir uno de estos arrastraría páginas que nadie eligió.
+fn es_del_arbol(objeto: &Object) -> bool {
+    matches!(objeto.type_name(), Ok(b"Page" | b"Pages" | b"Catalog"))
+}
+
+fn grados(documento: &Document, rotacion: Option<Object>) -> i64 {
+    rotacion
+        .and_then(|valor| {
+            let (_, valor) = documento.dereference(&valor).ok()?;
+            valor.as_float().ok()
+        })
+        .map_or(0, |grados| (grados as i64).rem_euclid(360))
+}
+
+fn cambiar_de_pagina(anotacion: &mut Object, pagina: ObjectId) {
+    if let Object::Dictionary(diccionario) = anotacion
+        && diccionario.has(b"P")
+    {
+        diccionario.set("P", pagina);
+    }
+}
+
+// lopdf compara cada byte de una cadena literal contra todos los que escapa: con muchos, guardar
+// se vuelve cuadrático. En hexadecimal no escapa nada.
+fn cadena(bytes: &[u8], formato: StringFormat) -> Object {
+    let escapes = bytes
+        .iter()
+        .filter(|&&byte| matches!(byte, b'(' | b')' | b'\\' | b'\r'))
+        .count();
+    let formato = if escapes > ESCAPES_DE_UNA_CADENA {
+        StringFormat::Hexadecimal
+    } else {
+        formato
+    };
+    Object::String(bytes.to_vec(), formato)
+}
+
+pub fn guardar(mut armado: Armado) -> Resultado<Vec<u8>> {
+    let mut bytes = Vec::new();
+    armado
+        .documento
+        .save_modern(&mut bytes)
+        .map_err(|_| DEMASIADO_GRANDE)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+pub mod pruebas {
+    use super::*;
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+    use std::time::Instant;
+
+    pub fn base(total: usize) -> (Document, Vec<ObjectId>) {
+        let mut documento = Document::with_version("1.7");
+        let arbol = documento.new_object_id();
+        let paginas: Vec<ObjectId> = (1..=total)
+            .map(|n| {
+                let contenido = documento.add_object(flujo(&format!("pagina {n}")));
+                documento.add_object(
+                    dictionary! { "Type" => "Page", "Parent" => arbol, "Contents" => contenido },
+                )
+            })
+            .collect();
+        let caja = vec![0.into(), 0.into(), 600.into(), 800.into()];
+        let hijos = lista(&paginas);
+        documento.objects.insert(
+            arbol,
+            dictionary! { "Type" => "Pages", "Count" => total as i64, "Kids" => hijos, "MediaBox" => caja }
+                .into(),
+        );
+        let catalogo = documento.add_object(dictionary! { "Type" => "Catalog", "Pages" => arbol });
+        documento.trailer.set("Root", catalogo);
+        (documento, paginas)
+    }
+
+    pub fn bytes(documento: &mut Document) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        documento.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn flujo(texto: &str) -> Stream {
+        Stream::new(Dictionary::new(), texto.as_bytes().to_vec())
+    }
+
+    fn lista(ids: &[ObjectId]) -> Vec<Object> {
+        ids.iter().map(|&id| id.into()).collect()
+    }
+
+    fn texto_de(texto: &str) -> Object {
+        Object::string_literal(texto)
+    }
+
+    fn poner(documento: &mut Document, id: ObjectId, clave: &str, valor: impl Into<Object>) {
+        documento.get_dictionary_mut(id).unwrap().set(clave, valor);
+    }
+
+    fn catalogo_de(documento: &Document) -> ObjectId {
+        documento
+            .trailer
+            .get(b"Root")
+            .unwrap()
+            .as_reference()
+            .unwrap()
+    }
+
+    fn liga(documento: &mut Document, clave: &str, valor: Object) -> ObjectId {
+        let mut liga = dictionary! { "Type" => "Annot", "Subtype" => "Link" };
+        liga.set(clave, valor);
+        documento.add_object(liga)
+    }
+
+    fn a_pagina(pagina: ObjectId) -> Object {
+        vec![pagina.into(), "Fit".into()].into()
+    }
+
+    fn eleccion(archivo: usize, pagina: usize, giro: i64) -> Eleccion {
+        Eleccion {
+            archivo,
+            pagina,
+            giro,
+        }
+    }
+
+    fn fuente(documento: Document) -> Fuente {
+        Fuente::de_documento(documento).unwrap()
+    }
+
+    fn armar_uno(documento: Document, paginas: &[usize]) -> Armado {
+        let elegidas: Vec<Eleccion> = paginas.iter().map(|&n| eleccion(0, n, 0)).collect();
+        armar(&[fuente(documento)], &elegidas).unwrap()
+    }
+
+    fn pagina(armado: &Armado, n: usize) -> &Dictionary {
+        armado.documento.get_dictionary(armado.paginas[n]).unwrap()
+    }
+
+    fn valor<'a>(documento: &'a Document, diccionario: &'a Dictionary, clave: &str) -> &'a Object {
+        let valor = diccionario.get(clave.as_bytes()).unwrap();
+        documento.dereference(valor).unwrap().1
+    }
+
+    fn anotaciones(armado: &Armado, n: usize) -> Vec<ObjectId> {
+        valor(&armado.documento, pagina(armado, n), "Annots")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_reference().unwrap())
+            .collect()
+    }
+
+    fn destino(documento: &Document, anotacion: ObjectId) -> ObjectId {
+        let liga = documento.get_dictionary(anotacion).unwrap();
+        let destino = valor(documento, liga, "Dest").as_array().unwrap();
+        destino[0].as_reference().unwrap()
+    }
+
+    fn textos(armado: &Armado) -> Vec<String> {
+        (0..armado.paginas.len())
+            .map(|n| {
+                let contenido = valor(&armado.documento, pagina(armado, n), "Contents");
+                String::from_utf8(contenido.as_stream().unwrap().content.clone()).unwrap()
+            })
+            .collect()
+    }
+
+    fn contiene(documento: &Document, buscado: &str) -> bool {
+        format!("{:?}", documento.objects).contains(buscado)
+            || documento.objects.values().any(|objeto| {
+                objeto.as_stream().is_ok_and(|flujo| {
+                    flujo
+                        .content
+                        .windows(buscado.len())
+                        .any(|trozo| trozo == buscado.as_bytes())
+                })
+            })
+    }
+
+    fn del_tipo(documento: &Document, tipo: &[u8]) -> usize {
+        documento
+            .objects
+            .values()
+            .filter(|objeto| objeto.type_name().ok() == Some(tipo))
+            .count()
+    }
+
+    fn cifrado(clave: &str) -> Vec<u8> {
+        let (mut documento, _) = base(1);
+        let id = texto_de("0123456789abcdef");
+        documento.trailer.set("ID", vec![id.clone(), id]);
+        let estado = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &documento,
+            owner_password: "dueno",
+            user_password: clave,
+            key_length: 128,
+            permissions: Permissions::all(),
+        })
+        .unwrap();
+        documento.encrypt(&estado).unwrap();
+        bytes(&mut documento)
+    }
+
+    #[test]
+    fn lo_que_no_es_pdf_es_menos_uno() {
+        for basura in [&b""[..], b"hola", b"%PDF-1.7\n"] {
+            assert_eq!(Fuente::abrir(basura).err(), Some(NO_ES_PDF));
+        }
+    }
+
+    #[test]
+    fn con_contrasena_es_menos_dos_y_la_vacia_abre_sin_cifrado() {
+        assert_eq!(
+            Fuente::abrir(&cifrado("secreta")).err(),
+            Some(CON_CONTRASENA)
+        );
+        let abierto = Fuente::abrir(&cifrado("")).unwrap();
+        let armado = armar(&[abierto], &[eleccion(0, 1, 0)]).unwrap();
+        assert_eq!(textos(&armado), ["pagina 1"]);
+        let salida = Document::load_mem(&guardar(armado).unwrap()).unwrap();
+        assert!(!salida.trailer.has(b"Encrypt"));
+    }
+
+    #[test]
+    fn sin_paginas_es_menos_siete() {
+        let (mut documento, _) = base(0);
+        assert_eq!(
+            Fuente::abrir(&bytes(&mut documento)).err(),
+            Some(SIN_PAGINAS)
+        );
+    }
+
+    #[test]
+    fn cada_pagina_recibe_lo_que_hereda_aunque_el_arbol_haga_circulo() {
+        let (mut documento, paginas) = base(2);
+        let raiz = documento
+            .get_dictionary(paginas[0])
+            .unwrap()
+            .get(b"Parent")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let medio = documento.add_object(dictionary! {
+            "Type" => "Pages", "Parent" => raiz, "Count" => 2, "Kids" => lista(&paginas),
+            "CropBox" => vec![10.into(), 10.into(), 500.into(), 700.into()],
+        });
+        poner(&mut documento, raiz, "Kids", vec![medio.into()]);
+        poner(&mut documento, raiz, "Parent", medio);
+        poner(&mut documento, raiz, "Rotate", 90);
+        poner(
+            &mut documento,
+            raiz,
+            "Resources",
+            dictionary! { "ProcSet" => vec![] },
+        );
+        for &id in &paginas {
+            poner(&mut documento, id, "Parent", medio);
+        }
+        poner(
+            &mut documento,
+            paginas[1],
+            "MediaBox",
+            vec![0.into(), 0.into(), 100.into(), 100.into()],
+        );
+
+        let abierto = fuente(documento);
+
+        let de = |n: usize| {
+            abierto
+                .documento
+                .get_dictionary(abierto.paginas[n])
+                .unwrap()
+        };
+        for n in 0..2 {
+            assert_eq!(de(n).get(b"Rotate").unwrap().as_i64().unwrap(), 90);
+            assert!(de(n).has(b"CropBox"));
+        }
+        assert_eq!(
+            de(0).get(b"Resources").unwrap().as_reference().unwrap(),
+            de(1).get(b"Resources").unwrap().as_reference().unwrap()
+        );
+        let alto = |n: usize| {
+            let caja = de(n).get(b"MediaBox").unwrap().as_array().unwrap();
+            caja[3].as_i64().unwrap()
+        };
+        assert_eq!((alto(0), alto(1)), (800, 100));
+    }
+
+    #[test]
+    fn los_destinos_con_nombre_quedan_directos_y_los_que_no_existen_se_quitan() {
+        let (mut documento, paginas) = base(2);
+        let ir = |nombre: Object| dictionary! { "S" => "GoTo", "D" => nombre };
+        let aparte = documento.add_object(texto_de("dos"));
+        let ligas = [
+            liga(&mut documento, "Dest", "uno".into()),
+            liga(&mut documento, "A", ir(texto_de("dos")).into()),
+            liga(&mut documento, "Dest", texto_de("tres")),
+            liga(&mut documento, "A", ir(texto_de("tres")).into()),
+            liga(&mut documento, "Dest", aparte.into()),
+        ];
+        poner(&mut documento, paginas[0], "Annots", lista(&ligas));
+        let raiz = documento.new_object_id();
+        let hoja = documento.add_object(dictionary! {
+            "Names" => vec![texto_de("dos"), dictionary! { "D" => a_pagina(paginas[1]) }.into()],
+            "Kids" => vec![raiz.into()],
+        });
+        documento
+            .objects
+            .insert(raiz, dictionary! { "Kids" => vec![hoja.into()] }.into());
+        let catalogo = catalogo_de(&documento);
+        poner(
+            &mut documento,
+            catalogo,
+            "Names",
+            dictionary! { "Dests" => raiz },
+        );
+        poner(
+            &mut documento,
+            catalogo,
+            "Dests",
+            dictionary! { "uno" => a_pagina(paginas[1]) },
+        );
+
+        let abierto = fuente(documento);
+
+        let de = |n: usize| abierto.documento.get_dictionary(ligas[n]).unwrap();
+        let accion = |n: usize| de(n).get(b"A").unwrap().as_dict().unwrap();
+        assert_eq!(destino(&abierto.documento, ligas[0]), paginas[1]);
+        let directo = accion(1).get(b"D").unwrap().as_array().unwrap();
+        assert_eq!(directo[0].as_reference().unwrap(), paginas[1]);
+        assert!(!de(2).has(b"Dest"));
+        assert!(!accion(3).has(b"D"));
+        assert_eq!(destino(&abierto.documento, ligas[4]), paginas[1]);
+    }
+
+    #[test]
+    fn avisa_si_hay_formulario_con_campos() {
+        let con_campos = |campos: Vec<Object>| {
+            let (mut documento, _) = base(1);
+            let catalogo = catalogo_de(&documento);
+            let formulario = dictionary! { "Fields" => campos };
+            poner(&mut documento, catalogo, "AcroForm", formulario);
+            fuente(documento).tiene_formulario()
+        };
+        assert!(con_campos(vec![(90, 0).into()]));
+        assert!(!con_campos(vec![]));
+        assert!(!fuente(base(1).0).tiene_formulario());
+    }
+
+    #[test]
+    fn arma_en_el_orden_pedido_desde_varios_archivos() {
+        let (mut otro, paginas) = base(1);
+        let contenido = otro.add_object(flujo("del otro"));
+        poner(&mut otro, paginas[0], "Contents", contenido);
+        let fuentes = [fuente(base(3).0), fuente(otro)];
+        let elegidas = [(0, 3), (1, 1), (0, 1), (0, 3)].map(|(a, p)| eleccion(a, p, 0));
+
+        let armado = armar(&fuentes, &elegidas).unwrap();
+
+        assert_eq!(
+            textos(&armado),
+            ["pagina 3", "del otro", "pagina 1", "pagina 3"]
+        );
+        assert_ne!(armado.paginas[0], armado.paginas[3]);
+        assert_eq!(del_tipo(&armado.documento, b"Page"), 4);
+        assert!(!contiene(&armado.documento, "pagina 2"));
+    }
+
+    #[test]
+    fn una_pagina_repetida_tiene_sus_propias_anotaciones() {
+        let (mut documento, paginas) = base(1);
+        let marca = documento.new_object_id();
+        let globo = documento
+            .add_object(dictionary! { "Subtype" => "Popup", "Parent" => marca, "P" => paginas[0] });
+        documento.objects.insert(
+            marca,
+            dictionary! { "Subtype" => "Text", "Popup" => globo, "P" => paginas[0] }.into(),
+        );
+        let propia = liga(&mut documento, "Dest", a_pagina(paginas[0]));
+        poner(&mut documento, propia, "P", paginas[0]);
+        let suelta = dictionary! { "Subtype" => "Square", "P" => paginas[0] };
+        let mut anotadas = lista(&[marca, globo, propia]);
+        anotadas.push(suelta.into());
+        poner(&mut documento, paginas[0], "Annots", anotadas);
+
+        let armado = armar_uno(documento, &[1, 1]);
+
+        let en = |n: usize| {
+            valor(&armado.documento, pagina(&armado, n), "Annots")
+                .as_array()
+                .unwrap()
+        };
+        for n in 0..2 {
+            let [marca, globo, liga] = [0, 1, 2].map(|i| en(n)[i].as_reference().unwrap());
+            let leer = |id| armado.documento.get_dictionary(id).unwrap();
+            let apunta = |id, clave: &str| leer(id).get(clave.as_bytes()).unwrap().clone();
+            assert_eq!(apunta(marca, "Popup"), globo.into());
+            assert_eq!(apunta(globo, "Parent"), marca.into());
+            for id in [marca, globo, liga] {
+                assert_eq!(apunta(id, "P"), armado.paginas[n].into());
+            }
+            assert_eq!(
+                en(n)[3].as_dict().unwrap().get(b"P").unwrap(),
+                &armado.paginas[n].into()
+            );
+            assert_eq!(destino(&armado.documento, liga), armado.paginas[0]);
+        }
+        for (primera, segunda) in en(0).iter().zip(en(1)).take(3) {
+            assert_ne!(primera, segunda);
+        }
+    }
+
+    #[test]
+    fn las_ligas_apuntan_a_la_copia_y_no_arrastran_paginas_fuera() {
+        let (mut documento, paginas) = base(3);
+        let ligas = [
+            liga(&mut documento, "Dest", a_pagina(paginas[2])),
+            liga(&mut documento, "Dest", a_pagina(paginas[1])),
+        ];
+        poner(&mut documento, paginas[0], "Annots", lista(&ligas));
+        let catalogo = catalogo_de(&documento);
+        poner(&mut documento, catalogo, "Outlines", dictionary! {});
+        documento
+            .trailer
+            .set("Info", dictionary! { "Author" => texto_de("AUTOR") });
+
+        let armado = armar_uno(documento, &[1, 3]);
+
+        let salen = anotaciones(&armado, 0);
+        assert_eq!(destino(&armado.documento, salen[0]), armado.paginas[1]);
+        let perdido = destino(&armado.documento, salen[1]);
+        assert!(!armado.documento.objects.contains_key(&perdido));
+        assert_eq!(del_tipo(&armado.documento, b"Page"), 2);
+        assert!(!contiene(&armado.documento, "pagina 2"));
+        assert!(!contiene(&armado.documento, "AUTOR"));
+        let catalogo = armado.documento.catalog().unwrap();
+        let claves: Vec<&[u8]> = catalogo.iter().map(|(clave, _)| clave.as_slice()).collect();
+        assert_eq!(claves, [&b"Type"[..], b"Pages"]);
+        assert!(!armado.documento.trailer.has(b"Info"));
+    }
+
+    #[test]
+    fn un_campo_llega_sin_las_casillas_ni_las_anotaciones_de_paginas_fuera() {
+        let (mut documento, paginas) = base(2);
+        let campo = documento.new_object_id();
+        let apariencia = documento.add_object(flujo("casilla de la pagina fuera"));
+        let casilla = |ap: Option<ObjectId>| {
+            let mut casilla = dictionary! { "Subtype" => "Widget", "Parent" => campo };
+            if let Some(ap) = ap {
+                casilla.set("AP", dictionary! { "N" => ap });
+            }
+            casilla
+        };
+        let propia = documento.add_object(casilla(None));
+        let ajena = documento.add_object(casilla(Some(apariencia)));
+        let nota = documento.add_object(
+            dictionary! { "Subtype" => "Text", "Contents" => texto_de("nota de la pagina fuera") },
+        );
+        documento.objects.insert(
+            campo,
+            dictionary! { "FT" => "Tx", "V" => texto_de("valor"), "Kids" => lista(&[propia, ajena]) }
+                .into(),
+        );
+        let boton = documento.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "A" => dictionary! { "S" => "Hide", "T" => lista(&[nota, ajena, campo]) },
+        });
+        poner(
+            &mut documento,
+            paginas[0],
+            "Annots",
+            lista(&[propia, boton]),
+        );
+        poner(&mut documento, paginas[1], "Annots", lista(&[ajena, nota]));
+
+        let armado = armar_uno(documento, &[1]);
+
+        let propia = anotaciones(&armado, 0)[0];
+        let propia = armado.documento.get_dictionary(propia).unwrap();
+        let campo = valor(&armado.documento, propia, "Parent")
+            .as_dict()
+            .unwrap();
+        assert_eq!(campo.get(b"V").unwrap(), &texto_de("valor"));
+        assert!(!campo.has(b"Kids"));
+        assert!(!contiene(&armado.documento, "de la pagina fuera"));
+        assert!(!contiene(&armado.documento, "pagina 2"));
+    }
+
+    #[test]
+    fn el_giro_se_suma_al_que_traia() {
+        let girada = |traia: Object, giro: i64| {
+            let (mut documento, paginas) = base(1);
+            poner(&mut documento, paginas[0], "Rotate", traia);
+            let armado = armar(&[fuente(documento)], &[eleccion(0, 1, giro)]).unwrap();
+            pagina(&armado, 0).get(b"Rotate").unwrap().as_i64().unwrap()
+        };
+        assert_eq!(girada(270.into(), 180), 90);
+        assert_eq!(girada((-90).into(), 0), 270);
+        assert_eq!(girada(Object::Real(90.0), 90), 180);
+        assert!((0..360).contains(&girada(i64::MAX.into(), 270)));
+    }
+
+    #[test]
+    fn lo_compartido_se_copia_una_sola_vez() {
+        let (mut documento, paginas) = base(3);
+        let letra = documento.add_object(dictionary! { "Type" => "Font" });
+        let recursos = dictionary! { "Font" => dictionary! { "F1" => letra } };
+        let recursos = documento.add_object(recursos);
+        for &id in &paginas {
+            poner(&mut documento, id, "Resources", recursos);
+        }
+
+        let armado = armar_uno(documento, &[1, 2, 3, 1]);
+
+        assert_eq!(del_tipo(&armado.documento, b"Font"), 1);
+        let usados: HashSet<ObjectId> = (0..4)
+            .map(|n| pagina(&armado, n).get(b"Resources").unwrap())
+            .map(|x| x.as_reference().unwrap())
+            .collect();
+        assert_eq!(usados.len(), 1);
+    }
+
+    fn con_capas(nombres: [&str; 2], vista: impl Fn(&[ObjectId]) -> Dictionary) -> Fuente {
+        let (mut documento, _) = base(1);
+        let capas = nombres
+            .map(|n| documento.add_object(dictionary! { "Type" => "OCG", "Name" => texto_de(n) }));
+        let propiedades = dictionary! { "OCGs" => lista(&capas), "D" => vista(&capas) };
+        let catalogo = catalogo_de(&documento);
+        poner(&mut documento, catalogo, "OCProperties", propiedades);
+        fuente(documento)
+    }
+
+    #[test]
+    fn las_capas_apagadas_siguen_apagadas() {
+        let fuentes = [
+            con_capas(["a", "b"], |capas| {
+                dictionary! { "OFF" => lista(&capas[1..]) }
+            }),
+            con_capas(["c", "d"], |capas| {
+                dictionary! { "BaseState" => "OFF", "ON" => lista(&capas[..1]) }
+            }),
+        ];
+
+        let armado = armar(&fuentes, &[eleccion(0, 1, 0), eleccion(1, 1, 0)]).unwrap();
+
+        let documento = &armado.documento;
+        let catalogo = documento.catalog().unwrap();
+        let propiedades = valor(documento, catalogo, "OCProperties")
+            .as_dict()
+            .unwrap();
+        let vista = valor(documento, propiedades, "D").as_dict().unwrap();
+        let nombres = |diccionario, clave| -> Vec<String> {
+            referencias_en(documento, Some(diccionario), clave)
+                .iter()
+                .map(|&id| {
+                    let capa = documento.get_dictionary(id).unwrap();
+                    String::from_utf8(capa.get(b"Name").unwrap().as_str().unwrap().to_vec())
+                        .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(nombres(propiedades, b"OCGs"), ["a", "b", "c", "d"]);
+        assert_eq!(nombres(vista, b"ON"), ["c"]);
+        assert_eq!(nombres(vista, b"OFF"), ["b", "d"]);
+    }
+
+    #[test]
+    fn lo_que_no_se_puede_armar_da_error() {
+        let fuentes = [fuente(base(3).0)];
+        let falla = |elegidas: &[Eleccion]| armar(&fuentes, elegidas).err();
+        assert_eq!(falla(&[]), Some(SIN_PAGINAS));
+        for mala in [(0, 0, 0), (0, 4, 0), (1, 1, 0), (0, 1, 45), (0, 1, 360)] {
+            let elegidas = [eleccion(0, 1, 0), eleccion(mala.0, mala.1, mala.2)];
+            assert_eq!(falla(&elegidas), Some(SIN_ESA_PAGINA));
+        }
+    }
+
+    #[test]
+    fn los_circulos_y_las_cadenas_largas_de_referencias_terminan() {
+        let (mut documento, paginas) = base(1);
+        let mut siguiente = documento.add_object(dictionary! {});
+        let ultimo = siguiente;
+        for _ in 0..100_000 {
+            siguiente = documento.add_object(dictionary! { "Sigue" => siguiente });
+        }
+        poner(&mut documento, ultimo, "Sigue", siguiente);
+        let consigo = documento.new_object_id();
+        documento.objects.insert(consigo, consigo.into());
+        poner(&mut documento, paginas[0], "Cadena", siguiente);
+        poner(&mut documento, paginas[0], "Consigo", consigo);
+
+        let armado = armar_uno(documento, &[1]);
+
+        assert!(armado.documento.objects.len() > 100_000);
+        guardar(armado).unwrap();
+    }
+
+    #[test]
+    fn guardar_escribe_en_hexadecimal_las_cadenas_que_lopdf_tardaria_en_escapar() {
+        let (mut documento, paginas) = base(1);
+        let larga = "\\(".repeat(100_000);
+        poner(&mut documento, paginas[0], "Larga", texto_de(&larga));
+        poner(&mut documento, paginas[0], "Corta", texto_de("(corta)"));
+
+        let salida = guardar(armar_uno(documento, &[1])).unwrap();
+
+        let leido = Document::load_mem(&salida).unwrap();
+        let id = leido.page_iter().next().unwrap();
+        let pagina = leido.get_dictionary(id).unwrap();
+        assert_eq!(
+            pagina.get(b"Larga").unwrap(),
+            &Object::String(larga.into_bytes(), StringFormat::Hexadecimal)
+        );
+        assert_eq!(pagina.get(b"Corta").unwrap(), &texto_de("(corta)"));
+    }
+
+    // Lo mismo que genera `docs/pruebas-tecnicas/rust/archivos.mjs`.
+    fn como_la_prueba_tecnica(total: usize, ligas: i64) -> Vec<u8> {
+        let (mut documento, paginas) = base(total);
+        let letra = documento.add_object(
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+        );
+        let recursos = dictionary! { "Font" => dictionary! { "F1" => letra } };
+        let recursos = documento.add_object(recursos);
+        for (i, &id) in paginas.iter().enumerate() {
+            let renglones: String = (0..45)
+                .map(|k| format!("(Linea {k} de la pagina {i}: documento de prueba con texto corrido para medir) Tj 0 -15 Td\n"))
+                .collect();
+            let mut contenido = flujo(&format!(
+                "BT /F1 14 Tf 40 770 Td (PUBLICO {i}) Tj /F1 10 Tf 0 -25 Td\n{renglones}ET"
+            ));
+            contenido.compress().unwrap();
+            let donde = documento.get_dictionary(id).unwrap().get(b"Contents");
+            let donde = donde.unwrap().as_reference().unwrap();
+            documento.objects.insert(donde, contenido.into());
+            poner(&mut documento, id, "Resources", recursos);
+            let notas: Vec<Object> = (0..ligas)
+                .map(|k| {
+                    let caja: Vec<Object> =
+                        vec![k.into(), k.into(), (k + 9).into(), (k + 9).into()];
+                    let nota = liga(&mut documento, "Dest", a_pagina(paginas[i.min(1)]));
+                    poner(&mut documento, nota, "Rect", caja);
+                    poner(
+                        &mut documento,
+                        nota,
+                        "Border",
+                        vec![0.into(), 0.into(), 0.into()],
+                    );
+                    nota.into()
+                })
+                .collect();
+            if !notas.is_empty() {
+                poner(&mut documento, id, "Annots", notas);
+            }
+        }
+        bytes(&mut documento)
+    }
+
+    #[test]
+    #[ignore = "medición: cargo test --release -p armar -- --ignored --nocapture medir"]
+    fn medir() {
+        for (nombre, ligas) in [("texto", 0), ("ligas", 20)] {
+            let entrada = como_la_prueba_tecnica(2_000, ligas);
+            let elegidas: Vec<Eleccion> = (1..=2_000).map(|n| eleccion(0, n, 0)).collect();
+            println!("{nombre}: entrada de {} bytes", entrada.len());
+            for _ in 0..7 {
+                let inicio = Instant::now();
+                let abierto = [Fuente::abrir(&entrada).unwrap()];
+                let abrir = inicio.elapsed();
+                let armado = armar(&abierto, &elegidas).unwrap();
+                let armar = inicio.elapsed() - abrir;
+                let salida = guardar(armado).unwrap();
+                let guardar = inicio.elapsed() - abrir - armar;
+                println!(
+                    "{nombre}: abrir {abrir:.0?} · armar {armar:.0?} · guardar {guardar:.0?} · {} bytes",
+                    salida.len()
+                );
+            }
+        }
+    }
 }
