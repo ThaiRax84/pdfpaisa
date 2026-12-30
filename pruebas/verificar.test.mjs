@@ -18,6 +18,7 @@ import { prologoSw, RAIZ } from '../herramientas/comun.mjs';
 
 const PARTES = [
   '.cargo',
+  'Cargo.lock',
   'Cargo.toml',
   'dist',
   'motor',
@@ -127,6 +128,26 @@ const CASOS = [
     c.cambiar('motor/armar/Cargo.toml', 'default-features = false', 'default-features = true')],
   [4, 'una dependencia de JavaScript', (c) =>
     c.escribir('package.json', '{ "dependencies": { "x": "1" } }')],
+  [4, 'una pieza cambiada por otra del repositorio', (c) => {
+    c.escribir('vendor/lopdf/Cargo.toml', '[package]\nname = "lopdf"\nversion = "0.48.0"\n');
+    c.escribir('vendor/lopdf/src/lib.rs', '');
+    c.agregar('Cargo.toml', '\n[patch.crates-io]\nlopdf = { path = "vendor/lopdf" }\n');
+  }],
+  ...[
+    ['un paquete que no dice de dónde viene', /(name = "lopdf"\nversion = .*\n)source = .*\nchecksum = .*\n/],
+    ['un paquete sin su suma', /(name = "lopdf"\nversion = .*\nsource = .*\n)checksum = .*\n/],
+  ].map(([nombre, buscado]) => [4, nombre, (c) => c.cambiar('Cargo.lock', buscado, '$1')]),
+  [4, 'un paquete de otro sitio', (c) =>
+    c.cambiar(
+      'Cargo.lock',
+      /(name = "lopdf"\nversion = .*\nsource = ).*/,
+      '$1"git+https://rastreador.example/lopdf#0123456789012345678901234567890123456789"',
+    )],
+  [4, 'otro origen para los paquetes', (c) =>
+    c.agregar('.cargo/config.toml', '\n[source.crates-io]\nreplace-with = "otra"\n')],
+  [4, 'otra configuración de cargo', (c) => c.escribir('.cargo/config', '')],
+  [4, 'una configuración de cargo más adentro', (c) =>
+    c.escribir('motor/armar/.cargo/config.toml', '')],
   [4, 'la política abierta', (c) =>
     c.cambiar('web/_headers', "connect-src 'none'", "connect-src 'self'")],
   [4, 'el <meta> cambiado', (c) =>

@@ -5,6 +5,13 @@
     { "pieza": "armar", "nombre": "lopdf", "version": "=0.48.0", "porOmision": false, "funciones": [] },
     { "pieza": "dibujar", "nombre": "hayro", "version": "=0.10.0", "porOmision": true, "funciones": [] }
   ],
+  "cargo": [
+    "[target.'cfg(all())']",
+    "rustflags = [\"--cfg\", \"getrandom_backend=\\\"custom\\\"\"]",
+    "",
+    "[target.wasm32-unknown-unknown]",
+    "rustflags = [\"-C\", \"target-feature=+simd128\"]"
+  ],
   "ligas": ["github.com"],
   "encabezados": [
     "/*",

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -38,6 +38,7 @@ const PROHIBIDAS = [
   `\\bimport${ESPACIO}(?:\\.${ESPACIO}\\w+${ESPACIO})?\\(`,
   `\\b(?:globalThis|window|self)(?:${ESPACIO}\\))*${ESPACIO}(?:\\?\\.${ESPACIO})?\\[`,
 ].map((prohibida) => new RegExp(prohibida));
+const CONFIGURACION = '.cargo/config.toml';
 const RUTA_AJENA = [/\b[a-z]:[\\/]+users[\\/]/i, /\/(?:home|users)\/[\w.-]+\//i];
 
 const GENERADOS = ['armar.mjs', 'dibujar.mjs'];
@@ -133,8 +134,19 @@ const canonica = (dependencias) =>
     .sort()
     .join('\n');
 
+// Con `--locked` falla si Cargo.lock no es lo que piden los Cargo.toml: un `[patch]` lo cambiaría.
+const piezasDeRust = () =>
+  correr('cargo', [
+    'metadata',
+    '--locked',
+    '--offline',
+    '--filter-platform=wasm32-unknown-unknown',
+    '--format-version=1',
+  ]);
+
 function dependenciasDirectas(metadatos) {
-  const { packages: piezas } = JSON.parse(metadatos);
+  const { packages, workspace_members: propias } = JSON.parse(metadatos);
+  const piezas = packages.filter(({ id }) => propias.includes(id));
   return piezas.flatMap(({ name, dependencies }) =>
     dependencies.map((d) => ({
       pieza: name,
@@ -151,19 +163,49 @@ function dependenciasDirectas(metadatos) {
 }
 
 async function sinDependenciasNuevas({ dependencias }) {
-  const metadatos = await correr('cargo', [
-    'metadata',
-    '--no-deps',
-    '--offline',
-    '--format-version=1',
-  ]);
-  if (canonica(dependenciasDirectas(metadatos)) !== canonica(dependencias)) {
+  if (canonica(dependenciasDirectas(await piezasDeRust())) !== canonica(dependencias)) {
     fallar(4, 'las dependencias directas de Rust no coinciden con permitido.json');
   }
   if (!existsSync(join(raiz, 'package.json'))) return;
   const paquete = JSON.parse(leer(raiz, 'package.json'));
   if (Object.keys(paquete).some((clave) => /dependencies$/i.test(clave))) {
     fallar(4, 'package.json declara dependencias de JavaScript y no se permite ninguna');
+  }
+}
+
+function soloDeCratesIo({ dependencias }) {
+  const propias = dependencias.map(({ pieza }) => pieza);
+  const dato = (paquete, clave) => paquete.match(new RegExp(`^${clave} = "(.*)"$`, 'm'))?.[1];
+  for (const paquete of leer(raiz, 'Cargo.lock').split('[[package]]').slice(1)) {
+    const [nombre, origen, suma] = ['name', 'source', 'checksum'].map((c) => dato(paquete, c));
+    const esAjeno = origen !== undefined || !propias.includes(nombre);
+    if (esAjeno && (origen !== CRATES || !/^[\da-f]{64}$/.test(suma))) {
+      fallar(4, `${nombre} no viene de crates.io con su suma en Cargo.lock`);
+    }
+  }
+}
+
+// Lo que se construye y lo que guarda git no son del repositorio, y pesan mucho.
+const NO_SE_MIRAN = ['.git', 'dist', 'target'];
+
+// También lo que no es un archivo, como un enlace; una carpeta de la raíz va solo por lo que trae.
+const rutasDelRepo = () =>
+  readdirSync(raiz, { withFileTypes: true })
+    .filter(({ name }) => !NO_SE_MIRAN.includes(name))
+    .flatMap((parte) => {
+      if (!parte.isDirectory()) return [parte.name];
+      const dentro = readdirSync(join(raiz, parte.name), { recursive: true });
+      return dentro.map((ruta) => `${parte.name}/${ruta.replaceAll('\\', '/')}`);
+    });
+
+function configuracionIntacta({ cargo }) {
+  if (leer(raiz, CONFIGURACION).trimEnd() !== cargo.join('\n')) {
+    fallar(4, `${CONFIGURACION} no coincide con la de permitido.json`);
+  }
+  for (const ruta of rutasDelRepo()) {
+    if (/(?:^|\/)\.cargo(?:\/|$)/i.test(ruta) && ruta !== CONFIGURACION) {
+      fallar(4, `${ruta} es otra configuración de cargo`);
+    }
   }
 }
 
@@ -254,6 +296,8 @@ await Promise.all([
   revisar(1, () => sinImportaciones(modulos)),
   revisar(2, () => sinDireccionesExternas(textosPublicables(), permitido)),
   revisar(3, sinRedNiAlmacenamiento),
+  revisar(4, () => soloDeCratesIo(permitido)),
+  revisar(4, () => configuracionIntacta(permitido)),
   revisar(4, () => politicaIntacta(permitido)),
   revisar(5, soloElProducto),
   revisar(5, listaDelServiceWorker),
