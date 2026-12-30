@@ -1010,6 +1010,7 @@ fn delata(documento: &Document, de: &Dictionary) -> bool {
 mod pruebas {
     use super::*;
     use crate::errores::NO_ES_IMAGEN;
+    use crate::jp2::pruebas as jp2;
     use crate::lectura::contiene;
 
     const EXIF: &[u8] = b"Exif\0\0GPS-SECRETO";
@@ -1689,21 +1690,20 @@ mod pruebas {
 
     #[test]
     fn el_jpeg_2000_queda_sin_datos_y_el_que_no_se_entiende_no_pasa() {
-        let firma = b"\0\0\0\x0cjP  \r\n\x87\n";
-        let imagen = b"\0\0\0\x0cjp2cdato";
-        let con_datos = [firma, XMP_DE_JP2, imagen].concat();
+        let limpia = jp2::limpio_con(b"datos");
+        let con_datos = [&limpia, XMP_DE_JP2].concat();
         let (mut d, hoja, id) = con_imagen("JPXDecode".into(), con_datos);
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
         limpio(&mut d, &[hoja]);
         let flujo = d.get_object(id).unwrap().as_stream().unwrap();
-        assert_eq!(flujo.content, [firma.as_slice(), imagen].concat());
+        assert_eq!(flujo.content, limpia);
 
         let sin_cajas = [b"\xff\x4f\xff\x51".as_slice(), XMP_DE_JP2].concat();
         let (mut d, hoja, _) = con_imagen("JPXDecode".into(), sin_cajas);
-        limpiar(&mut d, &[hoja], &Antes::default()).unwrap();
+        assert!(limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
 
-        let sin_datos = b"\xff\x4f\xff\x51imagen".to_vec();
+        let sin_datos = jp2::imagen(b"datos");
         let (mut d, hoja, id) = con_imagen("JPXDecode".into(), sin_datos.clone());
         assert!(!limpiar(&mut d, &[hoja], &Antes::default()).unwrap().dudas);
         let flujo = d.get_object(id).unwrap().as_stream().unwrap();
