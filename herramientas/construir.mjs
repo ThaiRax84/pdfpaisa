@@ -56,8 +56,8 @@ const envolver = (pieza) => {
 compilar();
 rmSync(DIST, { recursive: true, force: true });
 mkdirSync(DIST);
-for (const nombre of ['index.html', 'app.mjs', 'motor.mjs', '_headers']) {
-  cpSync(join(WEB, nombre), join(DIST, nombre));
+for (const nombre of ['index.html', 'app.mjs', 'motor.mjs', 'mesa', '_headers']) {
+  cpSync(join(WEB, nombre), join(DIST, nombre), { recursive: true });
 }
 envolver('armar');
 envolver('dibujar');
