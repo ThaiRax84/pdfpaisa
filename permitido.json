@@ -8,7 +8,7 @@
   "ligas": ["github.com"],
   "encabezados": [
     "/*",
-    "  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src blob: data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src blob: data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     "  Referrer-Policy: no-referrer",
     "  Cache-Control: public, max-age=0, must-revalidate, no-transform",
     "  X-Content-Type-Options: nosniff",

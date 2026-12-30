@@ -56,7 +56,17 @@ const envolver = (pieza) => {
 compilar();
 rmSync(DIST, { recursive: true, force: true });
 mkdirSync(DIST);
-for (const nombre of ['index.html', 'app.mjs', 'motor.mjs', 'mesa', '_headers']) {
+const PRODUCTO = [
+  'index.html',
+  'mesa.css',
+  'letra',
+  'app.mjs',
+  'motor.mjs',
+  'mesa',
+  'pantalla',
+  '_headers',
+];
+for (const nombre of PRODUCTO) {
   cpSync(join(WEB, nombre), join(DIST, nombre), { recursive: true });
 }
 envolver('armar');
