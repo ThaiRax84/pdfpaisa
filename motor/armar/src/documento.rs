@@ -17,6 +17,8 @@ pub struct Fuente {
     /// Sus hojas y las anotaciones de todas: en cada salida solo pasan las de las hojas elegidas.
     /// Se juntan una vez porque un archivo puede dividirse en miles de salidas.
     apartables: HashSet<ObjectId>,
+    /// Los flujos que no se pudo comprobar dónde acaban.
+    dudosos: HashSet<ObjectId>,
 }
 
 pub struct Eleccion {
@@ -36,11 +38,16 @@ pub struct Armado {
     pub fuera: ObjectId,
     /// Las hojas de los archivos que piden volver a dibujar sus campos.
     pub por_redibujar: HashSet<ObjectId>,
+    /// Los flujos copiados que no se pudo comprobar dónde acaban.
+    pub dudosos: HashSet<ObjectId>,
 }
 
 impl Fuente {
     pub fn abrir(bytes: &[u8]) -> Resultado<Self> {
-        Self::de_documento(cargar(bytes)?)
+        let cargado = cargar(bytes)?;
+        let mut fuente = Self::de_documento(cargado.documento)?;
+        fuente.dudosos = cargado.dudosos;
+        Ok(fuente)
     }
 
     pub fn de_documento(mut documento: Document) -> Resultado<Self> {
@@ -59,6 +66,7 @@ impl Fuente {
             documento,
             paginas,
             apartables,
+            dudosos: HashSet::new(),
         })
     }
 
@@ -308,6 +316,7 @@ pub fn armar(
     let mut capas = Capas::default();
     let mut faltan_hojas = false;
     let mut por_redibujar = HashSet::new();
+    let mut dudosos = HashSet::new();
     let mut faltan_en_el_archivo = false;
     for (archivo, lugar) in fuentes.iter_mut().enumerate() {
         let Some(fuente) = lugar else {
@@ -332,6 +341,10 @@ pub fn armar(
             let copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
             faltan_hojas |= copia.faltan_hojas();
             let flujos = copia.copiar(&suyas, raiz, &mut capas);
+            let de_dudosos = flujos
+                .iter()
+                .filter(|(origen, _)| fuente.dudosos.contains(origen));
+            dudosos.extend(de_dudosos.map(|&(_, nuevo)| nuevo));
             llevar_contenidos(fuente, &mut documento, flujos, sigue(archivo));
         }
         if !sigue(archivo) {
@@ -346,6 +359,7 @@ pub fn armar(
         faltan_en_el_archivo,
         fuera,
         por_redibujar,
+        dudosos,
     })
 }
 

@@ -559,3 +559,63 @@ fn lo_que_no_sale_a_proposito_no_da_dudas_y_los_avisos_se_reinician() {
         assert_eq!((crate::dudas(), crate::campos_sin_dibujo()), avisos);
     }
 }
+
+/// Dos hojas; la primera usa el flujo que se da y la segunda, otro que está justo después.
+fn con_primer_flujo(flujo: &str) -> String {
+    let hijas = HOJA[1].replace("[3 0 R] /Count 1", "[3 0 R 6 0 R] /Count 2");
+    let segunda = HOJA[2]
+        .replace("3 0 obj", "6 0 obj")
+        .replace("4 0 R", "7 0 R");
+    escribir(&[HOJA[0], &hijas, HOJA[2], flujo, SEGUNDO_FLUJO, &segunda])
+}
+
+const SEGUNDO_FLUJO: &str = "7 0 obj\n<< /Length 11 >>\nstream\n(SECRETO)Tj\nendstream\nendobj\n";
+
+#[test]
+fn un_flujo_sin_final_no_se_lleva_el_de_la_hoja_que_no_sale() {
+    let hasta_el_otro = "(uno)Tj\n".len() + SEGUNDO_FLUJO.find("\nendstream").unwrap();
+    let largos = [
+        "".to_string(),
+        "999".to_string(),
+        hasta_el_otro.to_string(),
+        format!("{hasta_el_otro}.0"),
+    ];
+    for (largo, sigue) in largos
+        .iter()
+        .flat_map(|largo| [(largo, "\n"), (largo, " ")])
+    {
+        let flujo = format!("4 0 obj\n<< /Length {largo} >>\nstream\n(uno)Tj{sigue}");
+        let con_indice = con_primer_flujo(&flujo);
+        let sin_indice = con_indice.replace("startxref", "startxxxx");
+        // Sin índice, un largo que llega a un final no se puede desmentir: solo se avisa.
+        let se_separan = [true, !largo.starts_with(&hasta_el_otro.to_string())];
+        for (pdf, se_separan) in [con_indice, sin_indice].iter().zip(se_separan) {
+            let dicho = todo(&exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap());
+            assert!(dicho.contains("(uno)Tj"), "{flujo}\n{dicho}");
+            assert_eq!(crate::dudas(), 1, "{flujo}");
+            assert_eq!(dicho.contains("SECRETO"), !se_separan, "{flujo}\n{dicho}");
+            exportar(pdf.as_bytes(), &[(0, 2, 0)]).unwrap();
+            assert_eq!(crate::dudas(), i32::from(!se_separan), "{flujo}");
+        }
+    }
+}
+
+#[test]
+fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
+    let dentro = "(uno)Tj % endobj\n7 0 obj << >> stream\nendstream endobj\n(dos)Tj";
+    let largo = dentro.len();
+    let casos = [
+        format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dentro}\nendstream\nendobj\n"),
+        format!(
+            "4 0 obj\n<< /Length 5 0 R >>\nstream\r\n{dentro}\r\nendstream\nendobj\n5 0 obj\n{largo}\nendobj\n"
+        ),
+    ];
+    for flujo in casos {
+        let con_indice = con_primer_flujo(&flujo);
+        for pdf in [con_indice.replace("startxref", "startxxxx"), con_indice] {
+            let dicho = todo(&exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap());
+            assert!(dicho.contains(dentro), "{dicho}");
+            assert_eq!(crate::dudas(), 0, "{flujo}");
+        }
+    }
+}
