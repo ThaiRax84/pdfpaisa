@@ -19,6 +19,7 @@ const TECLAS = {
   Tab: [9],
   Enter: [13, '\r'],
   ' ': [32, ' '],
+  ArrowLeft: [37],
   ArrowRight: [39],
   Delete: [46],
   r: [82, 'r'],
@@ -357,6 +358,31 @@ test('6. solo con el teclado: elegir, mover, girar, cortar, quitar y deshacer', 
   await tecla(pagina, 'z', CTRL);
   await quedaron(['1', '3', '2 girada', '4 foco']);
   assert.deepEqual(pagina.errores, []);
+});
+
+test('en el celular, la hoja con el foco no queda debajo de las barras', async () => {
+  const pagina = await abrir();
+  await pagina.enviar('Emulation.setDeviceMetricsOverride', {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  const medidas = Array.from({ length: 12 }, () => [612, 792]);
+  await elegirArchivos(pagina, [archivo('Doce.pdf', pdfDePaginas(medidas))], 12);
+  for (let i = 0; i < 40 && !(await pagina.evaluar(`document.activeElement.matches('.hoja')`)); i++) {
+    await tecla(pagina, 'Tab');
+  }
+  const libre = () =>
+    pagina.evaluar(`(() => {
+      const caja = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const { top, bottom } = document.activeElement.getBoundingClientRect();
+      return top >= caja('.cabecera').bottom && bottom <= caja('.herramientas').top;
+    })()`);
+  for (const flecha of [...Array(11).fill('ArrowRight'), ...Array(11).fill('ArrowLeft')]) {
+    await tecla(pagina, flecha);
+    assert.ok(await libre(), await pagina.evaluar(`document.activeElement.getAttribute('aria-label')`));
+  }
 });
 
 test('7. sin servidor la página abre y hace el caso 1', async () => {

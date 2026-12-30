@@ -357,6 +357,8 @@ dialog .par { margin-top: 20px; }
   .herramientas .b-panel { order: 2; grid-column: span 2; display: flex; background: #fff; color: var(--negro); font-size: 16px; font-weight: 700; font-stretch: 100%; flex-direction: row; gap: 7px; }
   .mesa .cabecera .b-panel:focus-visible { outline: 3px solid var(--elegido); }
   .hojas { grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); }
+  /* La cabecera y la barra van encima de la mesa: la hoja con el foco se asoma entre las dos. */
+  .hoja { scroll-margin-block: 100px 116px; }
   .tijera svg { left: 1px; width: 15px; height: 15px; }
   .pie { height: 36px; } .casilla { width: 24px; height: 24px; }
   .dicho { position: fixed; left: 16px; bottom: 122px; max-width: calc(100% - 32px); }
