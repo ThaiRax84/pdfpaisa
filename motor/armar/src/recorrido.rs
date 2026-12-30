@@ -964,6 +964,47 @@ fn revisar_la_foto(hecho: &Document, nombre: &str, clase: &str) {
 }
 
 #[test]
+fn un_recurso_que_solo_tenian_los_padres_de_la_hoja_da_dudas() {
+    let con = |[abuelo, padre, hoja]: [&str; 3], contenido: &str| {
+        let largo = contenido.len();
+        let partes = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            format!(
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 99 99] {abuelo} >>\nendobj\n"
+            ),
+            format!(
+                "3 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 {padre} >>\nendobj\n"
+            ),
+            format!("4 0 obj\n<< /Type /Page /Parent 3 0 R /Contents 5 0 R {hoja} >>\nendobj\n"),
+            format!("5 0 obj\n<< /Length {largo} >>\nstream\n{contenido}\nendstream\nendobj\n"),
+            "6 0 obj\n<< /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream\nendobj\n".into(),
+        ];
+        let pdf = escribir(&partes.each_ref().map(String::as_str)).into_bytes();
+        let hecho = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+        (crate::dudas(), todo(&hecho).contains("FOTO"))
+    };
+    let nada = "/Resources << /ProcSet [/PDF] >>";
+    let foto = "/Resources << /XObject << /Im 6 0 R >> >>";
+    let otra = "/Resources << /XObject << /Otra 6 0 R >> >>";
+    for (casos, contenido, esperado) in [
+        (["", foto, nada], "/Im Do", (1, false)),
+        ([foto, "", nada], "/Im Do", (1, false)),
+        ([foto, otra, nada], "/Im Do", (1, false)),
+        // El nodo que sirve de recursos a su hoja trae además los suyos.
+        (["", foto, "/Resources 3 0 R"], "/Im Do", (1, false)),
+        // Lo que tiene la hoja es lo que se muestra.
+        ([foto, foto, foto], "/Im Do", (0, true)),
+        // Sin recursos propios hereda los del más cercano, y de los de más arriba no usa nada.
+        ([otra, foto, ""], "/Im Do", (0, true)),
+        ([foto, "", ""], "/Im Do", (0, true)),
+        (["", foto, nada], "/Otra Do", (0, false)),
+        ([otra, foto, nada], "q Q", (0, false)),
+    ] {
+        assert_eq!(con(casos, contenido), esperado, "{casos:?} {contenido}");
+    }
+}
+
+#[test]
 fn un_recurso_que_habia_y_no_salio_da_dudas() {
     let con = |nombre: &str, formas: &str| {
         let primera = format!("/Resources << /XObject << {formas} >> >>");

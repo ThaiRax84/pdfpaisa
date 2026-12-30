@@ -92,8 +92,9 @@ pub type Nombrados = BTreeSet<(&'static [u8], Vec<u8>)>;
 pub struct Antes {
     /// Las hojas de los que piden volver a dibujar sus campos.
     pub por_redibujar: HashSet<ObjectId>,
-    /// Los recursos que tenía cada dueño: hojas, formas, tramas y letras.
-    pub recursos: HashMap<ObjectId, Rc<Nombrados>>,
+    /// Los recursos que tenía cada dueño: hojas, formas, tramas y letras. Los de una hoja llevan
+    /// además los de cada uno de sus padres, que hay visores que los juntan.
+    pub recursos: HashMap<ObjectId, Vec<Rc<Nombrados>>>,
 }
 
 /// Lo que hay que saber de un documento ya limpio.
@@ -469,7 +470,7 @@ impl Recorte {
 
     /// Si `dueno` usa un recurso que `habia` en su archivo y ya no tiene. Se mira al final, sin
     /// confiar en lo que lo copió ni en lo que lo limpió.
-    fn le_falta(&self, documento: &Document, dueno: ObjectId, habia: &Nombrados) -> bool {
+    fn le_falta(&self, documento: &Document, dueno: ObjectId, habia: &[Rc<Nombrados>]) -> bool {
         let Some(de) = documento.objects.get(&dueno).and_then(diccionario) else {
             return false;
         };
@@ -477,7 +478,8 @@ impl Recorte {
             return false;
         };
         let quedan = nombrados(documento, de);
-        let mut pedidos = habia.iter().filter(|(_, nombre)| usados.contains(nombre));
+        let habia = habia.iter().flat_map(|unos| unos.iter());
+        let mut pedidos = habia.filter(|(_, nombre)| usados.contains(nombre));
         pedidos.any(|pedido| !quedan.contains(pedido))
     }
 }

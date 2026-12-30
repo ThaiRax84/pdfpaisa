@@ -451,9 +451,9 @@ struct Copia<'a> {
     propios: HashMap<ObjectId, ObjectId>,
     pendientes: Vec<(ObjectId, Papel, ObjectId)>,
     // Los que ya se leyeron, porque muchas hojas pueden compartirlos.
-    leidos: HashMap<ObjectId, Rc<Nombrados>>,
+    leidos: HashMap<(ObjectId, Papel), Rc<Nombrados>>,
     // Los recursos que tenía cada dueño ya copiado.
-    habia: Vec<(ObjectId, Rc<Nombrados>)>,
+    habia: Vec<(ObjectId, Vec<Rc<Nombrados>>)>,
     // Las anotaciones de las hojas elegidas; las demás del archivo no salen.
     salen: HashSet<ObjectId>,
     fuera: ObjectId,
@@ -503,7 +503,7 @@ impl<'a> Copia<'a> {
         hojas: &[Hoja],
         raiz: ObjectId,
         capas: &mut Capas,
-        habia: &mut HashMap<ObjectId, Rc<Nombrados>>,
+        habia: &mut HashMap<ObjectId, Vec<Rc<Nombrados>>>,
     ) -> Vec<(ObjectId, ObjectId)> {
         for hoja in hojas {
             self.copiar_pagina(hoja, raiz);
@@ -543,12 +543,12 @@ impl<'a> Copia<'a> {
             .get_dictionary(hoja.origen)
             .cloned()
             .unwrap_or_default();
+        self.anotar_los_de_la_hoja(&pagina, hoja.nueva);
         pagina.remove(b"Parent");
         let rotacion = grados(self.origen, pagina.remove(b"Rotate"));
         let primera = self.nuevos.get(&(hoja.origen, Papel::Cualquiera));
         let repetida = primera != Some(&hoja.nueva);
         let anotaciones = repetida.then(|| pagina.remove(b"Annots")).flatten();
-        self.anotar_recursos(&pagina, hoja.nueva);
         let mut pagina = self.diccionario(&pagina);
         if let Some(lista) = anotaciones {
             pagina.set("Annots", self.anotaciones_propias(&lista, hoja.nueva));
@@ -678,15 +678,42 @@ impl<'a> Copia<'a> {
     }
 
     fn anotar_recursos(&mut self, dueno: &Dictionary, nuevo: ObjectId) {
-        let Ok(recursos) = dueno.get(b"Resources") else {
-            return;
-        };
+        let suyos = self.nombrados(dueno, None);
+        self.habia.extend(suyos.map(|suyos| (nuevo, vec![suyos])));
+    }
+
+    /// Los de una hoja y los de cada uno de sus padres.
+    fn anotar_los_de_la_hoja(&mut self, hoja: &Dictionary, nueva: ObjectId) {
+        let mut todos: Vec<Rc<Nombrados>> = self.nombrados(hoja, None).into_iter().collect();
+        let mut nodo = hoja;
+        for _ in 0..NIVELES_DEL_ARBOL {
+            let Some((id, padre)) = self.padre(nodo) else {
+                break;
+            };
+            // Lo que heredó ya está: es el mismo objeto.
+            let suyos = self.nombrados(padre, Some(id));
+            todos.extend(suyos.filter(|suyos| !todos.iter().any(|unos| Rc::ptr_eq(unos, suyos))));
+            nodo = padre;
+        }
+        self.habia.push((nueva, todos));
+    }
+
+    fn padre(&self, nodo: &Dictionary) -> Option<(ObjectId, &'a Dictionary)> {
+        let id = nodo.get(b"Parent").and_then(Object::as_reference).ok()?;
+        Some((id, self.origen.get_dictionary(id).ok()?))
+    }
+
+    /// Los recursos de `dueno`, que se leen una vez si vienen en un objeto aparte o si se dice cuál es
+    /// el suyo.
+    fn nombrados(&mut self, dueno: &Dictionary, id: Option<ObjectId>) -> Option<Rc<Nombrados>> {
+        let recursos = dueno.get(b"Resources").ok()?;
+        let aparte = recursos.as_reference().ok();
+        let cual = aparte.map(|id| (id, Papel::Recursos));
         let leer = || Rc::new(nombrados(self.origen, dueno));
-        let suyos = match recursos {
-            Object::Reference(id) => self.leidos.entry(*id).or_insert_with(leer).clone(),
-            _ => leer(),
-        };
-        self.habia.push((nuevo, suyos));
+        Some(match cual.or(id.map(|id| (id, Papel::Cualquiera))) {
+            Some(cual) => self.leidos.entry(cual).or_insert_with(leer).clone(),
+            None => leer(),
+        })
     }
 
     fn es_type3(&self, letra: &Dictionary) -> bool {
