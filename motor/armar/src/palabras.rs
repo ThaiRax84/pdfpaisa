@@ -27,6 +27,11 @@ impl<'a> Trozos<'a> {
         }
     }
 
+    /// Dónde sigue: después de un `ID`, ya pasó el `EI` de su imagen.
+    pub fn lugar(&self) -> usize {
+        self.lugar
+    }
+
     fn cortar(&mut self) -> Option<Range<usize>> {
         self.a_medias = true;
         self.lugar = self.datos.len();

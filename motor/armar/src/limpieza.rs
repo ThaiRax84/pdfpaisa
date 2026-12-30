@@ -1,6 +1,7 @@
 use crate::campos;
 use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::hoja::Agregador;
+use crate::incrustadas;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
@@ -143,6 +144,7 @@ pub fn limpiar(
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
+    let incrustadas_sin_entender = limpiar_incrustadas(documento, &recorte.lecturas);
     let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
     let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
@@ -151,6 +153,7 @@ pub fn limpiar(
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
         dudas: letras_completas
+            || incrustadas_sin_entender
             || flujos_sin_entender
             || sin_recurso
             || recorte.lecturas.iter().any(sin_leer),
@@ -792,6 +795,46 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
+/// Limpia las imágenes que van dentro de un contenido como las demás; dice si alguna no se entendió.
+fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
+    let leidos = lecturas
+        .iter()
+        .filter(|(_, nombres)| nombres.as_ref().is_some_and(incrustadas::puede_traer))
+        .map(|(&id, _)| id);
+    // Una forma puede quedarse sin que ningún contenido la nombre.
+    let sin_leer = documento.objects.iter().filter(|(id, objeto)| {
+        let forma = objeto.as_stream().ok();
+        !lecturas.contains_key(id)
+            && forma.is_some_and(|forma| se_dibuja(documento, forma))
+            && leer_nombres(documento, **id).is_none_or(|suyos| incrustadas::puede_traer(&suyos))
+    });
+    let ids: Vec<ObjectId> = leidos.chain(sin_leer.map(|(&id, _)| id)).collect();
+    let mut medidor = Medidor::default();
+    let mut sin_entender = false;
+    for id in ids {
+        let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
+            continue;
+        };
+        let limpias = completo(documento, flujo).and_then(|contenido| {
+            incrustadas::limpias(&contenido, |imagen| {
+                flujo_limpio(documento, imagen, &mut medidor, false)
+            })
+        });
+        match limpias {
+            None => sin_entender = true,
+            Some(None) => {}
+            Some(Some(contenido)) => {
+                if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
+                    flujo.set_plain_content(contenido);
+                    // Si no se deja comprimir queda como está, que también se lee.
+                    let _ = flujo.compress();
+                }
+            }
+        }
+    }
+    sin_entender
+}
+
 /// Quita los datos de las fotos y los bytes que siguen al final de cada flujo; dice si alguno no se
 /// entendió y quedó como estaba.
 fn limpiar_flujos(documento: &mut Document) -> bool {
@@ -811,7 +854,7 @@ fn limpiar_flujos(documento: &mut Document) -> bool {
         if let Some(limpio) = limpio
             && let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id)
         {
-            poner_limpio(flujo, limpio);
+            limpio.poner_en(flujo);
         }
     }
     sin_entender
@@ -827,26 +870,28 @@ fn compartidos_de_jbig2(documento: &Document) -> HashSet<ObjectId> {
     compartidos
 }
 
-struct FlujoLimpio {
-    contenido: Vec<u8>,
+pub struct FlujoLimpio {
+    pub contenido: Vec<u8>,
     filtros: Vec<Vec<u8>>,
     parametros: Object,
 }
 
-fn poner_limpio(flujo: &mut Stream, limpio: FlujoLimpio) {
-    let mut filtros: Vec<Object> = limpio.filtros.into_iter().map(Object::Name).collect();
-    let (filtro, parametros) = match (filtros.len(), limpio.parametros) {
-        (0, _) => (Object::Null, Object::Null),
-        (1, Object::Array(mut partes)) => {
-            let suyo = (!partes.is_empty()).then(|| partes.swap_remove(0));
-            (filtros.swap_remove(0), suyo.unwrap_or(Object::Null))
-        }
-        (1, parametros) => (filtros.swap_remove(0), parametros),
-        (_, parametros) => (filtros.into(), parametros),
-    };
-    flujo.dict.set("Filter", filtro);
-    flujo.dict.set("DecodeParms", parametros);
-    flujo.set_content(limpio.contenido);
+impl FlujoLimpio {
+    pub fn poner_en(self, flujo: &mut Stream) {
+        let mut filtros: Vec<Object> = self.filtros.into_iter().map(Object::Name).collect();
+        let (filtro, parametros) = match (filtros.len(), self.parametros) {
+            (0, _) => (Object::Null, Object::Null),
+            (1, Object::Array(mut partes)) => {
+                let suyo = (!partes.is_empty()).then(|| partes.swap_remove(0));
+                (filtros.swap_remove(0), suyo.unwrap_or(Object::Null))
+            }
+            (1, parametros) => (filtros.swap_remove(0), parametros),
+            (_, parametros) => (filtros.into(), parametros),
+        };
+        flujo.dict.set("Filter", filtro);
+        flujo.dict.set("DecodeParms", parametros);
+        flujo.set_content(self.contenido);
+    }
 }
 
 /// `Some(None)` si no hay nada que quitarle y `None` si no se entiende.

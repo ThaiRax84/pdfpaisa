@@ -6,6 +6,7 @@ mod documento;
 mod errores;
 mod hoja;
 mod imagenes;
+mod incrustadas;
 mod jp2;
 mod jpg;
 mod lectura;
