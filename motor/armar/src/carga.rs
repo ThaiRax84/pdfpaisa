@@ -1,5 +1,5 @@
 use crate::errores::{CON_CONTRASENA, DEMASIADO_GRANDE, NO_ES_PDF, Resultado};
-use crate::lectura::{buscar, filtros, nombre, par, recorrer, resolver};
+use crate::lectura::{buscar, contiene, filtros, nombre, par, recorrer, resolver};
 use crate::palabras::{Trozos, es_regular};
 use lopdf::xref::{Xref, XrefEntry};
 use lopdf::{
@@ -11,20 +11,30 @@ use std::ops::Range;
 const CABEZA: &[u8] = b"%PDF-1.7\n";
 // De sobra para lo que un `trailer` dice de una clave.
 const LARGO_DE_UN_VALOR: usize = 4096;
+// Donde se busca el `startxref`: después puede venir basura.
+const COLA: usize = 1024;
 
 /// Abre un PDF. lopdf deja fuera, sin avisar, lo que no encuentra donde dice el índice: si algo
 /// citado falta y sí está en los bytes, se abre de nuevo con un índice hecho aquí.
 pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
-    let primera = abrir(bytes);
-    let anterior = match &primera {
+    let mut primera = abrir(bytes);
+    let mut anterior = match &primera {
         Ok(documento) => Anterior::de(documento),
         Err(CON_CONTRASENA | DEMASIADO_GRANDE) => return primera,
         Err(_) => Anterior::default(),
     };
-    if anterior.hojas > 0 && anterior.faltan.is_empty() {
+    let con_indice = indice_en_su_lugar(bytes);
+    if anterior.hojas > 0 && anterior.faltan.is_empty() && con_indice {
         return primera;
     }
     let definiciones = definiciones(bytes);
+    if !con_indice {
+        anterior.borrados = borrados_en(bytes, &definiciones);
+        if let Ok(documento) = &mut primera {
+            let borrados = &anterior.borrados;
+            documento.objects.retain(|id, _| !borrados.contains(&id.0));
+        }
+    }
     let hay = |una: &Definicion| anterior.faltan.contains(&una.id);
     if anterior.hojas > 0 && !definiciones.iter().any(hay) {
         return primera;
@@ -138,6 +148,60 @@ fn miembros(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object>
         }
         _ => BTreeMap::new(),
     }
+}
+
+/// Si el PDF dice bien dónde está su índice. Si no, lopdf lo adivina y no sabe qué se borró.
+fn indice_en_su_lugar(bytes: &[u8]) -> bool {
+    let Some(base) = buscar(bytes, b"%PDF-") else {
+        return false;
+    };
+    let bytes = &bytes[base..];
+    let cola = &bytes[bytes.len().saturating_sub(COLA)..];
+    let anuncio = cola.windows(9).rposition(|nueve| nueve == b"startxref");
+    let lugar = anuncio.and_then(|aqui| {
+        let cifras = cola[aqui + 9..].trim_ascii_start();
+        let fin = cifras.iter().position(|byte| !byte.is_ascii_digit());
+        let cifras = std::str::from_utf8(&cifras[..fin.unwrap_or(cifras.len())]).ok()?;
+        bytes.get(cifras.parse::<usize>().ok()?..)
+    });
+    lugar.is_some_and(|indice| {
+        let indice = indice.trim_ascii_start();
+        let mut palabras = Trozos::de(&indice[..indice.len().min(LARGO_DE_UN_VALOR)]);
+        let tercera = palabras.nth(2).map(|palabra| &indice[palabra]);
+        indice.starts_with(b"xref") || tercera == Some(b"obj")
+    })
+}
+
+/// Lo que da por borrado el último índice que hay en los bytes, sin contar lo que se volvió a definir
+/// después de él.
+fn borrados_en(bytes: &[u8], definiciones: &[Definicion]) -> HashSet<u32> {
+    let mut lugar = None;
+    let mut desde = 0;
+    while let Some(aqui) = buscar(&bytes[desde..], b"xref") {
+        desde += aqui + 4;
+        if !bytes[..desde - 4].ends_with(b"start") {
+            lugar = Some(desde - 4);
+        }
+    }
+    let flujos = definiciones.iter().filter(|una| {
+        let cuerpo = &bytes[una.cuerpo.clone()];
+        contiene(&cuerpo[..cuerpo.len().min(LARGO_DE_UN_VALOR)], b"/XRef")
+    });
+    let Some(lugar) = flujos.map(|una| una.lugar).chain(lugar).max() else {
+        return HashSet::new();
+    };
+    let base = buscar(bytes, b"%PDF-");
+    let cabeza = if base.is_some() { b"" } else { CABEZA };
+    let anuncio = cabeza.len() + lugar - base.unwrap_or(0);
+    let anuncio = format!("\nstartxref\n{anuncio}\n%%EOF\n");
+    let Ok(documento) = Document::load_mem(&[cabeza, bytes, anuncio.as_bytes()].concat()) else {
+        return HashSet::new();
+    };
+    let mut borrados = Anterior::de(&documento).borrados;
+    for una in definiciones.iter().filter(|una| una.lugar > lugar) {
+        borrados.remove(&una.id.0);
+    }
+    borrados
 }
 
 /// Si el índice dice que ese objeto ya no existe: quien editó el PDF lo quitó.
@@ -601,9 +665,39 @@ pub mod pruebas {
         let lugar = format!("{:010} 00000 n", antes.find(CONTENIDO).unwrap());
         let rota = borrada.replace(&lugar, "0000000003 00000 n");
         assert_ne!(rota, borrada);
-        let documento = cargar(rota.as_bytes()).unwrap();
-        assert_eq!(contenido(&documento, 4), "(uno)Tj");
-        assert!(!documento.objects.contains_key(&(5, 0)));
+        let casos = [
+            rota,
+            borrada.replace("startxref", "startxxxx"),
+            borrada.replace("startxref\n", "startxref\n9"),
+            borrada.replace("%PDF-1.4\n", ""),
+        ];
+        for (caso, rota) in casos.iter().enumerate() {
+            let documento = cargar(rota.as_bytes()).unwrap();
+            assert_eq!(contenido(&documento, 4), "(uno)Tj", "caso {caso}");
+            assert!(!documento.objects.contains_key(&(5, 0)), "caso {caso}");
+        }
+        let vuelta = agregar(&borrada, &[NOTA], &[], "").replace("startxref", "startxxxx");
+        let hasta = vuelta.rfind("xref\n0 1").unwrap();
+        let documento = cargar(&vuelta.as_bytes()[..hasta]).unwrap();
+        assert!(documento.objects.contains_key(&(5, 0)));
+    }
+
+    #[test]
+    fn lo_borrado_en_un_indice_comprimido_tampoco_revive() {
+        let mut pdf = escribir(&[HOJA[0], HOJA[1], HOJA[2], CONTENIDO, NOTA]);
+        let lugar = pdf.len();
+        let objetos = [HOJA[0], HOJA[1], HOJA[2], CONTENIDO];
+        let lugares = objetos.map(|objeto| format!("01{:04x}00", pdf.find(objeto).unwrap()));
+        let entradas = format!("00000000{}00000001 01{lugar:04x}00>", lugares.concat());
+        pdf += &format!(
+            "6 0 obj\n<< /Type /XRef /Size 7 /W [1 2 1] /Root 1 0 R /Filter /ASCIIHexDecode /Length {} >>\nstream\n{entradas}\nendstream\nendobj\nstartxref\n{lugar}\n%%EOF\n",
+            entradas.len()
+        );
+        for pdf in [pdf.clone(), pdf.replace("startxref", "startxxxx")] {
+            let documento = cargar(pdf.as_bytes()).unwrap();
+            assert_eq!(contenido(&documento, 4), "(uno)Tj");
+            assert!(!documento.objects.contains_key(&(5, 0)), "{pdf}");
+        }
     }
 
     #[test]
