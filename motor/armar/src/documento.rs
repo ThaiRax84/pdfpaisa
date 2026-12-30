@@ -1,5 +1,8 @@
+use crate::campos;
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
+use crate::lectura::nombre;
+use crate::limpieza::CATEGORIAS;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -17,6 +20,8 @@ pub struct Fuente {
     /// Sus hojas y las anotaciones de todas: en cada salida solo pasan las de las hojas elegidas.
     /// Se juntan una vez porque un archivo puede dividirse en miles de salidas.
     apartables: HashSet<ObjectId>,
+    /// Los flujos que no se pudo comprobar dónde acaban.
+    dudosos: HashSet<ObjectId>,
 }
 
 pub struct Eleccion {
@@ -36,11 +41,16 @@ pub struct Armado {
     pub fuera: ObjectId,
     /// Las hojas de los archivos que piden volver a dibujar sus campos.
     pub por_redibujar: HashSet<ObjectId>,
+    /// Los flujos copiados que no se pudo comprobar dónde acaban.
+    pub dudosos: HashSet<ObjectId>,
 }
 
 impl Fuente {
     pub fn abrir(bytes: &[u8]) -> Resultado<Self> {
-        Self::de_documento(cargar(bytes)?)
+        let cargado = cargar(bytes)?;
+        let mut fuente = Self::de_documento(cargado.documento)?;
+        fuente.dudosos = cargado.dudosos;
+        Ok(fuente)
     }
 
     pub fn de_documento(mut documento: Document) -> Resultado<Self> {
@@ -59,6 +69,7 @@ impl Fuente {
             documento,
             paginas,
             apartables,
+            dudosos: HashSet::new(),
         })
     }
 
@@ -66,28 +77,24 @@ impl Fuente {
         self.paginas.len()
     }
 
-    pub fn tiene_formulario(&self) -> bool {
-        self.en_el_formulario(b"Fields")
-            .and_then(|campos| campos.as_array().ok())
-            .is_some_and(|campos| !campos.is_empty())
+    pub fn se_podia_llenar(&self, pagina: usize) -> bool {
+        pagina
+            .checked_sub(1)
+            .and_then(|lugar| {
+                self.documento
+                    .get_dictionary(*self.paginas.get(lugar)?)
+                    .ok()
+            })
+            .is_some_and(|hoja| campos::se_podia_llenar(&self.documento, hoja))
     }
 
     fn pide_redibujar(&self) -> bool {
-        self.en_el_formulario(b"NeedAppearances")
-            .is_some_and(|pide| matches!(pide, Object::Boolean(true)))
-    }
-
-    fn en_el_formulario(&self, clave: &[u8]) -> Option<&Object> {
-        let catalogo = self.documento.catalog().ok()?;
-        let formulario = self
-            .documento
-            .get_dict_in_dict(catalogo, b"AcroForm")
-            .ok()?;
-        let (_, valor) = self
-            .documento
-            .dereference(formulario.get(clave).ok()?)
-            .ok()?;
-        Some(valor)
+        let documento = &self.documento;
+        let pide = documento
+            .catalog()
+            .and_then(|catalogo| documento.get_dict_in_dict(catalogo, b"AcroForm"))
+            .and_then(|formulario| documento.dereference(formulario.get(b"NeedAppearances")?));
+        matches!(pide, Ok((_, Object::Boolean(true))))
     }
 }
 
@@ -308,6 +315,7 @@ pub fn armar(
     let mut capas = Capas::default();
     let mut faltan_hojas = false;
     let mut por_redibujar = HashSet::new();
+    let mut dudosos = HashSet::new();
     let mut faltan_en_el_archivo = false;
     for (archivo, lugar) in fuentes.iter_mut().enumerate() {
         let Some(fuente) = lugar else {
@@ -332,6 +340,10 @@ pub fn armar(
             let copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
             faltan_hojas |= copia.faltan_hojas();
             let flujos = copia.copiar(&suyas, raiz, &mut capas);
+            let de_dudosos = flujos
+                .iter()
+                .filter(|(origen, _)| fuente.dudosos.contains(origen));
+            dudosos.extend(de_dudosos.map(|&(_, nuevo)| nuevo));
             llevar_contenidos(fuente, &mut documento, flujos, sigue(archivo));
         }
         if !sigue(archivo) {
@@ -346,6 +358,7 @@ pub fn armar(
         faltan_en_el_archivo,
         fuera,
         por_redibujar,
+        dudosos,
     })
 }
 
@@ -424,6 +437,8 @@ struct Copia<'a> {
     nuevos: HashMap<ObjectId, ObjectId>,
     // Anotaciones de la página repetida que se está copiando: mandan sobre `nuevos`.
     propios: HashMap<ObjectId, ObjectId>,
+    // Los objetos del árbol de páginas que además son los recursos de algo.
+    recursos: HashMap<ObjectId, ObjectId>,
     pendientes: Vec<(ObjectId, ObjectId)>,
     // Las anotaciones de las hojas elegidas; las demás del archivo no salen.
     salen: HashSet<ObjectId>,
@@ -449,6 +464,7 @@ impl<'a> Copia<'a> {
             destino,
             nuevos,
             propios: HashMap::new(),
+            recursos: HashMap::new(),
             pendientes: Vec::new(),
             salen: anotaciones_de(&fuente.documento, &elegidas)
                 .into_iter()
@@ -577,7 +593,11 @@ impl<'a> Copia<'a> {
             // Un campo trae en `Kids` sus demás casillas, que pueden estar en páginas que no
             // salen. Nada más de lo que alcanza una página usa esa clave.
             Object::Dictionary(diccionario) => {
-                let mut diccionario = diccionario.clone();
+                let mut diccionario = if self.recursos.contains_key(&origen) {
+                    solo_recursos(diccionario)
+                } else {
+                    diccionario.clone()
+                };
                 diccionario.remove(b"Kids");
                 Some(self.diccionario(&diccionario).into())
             }
@@ -591,6 +611,13 @@ impl<'a> Copia<'a> {
         match objeto {
             Object::Reference(id) => Object::Reference(self.referencia(*id)),
             Object::Array(lista) => Object::Array(lista.iter().map(|x| self.traducir(x)).collect()),
+            // Aparte, porque a una letra Type3 se le quitan los glifos que nadie escribe.
+            Object::Dictionary(letra)
+                if nombre(self.origen, letra, b"Subtype") == Some(b"Type3") =>
+            {
+                let letra = self.diccionario(letra);
+                self.destino.add_object(letra).into()
+            }
             Object::Dictionary(diccionario) => Object::Dictionary(self.diccionario(diccionario)),
             Object::Stream(flujo) => self.flujo(flujo, flujo.content.clone()),
             Object::String(bytes, formato) => cadena(bytes, *formato),
@@ -608,8 +635,29 @@ impl<'a> Copia<'a> {
     fn diccionario(&mut self, origen: &Dictionary) -> Dictionary {
         origen
             .iter()
-            .map(|(clave, valor)| (clave.clone(), self.traducir(valor)))
+            .map(|(clave, valor)| (clave.clone(), self.valor(clave, valor)))
             .collect()
+    }
+
+    // Lo que hace falta para dibujar no puede llevar al árbol de páginas, aunque la hoja salga: ahí
+    // se limpia como hoja. De unos recursos se copia aparte lo suyo; de lo demás se avisa.
+    fn valor(&mut self, clave: &[u8], valor: &Object) -> Object {
+        let en_el_arbol = match self.origen.dereference(valor) {
+            Ok((id, objeto)) if es_del_arbol(objeto) => id,
+            _ => None,
+        };
+        match en_el_arbol {
+            Some(id) if clave == b"Resources" => {
+                let nuevo = *self.recursos.entry(id).or_insert_with(|| {
+                    let nuevo = self.destino.new_object_id();
+                    self.pendientes.push((id, nuevo));
+                    nuevo
+                });
+                nuevo.into()
+            }
+            Some(_) if CATEGORIAS.contains(&clave) => self.fuera.into(),
+            _ => self.traducir(valor),
+        }
     }
 
     fn copiar_capas(&mut self, capas: &mut Capas) {
@@ -673,6 +721,14 @@ fn anotaciones_de(documento: &Document, paginas: &[ObjectId]) -> Vec<ObjectId> {
         .filter_map(|(_, lista)| lista.as_array().ok())
         .flatten()
         .filter_map(|x| x.as_reference().ok())
+        .collect()
+}
+
+fn solo_recursos(de: &Dictionary) -> Dictionary {
+    let es_suya = |clave: &[u8]| clave == b"ProcSet" || CATEGORIAS.contains(&clave);
+    de.iter()
+        .filter(|(clave, _)| es_suya(clave))
+        .map(|(clave, valor)| (clave.clone(), valor.clone()))
         .collect()
 }
 
@@ -1025,20 +1081,6 @@ pub mod pruebas {
         assert!(!de(2).has(b"Dest"));
         assert!(!accion(3).has(b"D"));
         assert_eq!(destino(&abierto.documento, ligas[4]), paginas[1]);
-    }
-
-    #[test]
-    fn avisa_si_hay_formulario_con_campos() {
-        let con_campos = |campos: Vec<Object>| {
-            let (mut documento, _) = base(1);
-            let catalogo = catalogo_de(&documento);
-            let formulario = dictionary! { "Fields" => campos };
-            poner(&mut documento, catalogo, "AcroForm", formulario);
-            fuente(documento).tiene_formulario()
-        };
-        assert!(con_campos(vec![(90, 0).into()]));
-        assert!(!con_campos(vec![]));
-        assert!(!fuente(base(1).0).tiene_formulario());
     }
 
     #[test]

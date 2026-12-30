@@ -1,21 +1,13 @@
 use crate::lectura::{completo, heredado, lista, nombre, resolver};
+use crate::tablas::{CIFRAS, CON_ACENTO};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, Stream, decode_text_string};
 use std::slice;
 
+const SOLO_SE_LEE: i64 = 1;
 const CONTRASENA: i64 = 1 << 13;
 const DE_APRETAR: i64 = 1 << 16;
 const DESPLEGABLE: i64 = 1 << 17;
-const CIFRAS: &str = "zero one two three four five six seven eight nine";
-// Cómo nombra una fuente las letras de `À` a `ÿ`, en el orden de Unicode.
-const CON_ACENTO: &str = "Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla \
-    Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis \
-    Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply \
-    Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls \
-    agrave aacute acircumflex atilde adieresis aring ae ccedilla \
-    egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis \
-    eth ntilde ograve oacute ocircumflex otilde odieresis divide \
-    oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis";
 
 /// La letra de cada código de una fuente; `None` si no se sabe cuál es.
 type Codigos = [Option<char>; 256];
@@ -51,6 +43,19 @@ pub fn se_pierde(
     };
     !operations.iter().any(escribe)
         || (por_redibujar && dice_otra_cosa(documento, campo, &valores, dibujo, &operations))
+}
+
+/// Si se le podía poner algo a un campo: un texto, una opción, una marca o una firma que no tenía.
+pub fn se_llena(documento: &Document, campo: &Dictionary) -> bool {
+    let banderas = banderas(documento, campo);
+    let clase = suyo(documento, campo, b"FT").and_then(|clase| clase.as_name().ok());
+    banderas & SOLO_SE_LEE == 0
+        && match clase {
+            Some(b"Tx" | b"Ch") => true,
+            Some(b"Btn") => banderas & DE_APRETAR == 0,
+            Some(b"Sig") => suyo(documento, campo, b"V").is_none_or(Object::is_null),
+            _ => false,
+        }
 }
 
 fn suyo<'a>(documento: &'a Document, campo: &'a Dictionary, clave: &[u8]) -> Option<&'a Object> {
@@ -104,7 +109,7 @@ fn es_de_otra(documento: &Document, campo: &Dictionary, valor: &[u8]) -> bool {
     })
 }
 
-fn textos(operacion: &Operation) -> impl Iterator<Item = &[u8]> {
+pub fn textos(operacion: &Operation) -> impl Iterator<Item = &[u8]> {
     operacion
         .operands
         .iter()

@@ -5,7 +5,7 @@ use lopdf::xref::{Xref, XrefEntry};
 use lopdf::{
     DEFAULT_MAX_DECOMPRESSED_SIZE, DecompressError, Document, Error, Object, ObjectId, ObjectStream,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hint::black_box;
 use std::ops::Range;
 
@@ -21,13 +21,19 @@ const VECES_LO_QUE_PESA: usize = 150;
 // Para que muchos archivos chicos no pidan cada uno lo suyo.
 const PEDIDO_MINIMO: usize = 4 << 20;
 
+pub struct Cargado {
+    pub documento: Document,
+    /// Los flujos que no se pudo comprobar dónde acaban.
+    pub dudosos: HashSet<ObjectId>,
+}
+
 /// Abre un PDF. lopdf deja fuera, sin avisar, lo que no encuentra donde dice el índice: si algo
 /// citado falta y sí está en los bytes, se abre de nuevo con un índice hecho aquí.
-pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
+pub fn cargar(bytes: &[u8]) -> Resultado<Cargado> {
     apartar(bytes);
     let mut primera = abrir(bytes);
     let mut anterior = match &primera {
-        Ok(documento) => Anterior::de(documento),
+        Ok(cargado) => Anterior::de(&cargado.documento),
         Err(CON_CONTRASENA | DEMASIADO_GRANDE) => return primera,
         Err(_) => Anterior::default(),
     };
@@ -38,21 +44,25 @@ pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
     let definiciones = definiciones(bytes);
     if !con_indice {
         anterior.borrados = borrados_en(bytes, &definiciones);
-        if let Ok(documento) = &mut primera {
+        if let Ok(cargado) = &mut primera {
             let borrados = &anterior.borrados;
-            documento.objects.retain(|id, _| !borrados.contains(&id.0));
+            let objetos = &mut cargado.documento.objects;
+            objetos.retain(|id, _| !borrados.contains(&id.0));
         }
     }
     let hay = |una: &Definicion| anterior.faltan.contains(&una.id);
-    if anterior.hojas > 0 && !definiciones.iter().any(hay) {
-        return primera;
-    }
-    // Se suelta antes de armar la copia: un escaneo grande no cabría tantas veces en la memoria.
-    drop(primera);
-    reconstruir(bytes, &anterior, definiciones).map_or_else(|| abrir(bytes), Ok)
+    let mut cargado = if anterior.hojas > 0 && !definiciones.iter().any(hay) {
+        primera?
+    } else {
+        // Se suelta antes de armar la copia: un escaneo grande no cabría tantas veces en la memoria.
+        drop(primera);
+        reconstruir(bytes, &anterior, definiciones).map_or_else(|| abrir(bytes), Ok)?
+    };
+    cargado.dudosos.extend(con_un_perdido(&cargado.documento));
+    Ok(cargado)
 }
 
-fn abrir(bytes: &[u8]) -> Resultado<Document> {
+fn abrir(bytes: &[u8]) -> Resultado<Cargado> {
     let mut documento = Document::load_mem(bytes).map_err(clasificar)?;
     // lopdf carga sin descifrar el que pide contraseña y le deja puesto el /Encrypt.
     if documento.trailer.has(b"Encrypt") {
@@ -60,14 +70,11 @@ fn abrir(bytes: &[u8]) -> Resultado<Document> {
     }
     // Las posiciones del índice cuentan desde la cabecera, que puede venir después de basura.
     let bytes = &bytes[buscar(bytes, b"%PDF-").unwrap_or(0)..];
-    if documento.was_encrypted() {
-        if mal_descifrado(&documento, bytes) {
-            return Err(CON_CONTRASENA);
-        }
-    } else {
-        completar_flujos(&mut documento, bytes);
+    if documento.was_encrypted() && mal_descifrado(&documento, bytes) {
+        return Err(CON_CONTRASENA);
     }
-    Ok(documento)
+    let dudosos = revisar_flujos(&mut documento, bytes);
+    Ok(Cargado { documento, dudosos })
 }
 
 fn clasificar(error: Error) -> i32 {
@@ -117,31 +124,188 @@ fn sin_largo(documento: &Document, objeto: &Object) -> bool {
     })
 }
 
-/// El contenido de un flujo sin su largo es lo que hay hasta `endstream`.
-fn completar_flujos(documento: &mut Document, bytes: &[u8]) {
-    let vacios: BTreeMap<usize, ObjectId> = documento
-        .objects
+/// Un flujo como está escrito: dónde empieza su contenido y qué largo dice tener.
+struct Escrito {
+    inicio: usize,
+    largo: Option<usize>,
+}
+
+impl Escrito {
+    /// `cuerpo` va de lo que sigue a `obj` a donde acaba la palabra `stream`.
+    fn tras(
+        bytes: &[u8],
+        cuerpo: Range<usize>,
+        numero: impl Fn(ObjectId) -> Option<usize>,
+    ) -> Self {
+        Self {
+            inicio: tras_renglon(bytes, cuerpo.end),
+            largo: largo_dicho(&bytes[cuerpo], numero),
+        }
+    }
+
+    /// Dónde acaba según su largo, si ahí está su final.
+    fn fin_dicho(&self, bytes: &[u8]) -> Option<usize> {
+        let fin = self.inicio.checked_add(self.largo?)?;
+        let sigue = bytes.get(tras_renglon(bytes, fin)..)?;
+        sigue.starts_with(b"endstream").then_some(fin)
+    }
+
+    /// Dónde acaba sin contar con su largo: en lo primero que lo cierre o que empiece otro objeto. Es
+    /// seguro si lo que encontró es su propio final.
+    fn fin_a_la_vista(&self, bytes: &[u8]) -> (usize, bool) {
+        let inicio = self.inicio;
+        let mut desde = inicio;
+        let mut fin_del_objeto = None;
+        let posible = |a, b| ((a == b'e') & (b == b'n')) | ((a == b'o') & (b == b'b'));
+        while let Some(aqui) = par(bytes, desde, posible) {
+            let resto = &bytes[aqui..];
+            desde = aqui + 1;
+            if resto.starts_with(b"endstream") {
+                // Tras un `endobj` puede ser que ese estuviera dentro del contenido.
+                let suyo = (antes_del_renglon(&bytes[..aqui], inicio), true);
+                return fin_del_objeto.map_or(suyo, |fin| (fin, false));
+            }
+            if resto.starts_with(b"endobj") && fin_del_objeto.is_none() {
+                fin_del_objeto = Some(antes_del_renglon(&bytes[..aqui], inicio));
+            }
+            if resto.starts_with(b"obj")
+                && let Some((_, antes)) = identidad(&bytes[inicio..aqui])
+            {
+                let del_otro = (inicio + antes.trim_ascii_end().len(), false);
+                return fin_del_objeto.map_or(del_otro, |fin| (fin, true));
+            }
+        }
+        (
+            fin_del_objeto.unwrap_or(bytes.len()),
+            fin_del_objeto.is_some(),
+        )
+    }
+}
+
+/// El `/Length` de un diccionario; `numero` da el que está escrito aparte.
+fn largo_dicho(diccionario: &[u8], numero: impl Fn(ObjectId) -> Option<usize>) -> Option<usize> {
+    let mut abiertos = 0_usize;
+    let mut en_el_largo = false;
+    let mut dicho = Vec::new();
+    for trozo in Trozos::de(diccionario) {
+        let escrito = &diccionario[trozo];
+        match escrito {
+            b"<<" => abiertos += 1,
+            b">>" => abiertos = abiertos.saturating_sub(1),
+            b"/Length" if abiertos == 1 => dicho.clear(),
+            _ if en_el_largo && es_regular(escrito[0]) => {
+                dicho.push(escrito);
+                continue;
+            }
+            _ => {}
+        }
+        en_el_largo = abiertos == 1 && escrito == b"/Length";
+    }
+    match dicho.as_slice() {
+        [id, generacion, b"R", ..] => numero((
+            natural(id)?.try_into().ok()?,
+            natural(generacion)?.try_into().ok()?,
+        )),
+        dicho => natural(dicho.first()?),
+    }
+}
+
+/// Lo que sigue al fin de renglón que hay en `desde`; si no hay, el mismo lugar.
+fn tras_renglon(bytes: &[u8], desde: usize) -> usize {
+    let resto = bytes.get(desde..).unwrap_or_default();
+    let espacios = resto
         .iter()
-        .filter(|(_, objeto)| sin_largo(documento, objeto))
-        .filter_map(|(&id, objeto)| Some((objeto.as_stream().ok()?.start_position?, id)))
-        .collect();
-    let mut hasta = bytes.len();
-    for (&inicio, &id) in vacios.iter().rev() {
-        let Some(resto) = bytes.get(inicio..hasta) else {
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'));
+    let espacios = espacios.count();
+    match &resto[espacios..] {
+        [b'\r', b'\n', ..] => desde + espacios + 2,
+        [b'\r' | b'\n', ..] => desde + espacios + 1,
+        _ => desde,
+    }
+}
+
+/// Dónde acaba `datos` sin su último fin de renglón, sin pasar de `inicio`.
+fn antes_del_renglon(datos: &[u8], inicio: usize) -> usize {
+    let datos = datos.strip_suffix(b"\n").unwrap_or(datos);
+    let datos = datos.strip_suffix(b"\r").unwrap_or(datos);
+    datos.len().max(inicio)
+}
+
+/// Deja en cada flujo solo lo que hay hasta su final. lopdf cree el largo que dice cada uno aunque
+/// pase por encima de otro objeto, y lo deja vacío si no lo sabe. Devuelve los que no se pudo
+/// comprobar dónde acaban.
+fn revisar_flujos(documento: &mut Document, bytes: &[u8]) -> HashSet<ObjectId> {
+    let lugares = lugares_del_indice(&documento.reference_table);
+    let mut dudosos = HashSet::new();
+    // Al revés, para que de un objeto que traen varios flujos quede el último.
+    for &lugar in lugares.iter().rev() {
+        let Some((id, escrito)) = flujo_en(documento, bytes, lugar) else {
             continue;
         };
-        hasta = inicio;
-        let fin = buscar(resto, b"endstream").or_else(|| buscar(resto, b"endobj"));
-        let contenido = &resto[..fin.unwrap_or(resto.len())];
-        let contenido = contenido.strip_suffix(b"\n").unwrap_or(contenido);
-        let contenido = contenido.strip_suffix(b"\r").unwrap_or(contenido);
-        if let Ok(Object::Stream(flujo)) = documento.get_object_mut(id) {
+        let inicio = escrito.inicio;
+        let sin_pasar_por_otro = |fin: &usize| {
+            let mut dentro = lugares.range(inicio..*fin);
+            !dentro.any(|&otro| objeto_en(bytes, otro).is_some())
+        };
+        let dicho = escrito.fin_dicho(bytes).filter(sin_pasar_por_otro);
+        // Lo ya descifrado no se puede cortar: sus bytes no son los del archivo.
+        if documento.was_encrypted() {
+            dudosos.extend(dicho.is_none().then_some(id));
+            continue;
+        }
+        let indice = Some(documento.xref_start).filter(|&indice| indice > inicio);
+        let a_la_vista = || escrito.fin_a_la_vista(&bytes[..indice.unwrap_or(bytes.len())]);
+        let (fin, seguro) = dicho.map_or_else(a_la_vista, |fin| (fin, true));
+        dudosos.extend((!seguro).then_some(id));
+        poner_contenido(documento, id, &bytes[inicio..fin]);
+    }
+    dudosos
+}
+
+/// Dónde dice el índice que empieza cada objeto.
+fn lugares_del_indice(indice: &Xref) -> BTreeSet<usize> {
+    let entradas = indice.entries.values();
+    entradas
+        .filter_map(|entrada| match entrada {
+            XrefEntry::Normal { offset, .. } => Some(*offset as usize),
+            _ => None,
+        })
+        .collect()
+}
+
+/// El flujo que lopdf cargó de ese lugar, como está escrito.
+fn flujo_en(documento: &Document, bytes: &[u8], lugar: usize) -> Option<(ObjectId, Escrito)> {
+    let (id, desde) = objeto_en(bytes, lugar)?;
+    documento.get_object(id).ok()?.as_stream().ok()?;
+    let resto = &bytes[desde..];
+    let mut trozos = Trozos::de(resto);
+    let palabra = trozos.find(|trozo| matches!(&resto[trozo.clone()], b"stream" | b"endobj"))?;
+    let numero = |id| usize::try_from(documento.get_object(id).ok()?.as_i64().ok()?).ok();
+    (resto[palabra.clone()] == *b"stream")
+        .then(|| (id, Escrito::tras(bytes, desde..desde + palabra.end, numero)))
+}
+
+/// El objeto que empieza en `lugar` y dónde sigue lo que trae.
+fn objeto_en(bytes: &[u8], lugar: usize) -> Option<(ObjectId, usize)> {
+    let resto = bytes.get(lugar..)?;
+    let mut trozos = Trozos::de(resto);
+    let numero = natural(&resto[trozos.next()?])?.try_into().ok()?;
+    let generacion = natural(&resto[trozos.next()?])?.try_into().ok()?;
+    let palabra = trozos.next()?;
+    (resto[palabra.clone()] == *b"obj").then_some(((numero, generacion), lugar + palabra.end))
+}
+
+/// Cambia el contenido que cargó lopdf si no es ese, y agrega los objetos que traía y no se vieron.
+fn poner_contenido(documento: &mut Document, id: ObjectId, contenido: &[u8]) {
+    match documento.get_object_mut(id) {
+        Ok(Object::Stream(flujo)) if flujo.content.len() != contenido.len() => {
             flujo.set_content(contenido.to_vec());
         }
-        for (miembro, objeto) in miembros(documento, id) {
-            if !borrado(&documento.reference_table, miembro) {
-                documento.objects.entry(miembro).or_insert(objeto);
-            }
+        _ => return,
+    }
+    for (miembro, objeto) in miembros(documento, id) {
+        if !borrado(&documento.reference_table, miembro) {
+            documento.objects.entry(miembro).or_insert(objeto);
         }
     }
 }
@@ -305,19 +469,27 @@ struct Definicion {
 }
 
 fn definiciones(bytes: &[u8]) -> Vec<Definicion> {
+    let numeros = numeros_sueltos(bytes);
     let mut definiciones: Vec<Definicion> = Vec::new();
     let mut desde = 0;
+    let mut fin_del_flujo = 0;
     let objeto_o_flujo = |a, b| ((a == b'o') & (b == b'b')) | ((a == b's') & (b == b't'));
     while let Some(aqui) = par(bytes, desde, objeto_o_flujo) {
         let resto = &bytes[aqui..];
         desde = aqui + 1;
         if resto.starts_with(b"stream") && bytes[..aqui].trim_ascii_end().ends_with(b">>") {
             // Adentro puede haber otro PDF, con sus propios objetos.
-            desde = aqui + buscar(resto, b"endstream").unwrap_or(1);
+            let cuerpo = definiciones.last().map_or(aqui, |una| una.cuerpo.start);
+            let numero = |id| numeros.get(&id).copied();
+            let escrito = Escrito::tras(bytes, cuerpo.max(fin_del_flujo)..aqui + 6, numero);
+            let dicho = escrito.fin_dicho(bytes);
+            fin_del_flujo = dicho.unwrap_or_else(|| escrito.fin_a_la_vista(bytes).0);
+            desde = fin_del_flujo;
         } else if resto.starts_with(b"obj")
             && !resto.get(3).is_some_and(u8::is_ascii_alphanumeric)
-            && let Some((id, lugar)) = encabezado(&bytes[..aqui])
+            && let Some((id, margen)) = encabezado(&bytes[fin_del_flujo..aqui])
         {
+            let lugar = fin_del_flujo + margen;
             if let Some(anterior) = definiciones.last_mut() {
                 anterior.cuerpo.end = lugar;
             }
@@ -331,20 +503,37 @@ fn definiciones(bytes: &[u8]) -> Vec<Definicion> {
     definiciones
 }
 
+/// Los objetos que son solo un número: ahí puede estar el largo de un flujo.
+fn numeros_sueltos(bytes: &[u8]) -> HashMap<ObjectId, usize> {
+    lugares_de_objeto(bytes)
+        .filter_map(|aqui| {
+            let numero = natural(bytes[aqui + 3..].trim_ascii_start())?;
+            let (id, _) = encabezado(&bytes[..aqui])?;
+            Some((id, numero))
+        })
+        .collect()
+}
+
 /// El número y la generación con los que acaba `antes`, y dónde empiezan. Solo valen al principio
-/// de un renglón o después de otro objeto: en medio de un texto no definen nada.
+/// de un renglón o después de otro objeto o flujo: en medio de un texto no definen nada.
 fn encabezado(antes: &[u8]) -> Option<(ObjectId, usize)> {
-    let (generacion, resto) = numero_al_final(antes.trim_ascii_end())?;
-    let sin_espacio = resto.trim_ascii_end();
-    let (numero, resto) = numero_al_final(sin_espacio)?;
+    let (id, resto) = identidad(antes)?;
     let margen = resto.trim_ascii_end();
     let en_su_lugar = margen.is_empty()
         || margen.ends_with(b"endobj")
         || resto[margen.len()..]
             .iter()
             .any(|byte| matches!(byte, b'\n' | b'\r'));
-    (sin_espacio.len() < antes.len() && en_su_lugar && numero > 0)
-        .then(|| Some(((numero, u16::try_from(generacion).ok()?), resto.len())))?
+    en_su_lugar.then_some((id, resto.len()))
+}
+
+/// El número y la generación con los que acaba `antes`, y lo que hay antes de ellos.
+fn identidad(antes: &[u8]) -> Option<(ObjectId, &[u8])> {
+    let (generacion, resto) = numero_al_final(antes.trim_ascii_end())?;
+    let sin_espacio = resto.trim_ascii_end();
+    let (numero, antes) = numero_al_final(sin_espacio)?;
+    (sin_espacio.len() < resto.len() && numero > 0)
+        .then_some(((numero, generacion.try_into().ok()?), antes))
 }
 
 fn numero_al_final(datos: &[u8]) -> Option<(u32, &[u8])> {
@@ -365,7 +554,7 @@ fn reconstruir(
     bytes: &[u8],
     anterior: &Anterior,
     definiciones: Vec<Definicion>,
-) -> Option<Document> {
+) -> Option<Cargado> {
     let ultimas: BTreeMap<u32, Definicion> = definiciones
         .into_iter()
         .filter(|una| !anterior.borrados.contains(&una.id.0))
@@ -382,7 +571,8 @@ fn reconstruir(
     let indice = indice(&copia, anterior, &ultimas, raiz);
     let largo = copia.len();
     copia.extend_from_slice(&indice);
-    let mut documento = abrir(&copia).ok()?;
+    let mut cargado = abrir(&copia).ok()?;
+    let documento = &cargado.documento;
 
     // Sin el `trailer` que lo decía, un cifrado se leería como basura.
     let quedo_cifrado = |objeto: &Object| {
@@ -390,18 +580,17 @@ fn reconstruir(
             .as_dict()
             .ok()
             .filter(|de| de.has(b"O") && de.has(b"U"));
-        cifrado.is_some_and(|de| nombre(&documento, de, b"Filter") == Some(b"Standard"))
+        cifrado.is_some_and(|de| nombre(documento, de, b"Filter") == Some(b"Standard"))
     };
     if !documento.was_encrypted() && documento.objects.values().any(quedo_cifrado) {
         return None;
     }
 
-    let cargados = |documento: &Document, id: &ObjectId| documento.objects.contains_key(id);
     let sin_cargar: Vec<&Definicion> = ultimas
         .values()
-        .filter(|una| !cargados(&documento, &una.id))
+        .filter(|una| !documento.objects.contains_key(&una.id))
         .collect();
-    let faltan_aun = faltan(&documento);
+    let faltan_aun = faltan(documento);
     if sin_cargar.iter().any(|una| faltan_aun.contains(&una.id)) {
         // Están donde dice el índice nuevo: lo que lopdf no entiende es cómo están escritos.
         for una in sin_cargar {
@@ -409,11 +598,12 @@ fn reconstruir(
             enmendar(&mut copia[..largo][cuerpo]);
         }
         if let Ok(enmendado) = abrir(&copia) {
-            documento = enmendado;
+            cargado = enmendado;
         }
     }
 
-    poner_los_mas_nuevos(&mut documento, anterior, &ultimas);
+    let documento = &mut cargado.documento;
+    poner_los_mas_nuevos(documento, anterior, &ultimas);
     let mut catalogos: Vec<ObjectId> = documento
         .objects
         .iter()
@@ -425,10 +615,44 @@ fn reconstruir(
         documento.trailer.set("Root", raiz);
         let hojas = documento.page_iter().count();
         if hojas > 0 {
-            return (hojas >= anterior.hojas).then_some(documento);
+            return (hojas >= anterior.hojas).then_some(cargado);
         }
     }
     None
+}
+
+/// Los flujos que traen dentro un objeto que se cita y no está: sin un índice que diga dónde empieza
+/// cada uno, el largo de ese flujo pudo pasarle por encima.
+fn con_un_perdido(documento: &Document) -> Vec<ObjectId> {
+    let perdidos = faltan(documento);
+    if perdidos.is_empty() {
+        return Vec::new();
+    }
+    let trae = |contenido: &[u8]| {
+        lugares_de_objeto(contenido)
+            .filter_map(|aqui| identidad(&contenido[..aqui]))
+            .any(|(id, _)| perdidos.contains(&id))
+    };
+    let flujos = documento.objects.iter();
+    flujos
+        .filter(|(_, objeto)| objeto.as_stream().is_ok_and(|flujo| trae(&flujo.content)))
+        .map(|(&id, _)| id)
+        .collect()
+}
+
+/// Dónde está cada `obj` que no es parte de otra palabra.
+fn lugares_de_objeto(bytes: &[u8]) -> impl Iterator<Item = usize> {
+    let mut desde = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let aqui = par(bytes, desde, |a, b| (a == b'o') & (b == b'b'))?;
+            desde = aqui + 1;
+            let sigue = bytes[aqui..].strip_prefix(b"obj");
+            if sigue.is_some_and(|sigue| !sigue.first().is_some_and(u8::is_ascii_alphanumeric)) {
+                return Some(aqui);
+            }
+        }
+    })
 }
 
 /// El índice y el `trailer` que van al final de la copia.
@@ -598,6 +822,10 @@ pub mod pruebas {
         agregar("%PDF-1.4\n", objetos, &[], "")
     }
 
+    fn documento(bytes: &[u8]) -> Document {
+        cargar(bytes).unwrap().documento
+    }
+
     fn contenido(documento: &Document, numero: u32) -> String {
         let flujo = documento.get_object((numero, 0)).unwrap().as_stream();
         let leido = completo(documento, flujo.unwrap()).unwrap();
@@ -619,7 +847,7 @@ pub mod pruebas {
             let flujo = format!("4 0 obj\n{flujo}");
             let pdf = escribir(&[HOJA[0], HOJA[1], HOJA[2], &flujo, NOTA]);
             for basura in ["", "basura\n"] {
-                let documento = cargar(format!("{basura}{pdf}").as_bytes()).unwrap();
+                let documento = documento(format!("{basura}{pdf}").as_bytes());
                 assert_eq!(contenido(&documento, 4), esperado, "{flujo}");
             }
         }
@@ -644,7 +872,7 @@ pub mod pruebas {
             escribir(&[HOJA[0], HOJA[1], HOJA[2], &letra, NOTA]),
         ];
         for (caso, pdf) in casos.iter().enumerate() {
-            let documento = cargar(pdf.as_bytes()).unwrap();
+            let documento = documento(pdf.as_bytes());
             assert_eq!(documento.page_iter().count(), 1, "caso {caso}");
             assert_eq!(contenido(&documento, 4), "(uno)Tj", "caso {caso}");
         }
@@ -661,7 +889,7 @@ pub mod pruebas {
             HOJA[0], HOJA[1], HOJA[2], &viejo, CONTENIDO, falsas[0], falsas[1],
         ];
         let pdf = escribir(&objetos);
-        let documento = cargar(pdf.split("xref\n").next().unwrap().as_bytes()).unwrap();
+        let documento = documento(pdf.split("xref\n").next().unwrap().as_bytes());
         assert_eq!(contenido(&documento, 4), "(uno)Tj");
     }
 
@@ -678,7 +906,7 @@ pub mod pruebas {
         let sin_largo = flujo.replace("/Length", "/Largo");
         for flujo in [flujo, sin_largo] {
             let pdf = escribir(&[HOJA[2], CONTENIDO, &flujo]);
-            let documento = cargar(pdf.split("xref\n").next().unwrap().as_bytes()).unwrap();
+            let documento = documento(pdf.split("xref\n").next().unwrap().as_bytes());
             assert_eq!(documento.page_iter().count(), 1);
             assert_eq!(contenido(&documento, 4), "(uno)Tj");
         }
@@ -688,7 +916,7 @@ pub mod pruebas {
     fn lo_borrado_no_revive_al_rehacer_el_indice() {
         let antes = escribir(&[HOJA[0], HOJA[1], HOJA[2], CONTENIDO, NOTA]);
         let borrada = agregar(&antes, &[], &[5], "");
-        let intacta = cargar(borrada.as_bytes()).unwrap();
+        let intacta = documento(borrada.as_bytes());
         assert!(!intacta.objects.contains_key(&(5, 0)));
 
         let lugar = format!("{:010} 00000 n", antes.find(CONTENIDO).unwrap());
@@ -702,13 +930,13 @@ pub mod pruebas {
             borrada.replace("%PDF-1.4\n", "") + "%PDF-1.4\n",
         ];
         for (caso, rota) in casos.iter().enumerate() {
-            let documento = cargar(rota.as_bytes()).unwrap();
+            let documento = documento(rota.as_bytes());
             assert_eq!(contenido(&documento, 4), "(uno)Tj", "caso {caso}");
             assert!(!documento.objects.contains_key(&(5, 0)), "caso {caso}");
         }
         let vuelta = agregar(&borrada, &[NOTA], &[], "").replace("startxref", "startxxxx");
         let hasta = vuelta.rfind("xref\n0 1").unwrap();
-        let documento = cargar(&vuelta.as_bytes()[..hasta]).unwrap();
+        let documento = documento(&vuelta.as_bytes()[..hasta]);
         assert!(documento.objects.contains_key(&(5, 0)));
     }
 
@@ -724,7 +952,7 @@ pub mod pruebas {
             entradas.len()
         );
         for pdf in [pdf.clone(), pdf.replace("startxref", "startxxxx")] {
-            let documento = cargar(pdf.as_bytes()).unwrap();
+            let documento = documento(pdf.as_bytes());
             assert_eq!(contenido(&documento, 4), "(uno)Tj");
             assert!(!documento.objects.contains_key(&(5, 0)), "{pdf}");
         }
@@ -781,7 +1009,7 @@ pub mod pruebas {
     #[test]
     fn un_cifrado_que_abre_sin_contrasena_tambien_se_rehace() {
         let bueno = bytes(&mut cifrado(""));
-        let esperado = cargar(&bueno).unwrap();
+        let esperado = documento(&bueno);
         let contenidos = |documento: &Document| -> Vec<Vec<u8>> {
             let flujos = documento.objects.values();
             let flujos = flujos.filter_map(|objeto| objeto.as_stream().ok());
@@ -793,7 +1021,7 @@ pub mod pruebas {
         let renglon = bueno.iter().position(|&byte| byte == b'\n').unwrap() + 1;
         let (cabeza, cuerpo) = bueno.split_at(renglon);
         let corrido = [cabeza, b"% una linea de mas\n", cuerpo].concat();
-        let rehecho = cargar(&corrido).unwrap();
+        let rehecho = documento(&corrido);
         assert_eq!(contenidos(&rehecho), contenidos(&esperado));
         // Sin nada que diga que está cifrado, abrirlo daría basura.
         let indice = buscar(&bueno, b"/Encrypt").unwrap();
@@ -803,7 +1031,7 @@ pub mod pruebas {
     #[test]
     fn una_cita_a_lo_que_no_esta_en_ningun_lado_no_estorba() {
         let pdf = escribir(&[HOJA[0], HOJA[1], HOJA[2], CONTENIDO]);
-        let documento = cargar(pdf.as_bytes()).unwrap();
+        let documento = documento(pdf.as_bytes());
         assert_eq!(documento.page_iter().count(), 1);
         assert_eq!(faltan(&documento), BTreeSet::from([(5, 0)]));
     }

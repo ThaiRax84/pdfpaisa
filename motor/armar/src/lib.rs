@@ -9,9 +9,11 @@ mod imagenes;
 mod jp2;
 mod jpg;
 mod lectura;
+mod letras;
 mod limpieza;
 mod palabras;
 mod sellos;
+mod tablas;
 mod valor;
 mod zip;
 
@@ -92,7 +94,7 @@ pub extern "C" fn contar(puntero: *const u8, largo: usize) -> i32 {
 }
 
 fn paginas(puntero: *const u8, largo: usize) -> Resultado<usize> {
-    let documento = carga::cargar(&entrada(puntero, largo)?)?;
+    let documento = carga::cargar(&entrada(puntero, largo)?)?.documento;
     match documento.page_iter().count() {
         0 => Err(NO_ES_PDF),
         total => Ok(total),
@@ -129,16 +131,17 @@ pub extern "C" fn agregar_pixeles(puntero: *const u8, largo: usize, ancho: u32, 
     })
 }
 
+/// Si alguna de las hojas elegidas trae un campo que se podía llenar. Se pregunta antes de exportar,
+/// que suelta los archivos.
 #[unsafe(no_mangle)]
 pub extern "C" fn formularios() -> i32 {
     con_estado(|estado| {
-        Ok(usize::from(
-            estado
-                .fuentes
-                .iter()
-                .flatten()
-                .any(Fuente::tiene_formulario),
-        ))
+        let mut hojas = estado.salidas.iter().flat_map(|salida| &salida.hojas);
+        let se_podia_llenar = hojas.any(|hoja| {
+            let fuente = estado.fuentes.get(hoja.archivo).and_then(Option::as_ref);
+            fuente.is_some_and(|fuente| fuente.se_podia_llenar(hoja.pagina))
+        });
+        Ok(usize::from(se_podia_llenar))
     })
 }
 
@@ -241,9 +244,17 @@ fn una_salida(estado: &mut Estado, esta: usize) -> Resultado<(Vec<u8>, Limpieza)
     let sigue = |archivo| estado.ultimas.get(&archivo) > Some(&esta);
     let mut armado = documento::armar(&mut estado.fuentes, &salida.hojas, sigue)?;
     let (documento, paginas) = (&mut armado.documento, &armado.paginas);
+    // Limpiar puede cambiar los contenidos de una hoja por otros: se miran antes.
+    let mut contenidos = paginas
+        .iter()
+        .flat_map(|&hoja| documento.get_page_contents(hoja));
+    let contenido_dudoso = contenidos.any(|contenido| armado.dudosos.contains(&contenido));
     let mut avisos = limpieza::limpiar(documento, paginas, &armado.por_redibujar)?;
-    avisos.dudas |=
-        armado.faltan_en_el_archivo || limpieza::falta_algo(documento, paginas, armado.fuera);
+    let mut dudosos = armado.dudosos.iter();
+    avisos.dudas |= contenido_dudoso
+        || dudosos.any(|flujo| documento.objects.contains_key(flujo))
+        || armado.faltan_en_el_archivo
+        || limpieza::falta_algo(documento, paginas, armado.fuera);
     // Lo que no se pudo leer conserva todos sus recursos: podrían ser de una hoja que no sale.
     if avisos.conserva_de_mas && armado.faltan_hojas {
         return Err(QUEDO_ALGO);
@@ -346,18 +357,11 @@ mod pruebas {
     }
 
     #[test]
-    fn agregar_pdf_devuelve_sus_paginas_y_avisa_de_formularios() {
+    fn agregar_pdf_devuelve_sus_paginas() {
         reiniciar();
         assert_eq!(con(agregar_pdf, &pdf(3)), 3);
         assert_eq!(con(agregar_pdf, &pdf(0)), SIN_PAGINAS);
         assert_eq!(con(agregar_pdf, b"hola"), NO_ES_PDF);
-        assert_eq!(formularios(), 0);
-
-        let (mut documento, _) = base(1);
-        let catalogo = documento.catalog_mut().unwrap();
-        catalogo.set("AcroForm", dictionary! { "Fields" => vec![(90, 0).into()] });
-        assert_eq!(con(agregar_pdf, &bytes(&mut documento)), 1);
-        assert_eq!(formularios(), 1);
     }
 
     #[test]

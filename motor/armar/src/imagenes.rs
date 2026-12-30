@@ -1,5 +1,5 @@
 use crate::errores::{DEMASIADO_GRANDE, NO_ES_IMAGEN, Resultado};
-use crate::jpg::{self, APP1, APP2, APP14, BARRIDO, FIRMA_DE_ADOBE, FIRMA_DE_PERFIL, Segmento};
+use crate::jpg::{self, APP1, APP2, APP14, FIRMA_DE_ADOBE, FIRMA_DE_PERFIL, Segmento};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
@@ -10,7 +10,6 @@ const LADO_LARGO: f64 = 792.0;
 const LADO_MINIMO: f64 = 3.0;
 const PIXELES_MAXIMOS: u64 = 100_000_000;
 
-const MARCO_PROGRESIVO: u8 = 0xC2;
 const ETIQUETA_ORIENTACION: u16 = 0x0112;
 
 struct Jpg {
@@ -166,10 +165,11 @@ fn nombres_del_color(colores: u8) -> (&'static str, &'static [u8]) {
 fn leer_jpg(jpg: &[u8]) -> Option<Jpg> {
     let jpg = jpg::leer(jpg).filter(|jpg| jpg.termina)?;
     let segmentos = jpg.segmentos.as_slice();
-    let (ancho, alto, colores) = medidas(segmentos)?;
+    let marco = jpg::marco(segmentos)?;
+    let colores = u8::try_from(marco.componentes.len()).ok()?;
     Some(Jpg {
-        ancho,
-        alto,
+        ancho: marco.ancho,
+        alto: marco.alto,
         colores,
         adobe: datos_de(segmentos, APP14, FIRMA_DE_ADOBE).next().is_some(),
         orientacion: datos_de(segmentos, APP1, b"Exif\0\0")
@@ -178,34 +178,6 @@ fn leer_jpg(jpg: &[u8]) -> Option<Jpg> {
             .unwrap_or(1),
         perfil: perfil_de_color(segmentos, colores),
     })
-}
-
-/// Ancho, alto y colores; `None` si no es un JPG de los que `DCTDecode` sabe leer.
-fn medidas(segmentos: &[Segmento]) -> Option<(u32, u32, u8)> {
-    let barrido = segmentos.iter().position(|uno| uno.codigo == BARRIDO)?;
-    let mut marcos = segmentos[..barrido].iter().filter(|uno| {
-        matches!(uno.codigo, 0xC0..=0xCF) && !matches!(uno.codigo, 0xC4 | 0xC8 | 0xCC)
-    });
-    let marco = marcos.next()?;
-    if marco.codigo > MARCO_PROGRESIVO || marcos.next().is_some() {
-        return None;
-    }
-    let &[
-        8,
-        a1,
-        a2,
-        w1,
-        w2,
-        colores @ (1 | 3 | 4),
-        ref componentes @ ..,
-    ] = marco.datos
-    else {
-        return None;
-    };
-    let ancho = u32::from(u16::from_be_bytes([w1, w2]));
-    let alto = u32::from(u16::from_be_bytes([a1, a2]));
-    let completo = componentes.len() == 3 * usize::from(colores);
-    (completo && ancho > 0 && alto > 0).then_some((ancho, alto, colores))
 }
 
 fn datos_de<'a>(
@@ -250,8 +222,8 @@ fn orientacion_exif(tiff: &[u8]) -> Option<u16> {
     dos(entrada, 8).filter(|valor| (1..=8).contains(valor))
 }
 
-/// El perfil de color, juntando en orden sus partes. `None` si faltan partes o si no es de tantos
-/// colores como la imagen, porque un `ICCBased` así quedaría mal formado.
+/// El perfil de color, juntando en orden sus partes. `None` si faltan partes, si no es un perfil del
+/// largo que él mismo dice o si no es de tantos colores como la imagen.
 fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
     let mut partes: Vec<&[u8]> = datos_de(segmentos, APP2, FIRMA_DE_PERFIL).collect();
     partes.sort_by_key(|parte| parte.first().copied());
@@ -260,12 +232,16 @@ fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
     for (numero, parte) in (1..=total).zip(partes) {
         perfil.extend_from_slice(parte.strip_prefix(&[numero, total])?);
     }
-    (perfil.get(16..20)? == nombres_del_color(colores).1).then_some(perfil)
+    let entero = u32::from_be_bytes(*perfil.first_chunk()?) as usize == perfil.len();
+    let de_sus_colores = perfil.get(16..20)? == nombres_del_color(colores).1;
+    let es_perfil = perfil.get(36..40)? == b"acsp";
+    (entero && de_sus_colores && es_perfil).then_some(perfil)
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::jpg::BARRIDO;
 
     const INICIO: u8 = 0xD8;
     const FIN: u8 = 0xD9;
@@ -348,7 +324,9 @@ mod pruebas {
 
     fn perfil(espacio: &[u8; 4]) -> Vec<u8> {
         let mut bytes: Vec<u8> = (0..=255).collect();
+        bytes[..4].copy_from_slice(&256_u32.to_be_bytes());
         bytes[16..20].copy_from_slice(espacio);
+        bytes[36..40].copy_from_slice(b"acsp");
         bytes
     }
 
@@ -581,8 +559,10 @@ mod pruebas {
     }
 
     #[test]
-    fn un_perfil_incompleto_o_de_otros_colores_no_se_usa() {
+    fn un_perfil_mal_formado_o_de_otros_colores_no_se_usa() {
         let rgb = perfil(b"RGB ");
+        let mut sin_firma = rgb.clone();
+        sin_firma[36..40].copy_from_slice(b"otra");
         let casos = [
             (3, vec![parte_de_perfil(1, 2, &rgb)]),
             (
@@ -591,6 +571,15 @@ mod pruebas {
             ),
             (3, vec![parte_de_perfil(1, 1, &rgb[..10])]),
             (1, vec![parte_de_perfil(1, 1, &rgb)]),
+            (
+                3,
+                vec![parte_de_perfil(
+                    1,
+                    1,
+                    &[&rgb, b"SECRETO".as_slice()].concat(),
+                )],
+            ),
+            (3, vec![parte_de_perfil(1, 1, &sin_firma)]),
         ];
         for (colores, partes) in casos {
             let documento = desde_jpg(&jpg(colores, &partes)).unwrap();

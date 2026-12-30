@@ -250,7 +250,7 @@ fn con_ilegible(usar: impl FnOnce(&mut Document, ObjectId, ObjectId) -> Dictiona
 #[test]
 fn un_contenido_ilegible_no_arrastra_lo_de_una_hoja_que_no_sale() {
     let que_nombra = |d: &mut Document, clase: &str, objeto: Object| {
-        let contenido = flujo(d, Dictionary::new(), "/Uno Do /Uno 9 Tf /Uno scn");
+        let contenido = flujo(d, Dictionary::new(), "/Uno Do /Uno 9 Tf (a) Tj /Uno scn");
         let recursos = dictionary! { clase => dictionary! { "Uno" => objeto } };
         dictionary! { "Contents" => contenido, "Resources" => recursos }
     };
@@ -557,5 +557,221 @@ fn lo_que_no_sale_a_proposito_no_da_dudas_y_los_avisos_se_reinician() {
     for (_, avisos) in casos {
         siguiente().unwrap();
         assert_eq!((crate::dudas(), crate::campos_sin_dibujo()), avisos);
+    }
+}
+
+/// Dos hojas; la primera usa el flujo que se da y la segunda, otro que está justo después.
+fn con_primer_flujo(flujo: &str) -> String {
+    let hijas = HOJA[1].replace("[3 0 R] /Count 1", "[3 0 R 6 0 R] /Count 2");
+    let segunda = HOJA[2]
+        .replace("3 0 obj", "6 0 obj")
+        .replace("4 0 R", "7 0 R");
+    escribir(&[HOJA[0], &hijas, HOJA[2], flujo, SEGUNDO_FLUJO, &segunda])
+}
+
+const SEGUNDO_FLUJO: &str = "7 0 obj\n<< /Length 11 >>\nstream\n(SECRETO)Tj\nendstream\nendobj\n";
+
+#[test]
+fn un_flujo_sin_final_no_se_lleva_el_de_la_hoja_que_no_sale() {
+    let hasta_el_otro = "(uno)Tj\n".len() + SEGUNDO_FLUJO.find("\nendstream").unwrap();
+    let largos = [
+        "".to_string(),
+        "999".to_string(),
+        hasta_el_otro.to_string(),
+        format!("{hasta_el_otro}.0"),
+    ];
+    for (largo, sigue) in largos
+        .iter()
+        .flat_map(|largo| [(largo, "\n"), (largo, " ")])
+    {
+        let flujo = format!("4 0 obj\n<< /Length {largo} >>\nstream\n(uno)Tj{sigue}");
+        let con_indice = con_primer_flujo(&flujo);
+        let sin_indice = con_indice.replace("startxref", "startxxxx");
+        // Sin índice, un largo que llega a un final no se puede desmentir: solo se avisa.
+        let se_separan = [true, !largo.starts_with(&hasta_el_otro.to_string())];
+        for (pdf, se_separan) in [con_indice, sin_indice].iter().zip(se_separan) {
+            let dicho = todo(&exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap());
+            assert!(dicho.contains("(uno)Tj"), "{flujo}\n{dicho}");
+            assert_eq!(crate::dudas(), 1, "{flujo}");
+            assert_eq!(dicho.contains("SECRETO"), !se_separan, "{flujo}\n{dicho}");
+            exportar(pdf.as_bytes(), &[(0, 2, 0)]).unwrap();
+            assert_eq!(crate::dudas(), i32::from(!se_separan), "{flujo}");
+        }
+    }
+}
+
+#[test]
+fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
+    let dentro = "(uno)Tj % endobj\n7 0 obj << >> stream\nendstream endobj\n(dos)Tj";
+    let largo = dentro.len();
+    let casos = [
+        format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dentro}\nendstream\nendobj\n"),
+        format!(
+            "4 0 obj\n<< /Length 5 0 R >>\nstream\r\n{dentro}\r\nendstream\nendobj\n5 0 obj\n{largo}\nendobj\n"
+        ),
+    ];
+    for flujo in casos {
+        let con_indice = con_primer_flujo(&flujo);
+        for pdf in [con_indice.replace("startxref", "startxxxx"), con_indice] {
+            let dicho = todo(&exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap());
+            assert!(dicho.contains(dentro), "{dicho}");
+            assert_eq!(crate::dudas(), 0, "{flujo}");
+        }
+    }
+}
+
+#[test]
+fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
+    for aparte in [true, false] {
+        let mut d = Document::with_version("1.7");
+        let foto = flujo(&mut d, dictionary! { "Subtype" => "Image" }, "SECRETO-FOTO");
+        let suyos = dictionary! { "XObject" => dictionary! { "Im" => foto } };
+        let visible = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f % VISIBLE");
+        let secreto = flujo(&mut d, Dictionary::new(), "/Im Do % SECRETO");
+        let codigos = vec![65.into(), "visible".into(), "SECRETO-NOMBRE".into()];
+        let letra = dictionary! {
+            "Type" => "Font", "Subtype" => "Type3", "Resources" => suyos,
+            "CharProcs" => dictionary! { "visible" => visible, "SECRETO-NOMBRE" => secreto },
+            "Encoding" => dictionary! { "Differences" => codigos },
+        };
+        let letra = if aparte {
+            d.add_object(letra).into()
+        } else {
+            Object::from(letra)
+        };
+        let recursos = d.add_object(dictionary! { "Font" => dictionary! { "F" => letra } });
+        let mut hoja = |texto: &str| {
+            let contenido = flujo(&mut d, Dictionary::new(), &format!("/F 9 Tf ({texto}) Tj"));
+            dictionary! { "Contents" => contenido, "Resources" => recursos }
+        };
+        let hojas = vec![hoja("A"), hoja("B")];
+        let pdf = pdf(d, hojas, Dictionary::new());
+
+        let dicho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+        assert_eq!(crate::dudas(), 0);
+        assert!(
+            dicho.contains("VISIBLE") && !dicho.contains("SECRETO"),
+            "{dicho}"
+        );
+        let dicho = todo(&exportar(&pdf, &[(0, 2, 0)]).unwrap());
+        assert!(
+            dicho.contains("SECRETO-FOTO") && !dicho.contains("VISIBLE"),
+            "{dicho}"
+        );
+    }
+}
+
+/// Dos hojas; la primera dibuja una foto y la segunda, otra. `nodo` va en el nodo de las hojas,
+/// `primera` en la primera y `suelto` es el objeto 9. El 10 está entre las notas de la segunda.
+fn con_dos_fotos(nodo: &str, primera: &str, suelto: &str) -> Vec<u8> {
+    let foto = |numero, dice: &str| {
+        let largo = dice.len();
+        format!(
+            "{numero} 0 obj\n<< /Subtype /Image /Length {largo} >>\nstream\n{dice}\nendstream\nendobj\n"
+        )
+    };
+    let dibuja = |numero, nombre| {
+        format!("{numero} 0 obj\n<< /Length 6 >>\nstream\n/{nombre} Do\nendstream\nendobj\n")
+    };
+    let partes = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into(),
+        format!("2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 99 99] {nodo} >>\nendobj\n"),
+        format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R {primera} >>\nendobj\n"),
+        dibuja(4, "Una"),
+        "5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources 2 0 R /Annots [10 0 R] >>\nendobj\n".into(),
+        dibuja(6, "Dos"),
+        foto(7, "FOTO"),
+        foto(8, "SECRETO"),
+        format!("9 0 obj\n{suelto}\nendobj\n"),
+        foto(10, "NOTA"),
+    ];
+    escribir(&partes.each_ref().map(String::as_str)).into_bytes()
+}
+
+const LAS_DOS_FOTOS: &str = "/XObject << /Una 7 0 R /Dos 8 0 R /Resources 2 0 R >>";
+
+#[test]
+fn unos_recursos_escritos_en_el_arbol_de_paginas_salen_con_su_hoja() {
+    let en_la_hoja = format!("/Resources 3 0 R {LAS_DOS_FOTOS}");
+    let forma = "<< /Subtype /Form /BBox [0 0 9 9] /Resources 2 0 R /Length 6 >>\nstream\n/Una Do\nendstream";
+    let de_una_forma = "/Resources << /XObject << /Una 9 0 R >> >>";
+    for (nodo, primera, suelto) in [
+        (LAS_DOS_FOTOS, "/Resources 2 0 R", "null"),
+        ("", en_la_hoja.as_str(), "null"),
+        (LAS_DOS_FOTOS, de_una_forma, forma),
+    ] {
+        let hecho = exportar(&con_dos_fotos(nodo, primera, suelto), &[(0, 1, 0)]).unwrap();
+        let dicho = todo(&hecho);
+        assert!(dicho.contains("FOTO"), "{primera}\n{dicho}");
+        assert!(!dicho.contains("SECRETO"), "{primera}\n{dicho}");
+        assert_eq!(crate::dudas(), 0, "{primera}");
+    }
+}
+
+#[test]
+fn lo_que_se_queda_sin_su_objeto_da_dudas() {
+    let foto = "<< /Type /Page /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream";
+    let sello = "/Annots [<< /Subtype /Stamp /Rect [0 0 9 9] /AP << /N 10 0 R >> >>]";
+    for (primera, suelto) in [
+        ("/Resources << /XObject 2 0 R >>", "null"),
+        ("/Una 7 0 R /Resources << /XObject 3 0 R >>", "null"),
+        ("/Resources << /XObject << /Una 9 0 R >> >>", foto),
+        ("/Resources << /XObject << /Una 10 0 R >> >>", "null"),
+        (sello, "null"),
+    ] {
+        let pdf = con_dos_fotos("/Una 7 0 R /Dos 8 0 R", primera, suelto);
+        assert!(!todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap()).contains("SECRETO"));
+        assert_eq!(crate::dudas(), 1, "{primera} {suelto}");
+    }
+}
+
+#[test]
+fn avisa_de_un_formulario_solo_si_sale_un_campo_que_se_podia_llenar() {
+    let mut d = Document::with_version("1.7");
+    let campo = |de: Dictionary| {
+        let mut campo = dictionary! { "Subtype" => "Widget", "Rect" => caja() };
+        de.into_iter()
+            .for_each(|(clave, valor)| campo.set(clave, valor));
+        Object::from(campo)
+    };
+    let padre = d.add_object(dictionary! { "FT" => "Tx", "V" => Object::string_literal("algo") });
+    let que_se_llenan = [
+        dictionary! { "FT" => "Tx" },
+        dictionary! { "FT" => "Ch", "V" => Object::string_literal("lleno") },
+        dictionary! { "FT" => "Btn" },
+        dictionary! { "FT" => "Btn", "Ff" => 1 << 15 },
+        dictionary! { "FT" => "Sig" },
+        dictionary! { "Parent" => padre },
+    ]
+    .map(campo);
+    let que_no = [
+        dictionary! { "FT" => "Tx", "Ff" => 1 },
+        dictionary! { "FT" => "Tx", "F" => 2 },
+        dictionary! { "FT" => "Tx", "Rect" => vec![0.into(); 4] },
+        dictionary! { "FT" => "Btn", "Ff" => 1 << 16 },
+        dictionary! { "FT" => "Sig", "V" => Dictionary::new() },
+        dictionary! { "FT" => "Tx", "Subtype" => "Square" },
+        Dictionary::new(),
+    ]
+    .map(campo);
+    let con = |notas: &[Object]| dictionary! { "Annots" => notas.to_vec() };
+    let solas = que_se_llenan
+        .iter()
+        .map(|uno| con(std::slice::from_ref(uno)));
+    let hojas: Vec<Dictionary> = [Dictionary::new(), con(&que_no)]
+        .into_iter()
+        .chain(solas)
+        .collect();
+    let formulario = dictionary! { "AcroForm" => dictionary! { "Fields" => vec![padre.into()] } };
+    let bytes = pdf(d, hojas, formulario);
+    let avisa = |hojas: Hojas| {
+        abrir(&bytes);
+        pedir(1, 1, hojas);
+        crate::formularios()
+    };
+    assert_eq!(avisa(&[(0, 1, 0)]), 0);
+    assert_eq!(avisa(&[(0, 1, 0), (0, 2, 0)]), 0);
+    for pagina in 3..=8 {
+        assert_eq!(avisa(&[(0, 1, 0), (0, pagina, 0)]), 1, "hoja {pagina}");
     }
 }

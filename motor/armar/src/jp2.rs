@@ -4,6 +4,8 @@ const TIPO: usize = 4;
 const CORTA: usize = 8;
 const LARGA: usize = 16;
 const FIRMA: &[u8] = b"\0\0\0\x0cjP  \r\n\x87\n";
+// Lo que abre una imagen que viene sola, sin cajas.
+const SIN_CAJAS: &[u8] = b"\xff\x4f\xff\x51";
 
 // Lo que hace falta para ver la imagen. Fuera quedan `uuid`, `xml `, `uinf` y las demás, que traen
 // ubicación, autor o textos.
@@ -15,6 +17,9 @@ const CON_LUGARES: &[u8] = b"ftbl";
 
 /// El JPEG 2000 sin las cajas que no son de la imagen; `None` si las cajas no se entienden.
 pub fn jp2_sin_datos(jp2: &[u8]) -> Option<Vec<u8>> {
+    if jp2.starts_with(SIN_CAJAS) {
+        return Some(jp2.to_vec());
+    }
     if !jp2.starts_with(FIRMA) {
         return None;
     }
@@ -102,7 +107,7 @@ mod pruebas {
     fn lo_que_no_se_entiende_se_dice() {
         let firma = FIRMA.to_vec();
         for malo in [
-            b"\xff\x4f\xff\x51".to_vec(),
+            b"no soy una imagen".to_vec(),
             [firma.clone(), vec![0, 0, 0]].concat(),
             [firma.clone(), vec![0, 0, 0, 7], b"xml ".to_vec()].concat(),
             [firma.clone(), vec![0, 0, 0, 90], b"xml ".to_vec()].concat(),
