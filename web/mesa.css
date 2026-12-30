@@ -229,6 +229,12 @@ input[aria-invalid="true"] { border-color: var(--error); box-shadow: 0 0 0 1.5px
 .opcion + .opcion { border-left: 1.5px solid var(--negro); }
 .opcion:hover:not(:has(:checked)) { background: #eaf1ee; }
 .opcion:has(:checked) { font-weight: 700; }
+/* Una debajo de otra: «Para imprimir» no cabe en un tercio del panel de 312. */
+.resolucion { grid-template-columns: minmax(0, 1fr); }
+.resolucion .opcion { grid-template-columns: 1fr auto; justify-items: start; padding: 0 12px; }
+.resolucion .opcion + .opcion { border-left: 0; border-top: 1.5px solid var(--negro); }
+.opcion small { font-size: 13.5px; font-weight: 400; color: var(--gris); }
+.opcion:has(:checked) small { color: inherit; }
 
 .prende { display: flex; align-items: center; gap: 10px; min-height: 30px; cursor: pointer; }
 input[type="checkbox"] { appearance: none; width: 22px; height: 22px; margin: 0; border: 2px solid var(--negro); border-radius: 0; background: #fff; flex: none; cursor: pointer; }
