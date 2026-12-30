@@ -86,12 +86,17 @@ pub struct Limpieza {
     pub conserva_de_mas: bool,
     /// Si quedó un contenido, una forma o una letra que no se pudo leer.
     pub dudas: bool,
-    /// Campos con valor que no traían con qué dibujarse.
+    /// Campos que decían algo que su dibujo no muestra.
     pub campos_sin_dibujo: usize,
 }
 
-/// Deja en el documento solo lo que se ve en `paginas`.
-pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<Limpieza> {
+/// Deja en el documento solo lo que se ve en `paginas`. De las que están `por_redibujar` se avisa si
+/// sus campos muestran algo distinto de lo que dicen.
+pub fn limpiar(
+    documento: &mut Document,
+    paginas: &[ObjectId],
+    por_redibujar: &HashSet<ObjectId>,
+) -> Resultado<Limpieza> {
     let conservadas: HashSet<ObjectId> = paginas.iter().copied().collect();
     let sobrantes = sobrantes(documento, &conservadas);
     let capas = capas_de(documento);
@@ -100,7 +105,13 @@ pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<Limp
     let mut campos_sin_dibujo = 0;
     for &pagina in paginas {
         limpiar_pagina(documento, pagina);
-        campos_sin_dibujo += campos::pintar(documento, pagina, &mut agregador, &conservadas)?;
+        campos_sin_dibujo += campos::pintar(
+            documento,
+            pagina,
+            &mut agregador,
+            &conservadas,
+            por_redibujar.contains(&pagina),
+        )?;
         limpiar_anotaciones(documento, pagina, &conservadas);
         recorte.de_pagina(documento, pagina);
     }
@@ -902,7 +913,7 @@ mod pruebas {
     }
 
     fn limpio(documento: &mut Document, paginas: &[ObjectId]) -> Vec<u8> {
-        limpiar(documento, paginas).unwrap();
+        limpiar(documento, paginas, &HashSet::new()).unwrap();
         guardado(documento, paginas)
     }
 
@@ -1276,7 +1287,7 @@ mod pruebas {
             .unwrap()
             .set("Parent", quedada);
 
-        limpiar(&mut d, &[quedada]).unwrap();
+        limpiar(&mut d, &[quedada], &HashSet::new()).unwrap();
 
         assert_eq!(una_revision(&mut d, 1), Ok(()));
     }
@@ -1503,7 +1514,7 @@ mod pruebas {
 
         let roto_con_datos = [b"xx".as_slice(), EXIF].concat();
         let (mut d, hoja, _) = con_imagen("DCTDecode".into(), roto_con_datos);
-        limpiar(&mut d, &[hoja]).unwrap();
+        limpiar(&mut d, &[hoja], &HashSet::new()).unwrap();
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
     }
 
@@ -1520,7 +1531,7 @@ mod pruebas {
 
         let sin_cajas = [b"\xff\x4f\xff\x51".as_slice(), XMP_DE_JP2].concat();
         let (mut d, hoja, _) = con_imagen("JPXDecode".into(), sin_cajas);
-        limpiar(&mut d, &[hoja]).unwrap();
+        limpiar(&mut d, &[hoja], &HashSet::new()).unwrap();
         assert_eq!(una_revision(&mut d, 1), Err(QUEDO_ALGO));
 
         let sin_datos = b"\xff\x4f\xff\x51imagen".to_vec();
@@ -1619,9 +1630,9 @@ mod pruebas {
 
         let inicio = std::time::Instant::now();
         let mut todas = d.clone();
-        limpiar(&mut todas, &ids).unwrap();
+        limpiar(&mut todas, &ids, &HashSet::new()).unwrap();
         let limpiar_todas = inicio.elapsed();
-        limpiar(&mut d, mitad).unwrap();
+        limpiar(&mut d, mitad, &HashSet::new()).unwrap();
         let mut bytes = Vec::new();
         todas.save_modern(&mut bytes).unwrap();
         let inicio = std::time::Instant::now();

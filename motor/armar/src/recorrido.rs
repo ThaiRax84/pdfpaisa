@@ -259,6 +259,34 @@ fn los_campos_llenos_salen_pintados_y_sin_su_nombre_ni_su_valor() {
 }
 
 #[test]
+fn solo_se_compara_el_dibujo_de_los_archivos_que_piden_redibujar() {
+    let con_campo = |formulario: Dictionary| {
+        let mut d = Document::with_version("1.7");
+        let letra = dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" };
+        let de = dictionary! {
+            "Subtype" => "Form", "BBox" => caja(),
+            "Resources" => dictionary! { "Font" => dictionary! { "F" => letra } },
+        };
+        let viejo = flujo(&mut d, de, "BT /F 9 Tf (viejo) Tj ET");
+        let campo = dictionary! {
+            "Subtype" => "Widget", "FT" => "Tx", "V" => Object::string_literal("nuevo"),
+            "Rect" => caja(), "AP" => dictionary! { "N" => viejo },
+        };
+        let hoja = dictionary! { "Annots" => vec![campo.into()] };
+        pdf(d, vec![hoja], dictionary! { "AcroForm" => formulario })
+    };
+    abrir(&con_campo(dictionary! { "NeedAppearances" => true }));
+    let (puntero, largo) = meter(&con_campo(dictionary! { "NeedAppearances" => false }));
+    assert_eq!(crate::agregar_pdf(puntero, largo), 1);
+    pedir(1, 1, &[(1, 1, 0)]);
+    assert!(recoger().is_ok());
+    assert_eq!(crate::campos_sin_dibujo(), 0);
+    pedir(1, 3, &[(0, 1, 0), (1, 1, 0), (0, 1, 90)]);
+    assert!(recoger().is_ok());
+    assert_eq!(crate::campos_sin_dibujo(), 2);
+}
+
+#[test]
 fn las_capas_de_las_hojas_que_no_salen_no_dejan_su_nombre() {
     let mut d = Document::with_version("1.7");
     let mut capa = |nombre: &str| {

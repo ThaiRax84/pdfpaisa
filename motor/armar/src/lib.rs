@@ -12,6 +12,7 @@ mod lectura;
 mod limpieza;
 mod palabras;
 mod sellos;
+mod valor;
 mod zip;
 
 use documento::{Eleccion, Fuente};
@@ -234,7 +235,7 @@ pub extern "C" fn dudas() -> i32 {
     con_estado(|estado| Ok(usize::from(estado.dudas)))
 }
 
-/// Cuántos campos con valor de lo exportado no traían con qué dibujarse.
+/// Cuántos campos de lo exportado decían algo que su dibujo no muestra.
 #[unsafe(no_mangle)]
 pub extern "C" fn campos_sin_dibujo() -> i32 {
     con_estado(|estado| Ok(estado.campos_sin_dibujo))
@@ -243,7 +244,7 @@ pub extern "C" fn campos_sin_dibujo() -> i32 {
 fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<(Vec<u8>, Limpieza)> {
     let mut armado = documento::armar(&estado.fuentes, &salida.hojas)?;
     let (documento, paginas) = (&mut armado.documento, &armado.paginas);
-    let mut avisos = limpieza::limpiar(documento, paginas)?;
+    let mut avisos = limpieza::limpiar(documento, paginas, &armado.por_redibujar)?;
     avisos.dudas |=
         armado.faltan_en_el_archivo || limpieza::falta_algo(documento, paginas, armado.fuera);
     // Lo que no se pudo leer conserva todos sus recursos: podrían ser de una hoja que no sale.

@@ -34,6 +34,8 @@ pub struct Armado {
     pub faltan_en_el_archivo: bool,
     /// El número al que apunta lo que llevaba a una hoja que no sale.
     pub fuera: ObjectId,
+    /// Las hojas de los archivos que piden volver a dibujar sus campos.
+    pub por_redibujar: HashSet<ObjectId>,
 }
 
 impl Fuente {
@@ -65,13 +67,27 @@ impl Fuente {
     }
 
     pub fn tiene_formulario(&self) -> bool {
-        self.documento
-            .catalog()
-            .and_then(|catalogo| self.documento.get_dict_in_dict(catalogo, b"AcroForm"))
-            .and_then(|formulario| formulario.get(b"Fields"))
-            .and_then(|campos| self.documento.dereference(campos))
-            .and_then(|(_, campos)| campos.as_array())
-            .is_ok_and(|campos| !campos.is_empty())
+        self.en_el_formulario(b"Fields")
+            .and_then(|campos| campos.as_array().ok())
+            .is_some_and(|campos| !campos.is_empty())
+    }
+
+    fn pide_redibujar(&self) -> bool {
+        self.en_el_formulario(b"NeedAppearances")
+            .is_some_and(|pide| matches!(pide, Object::Boolean(true)))
+    }
+
+    fn en_el_formulario(&self, clave: &[u8]) -> Option<&Object> {
+        let catalogo = self.documento.catalog().ok()?;
+        let formulario = self
+            .documento
+            .get_dict_in_dict(catalogo, b"AcroForm")
+            .ok()?;
+        let (_, valor) = self
+            .documento
+            .dereference(formulario.get(clave).ok()?)
+            .ok()?;
+        Some(valor)
     }
 }
 
@@ -286,6 +302,7 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
     let paginas: Vec<ObjectId> = elegidas.iter().map(|_| documento.new_object_id()).collect();
     let mut capas = Capas::default();
     let mut faltan_hojas = false;
+    let mut por_redibujar = HashSet::new();
     for (archivo, fuente) in fuentes.iter().enumerate() {
         let suyas: Vec<Hoja> = elegidas
             .iter()
@@ -298,6 +315,9 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
             })
             .collect();
         if !suyas.is_empty() {
+            if fuente.pide_redibujar() {
+                por_redibujar.extend(suyas.iter().map(|hoja| hoja.nueva));
+            }
             let mut copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
             faltan_hojas |= copia.faltan_hojas();
             copia.copiar(&suyas, raiz, &mut capas);
@@ -315,6 +335,7 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
         faltan_hojas,
         faltan_en_el_archivo: elegidas.iter().any(falta),
         fuera,
+        por_redibujar,
     })
 }
 
