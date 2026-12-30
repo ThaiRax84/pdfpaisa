@@ -20,7 +20,10 @@ jobs:
       - name: Archivos que necesitan revisión de ThaiRax84
         if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'ThaiRax84'
         run: |
-          if ! git diff --quiet HEAD^1 HEAD -- permitido.json web/_headers deny.toml Cargo.lock .github/; then
+          # La lista sale de la rama principal: el PR no puede aflojarla. Si falta, falla.
+          mapfile -t protegidos < <(git show HEAD^1:.github/CODEOWNERS |
+            sed -nE 's#^/(\S+) .*#:(glob)\1#; s#/$#/**#; /^:/p')
+          if ! git diff --quiet HEAD^1 HEAD -- "${protegidos[@]}"; then
             echo '::error::necesita revisión de ThaiRax84'
             exit 1
           fi
