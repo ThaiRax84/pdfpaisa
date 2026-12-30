@@ -135,6 +135,8 @@ function pintarBarra() {
   $('[data-accion="todas"]').disabled = n === mesa.hojas.length;
   $('[data-accion="deshacer"]').disabled = !hechos.length;
   $('[data-accion="rehacer"]').disabled = !deshechos.length;
+  // La mesa vacía esconde la barra: ahí se deshace desde la hoja de entrada.
+  $('#regresar').hidden = !hechos.length;
 }
 
 // Si la hoja con el foco ya no está, lo toma la que quedó en su lugar.
@@ -158,15 +160,16 @@ function pintar({ animar = false } = {}) {
   asentarFoco();
   const plan = planActual();
   hojas.pintar(plan, { animar });
-  if (teniaFoco) hojas.enfocar(estado.foco);
+  if (teniaFoco) recobrarFoco();
   pintarCejas();
   pintarBarra();
   panel.pintar(plan);
 }
 
+// El botón que se acaba de usar pudo apagarse, esconderse o quitarse.
 function recobrarFoco() {
   const activo = document.activeElement;
-  if (activo !== document.body && !activo?.disabled) return;
+  if (activo !== document.body && !activo.disabled && activo.getClientRects().length) return;
   if (estado.foco) hojas.enfocar(estado.foco);
   else $('.hoja-entrada .fuerte').focus();
 }

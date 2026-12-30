@@ -156,6 +156,7 @@ button svg, .tijera svg { width: 18px; height: 18px; flex: none; fill: none; str
 .con-dedo { display: none; }
 .que-acepta { margin-top: 12px; color: var(--gris); }
 .hoja-entrada .fuerte { min-height: 58px; padding: 0 30px; font-size: 20px; }
+#regresar { margin-top: 10px; }
 .sitio { margin: 0; }
 .sin-hojas .taller { grid-template-columns: minmax(0, 1fr); }
 .sin-hojas .panel, .sin-hojas .cabecera, .sin-hojas .hojas { display: none; }
@@ -374,6 +375,7 @@ dialog .par { margin-top: 20px; }
   .sin-soporte .entrada { display: none; }
   .hoja-entrada { min-height: 0; padding: 22px 20px 20px; }
   .hoja-entrada .fuerte { width: 100%; min-height: 54px; }
+  #regresar { width: 100%; }
   .orden { font-size: 36px; line-height: 38px; margin-bottom: 18px; }
   .para-que { font-size: 15.5px; line-height: 22px; padding-top: 14px; }
   .nota { grid-template-columns: 1fr; margin-bottom: 18px; }
