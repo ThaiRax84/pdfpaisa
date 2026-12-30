@@ -1,19 +1,17 @@
 use crate::errores::{DEMASIADO_GRANDE, NO_ES_IMAGEN, Resultado};
+use crate::jpg::{self, APP1, APP2, APP14, BARRIDO, FIRMA_DE_ADOBE, FIRMA_DE_PERFIL, Segmento};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+use std::io::Write;
 
 const LADO_LARGO: f64 = 792.0;
+// Los visores rechazan una hoja más angosta.
+const LADO_MINIMO: f64 = 3.0;
 const PIXELES_MAXIMOS: u64 = 100_000_000;
 
-const INICIO: u8 = 0xD8;
-const FIN: u8 = 0xD9;
-const BARRIDO: u8 = 0xDA;
 const MARCO_PROGRESIVO: u8 = 0xC2;
-const APP1: u8 = 0xE1;
-const APP2: u8 = 0xE2;
-const APP14: u8 = 0xEE;
 const ETIQUETA_ORIENTACION: u16 = 0x0112;
-
-type Segmento<'a> = (u8, &'a [u8]);
 
 struct Jpg {
     ancho: u32,
@@ -77,8 +75,15 @@ fn objeto_imagen(ancho: u32, alto: u32, espacio: impl Into<Object>, datos: Vec<u
     Stream::new(diccionario, datos)
 }
 
+// `Stream::compress` de lopdf usa el nivel 9: en una foto tarda el triple por casi el mismo peso.
 fn comprimida(mut flujo: Stream) -> Resultado<Stream> {
-    flujo.compress().map_err(|_| NO_ES_IMAGEN)?;
+    let mut compresor = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    let comprimido = compresor
+        .write_all(&flujo.content)
+        .and_then(|()| compresor.finish())
+        .map_err(|_| NO_ES_IMAGEN)?;
+    flujo.set_content(comprimido);
+    flujo.dict.set("Filter", "FlateDecode");
     Ok(flujo)
 }
 
@@ -97,8 +102,8 @@ fn pagina_con_imagen(
         (ancho, alto)
     };
     let mayor = f64::from(ancho.max(alto));
-    let hoja_ancho = f64::from(a_lo_ancho) * LADO_LARGO / mayor;
-    let hoja_alto = f64::from(a_lo_alto) * LADO_LARGO / mayor;
+    let lado = |pixeles| (f64::from(pixeles) * LADO_LARGO / mayor).max(LADO_MINIMO);
+    let (hoja_ancho, hoja_alto) = (lado(a_lo_ancho), lado(a_lo_alto));
 
     let [a, b, c, d, e, f] = colocacion(orientacion, hoja_ancho, hoja_alto);
     let dibujo = format!("q {a} {b} {c} {d} {e} {f} cm /Im0 Do Q");
@@ -159,66 +164,30 @@ fn nombres_del_color(colores: u8) -> (&'static str, &'static [u8]) {
 }
 
 fn leer_jpg(jpg: &[u8]) -> Option<Jpg> {
-    let segmentos = segmentos(jpg)?;
-    let (ancho, alto, colores) = medidas(&segmentos)?;
+    let jpg = jpg::leer(jpg).filter(|jpg| jpg.termina)?;
+    let segmentos = jpg.segmentos.as_slice();
+    let (ancho, alto, colores) = medidas(segmentos)?;
     Some(Jpg {
         ancho,
         alto,
         colores,
-        adobe: datos_de(&segmentos, APP14, b"Adobe").next().is_some(),
-        orientacion: datos_de(&segmentos, APP1, b"Exif\0\0")
+        adobe: datos_de(segmentos, APP14, FIRMA_DE_ADOBE).next().is_some(),
+        orientacion: datos_de(segmentos, APP1, b"Exif\0\0")
             .next()
             .and_then(orientacion_exif)
             .unwrap_or(1),
-        perfil: perfil_de_color(&segmentos, colores),
+        perfil: perfil_de_color(segmentos, colores),
     })
-}
-
-/// Los segmentos hasta el fin de imagen; `None` si está cortado o algún largo no cuadra.
-/// Lo que venga después del fin (otra foto, un video) lo borra `limpiar`.
-fn segmentos(jpg: &[u8]) -> Option<Vec<Segmento<'_>>> {
-    let mut resto = jpg.strip_prefix(&[0xFF, INICIO])?;
-    let mut leidos = Vec::new();
-    loop {
-        let (marca, tras_marca) = siguiente_marca(resto)?;
-        if marca == FIN {
-            return Some(leidos);
-        }
-        let largo = usize::from(u16::from_be_bytes(*tras_marca.first_chunk()?));
-        leidos.push((marca, tras_marca.get(2..largo)?));
-        resto = &tras_marca[largo..];
-        if marca == BARRIDO {
-            resto = tras_lo_comprimido(resto)?;
-        }
-    }
-}
-
-/// La marca con la que empieza `resto`; delante de su código puede haber relleno de FF.
-fn siguiente_marca(resto: &[u8]) -> Option<(u8, &[u8])> {
-    let relleno = resto.strip_prefix(&[0xFF])?;
-    let inicio = relleno.iter().position(|&byte| byte != 0xFF)?;
-    let (&marca, tras_marca) = relleno[inicio..].split_first()?;
-    // Ninguna de estas trae largo ni puede ir entre segmentos.
-    (!matches!(marca, 0x00 | 0x01 | 0xD0..=INICIO)).then_some((marca, tras_marca))
-}
-
-/// Dentro de los datos comprimidos un FF solo precede a 00, a un reinicio o a más relleno: el
-/// primero que no, abre la marca que los cierra.
-fn tras_lo_comprimido(resto: &[u8]) -> Option<&[u8]> {
-    let fin = resto
-        .windows(2)
-        .position(|par| par[0] == 0xFF && !matches!(par[1], 0x00 | 0xD0..=0xD7 | 0xFF))?;
-    Some(&resto[fin..])
 }
 
 /// Ancho, alto y colores; `None` si no es un JPG de los que `DCTDecode` sabe leer.
 fn medidas(segmentos: &[Segmento]) -> Option<(u32, u32, u8)> {
-    let barrido = segmentos.iter().position(|&(marca, _)| marca == BARRIDO)?;
-    let mut marcos = segmentos[..barrido].iter().filter(|&&(marca, _)| {
-        matches!(marca, 0xC0..=0xCF) && !matches!(marca, 0xC4 | 0xC8 | 0xCC)
+    let barrido = segmentos.iter().position(|uno| uno.codigo == BARRIDO)?;
+    let mut marcos = segmentos[..barrido].iter().filter(|uno| {
+        matches!(uno.codigo, 0xC0..=0xCF) && !matches!(uno.codigo, 0xC4 | 0xC8 | 0xCC)
     });
-    let &(marca, datos) = marcos.next()?;
-    if marca > MARCO_PROGRESIVO || marcos.next().is_some() {
+    let marco = marcos.next()?;
+    if marco.codigo > MARCO_PROGRESIVO || marcos.next().is_some() {
         return None;
     }
     let &[
@@ -229,7 +198,7 @@ fn medidas(segmentos: &[Segmento]) -> Option<(u32, u32, u8)> {
         w2,
         colores @ (1 | 3 | 4),
         ref componentes @ ..,
-    ] = datos
+    ] = marco.datos
     else {
         return None;
     };
@@ -246,8 +215,8 @@ fn datos_de<'a>(
 ) -> impl Iterator<Item = &'a [u8]> {
     segmentos
         .iter()
-        .filter(move |&&(marca, _)| marca == buscada)
-        .filter_map(move |&(_, datos)| datos.strip_prefix(firma))
+        .filter(move |uno| uno.codigo == buscada)
+        .filter_map(move |uno| uno.datos.strip_prefix(firma))
 }
 
 fn orientacion_exif(tiff: &[u8]) -> Option<u16> {
@@ -284,7 +253,7 @@ fn orientacion_exif(tiff: &[u8]) -> Option<u16> {
 /// El perfil de color, juntando en orden sus partes. `None` si faltan partes o si no es de tantos
 /// colores como la imagen, porque un `ICCBased` así quedaría mal formado.
 fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
-    let mut partes: Vec<&[u8]> = datos_de(segmentos, APP2, b"ICC_PROFILE\0").collect();
+    let mut partes: Vec<&[u8]> = datos_de(segmentos, APP2, FIRMA_DE_PERFIL).collect();
     partes.sort_by_key(|parte| parte.first().copied());
     let total = u8::try_from(partes.len()).ok()?;
     let mut perfil = Vec::new();
@@ -297,6 +266,9 @@ fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    const INICIO: u8 = 0xD8;
+    const FIN: u8 = 0xD9;
 
     type Punto = (f64, f64);
 
@@ -516,6 +488,37 @@ mod pruebas {
             vec![0xFF, 0xFF],
         ]);
         assert!(desde_jpg(&progresivo).is_ok());
+    }
+
+    #[test]
+    fn todo_jpg_que_entra_se_sabe_limpiar() {
+        let relleno = |partes: &[Vec<u8>]| partes.join([0xFF; 3].as_slice());
+        let (datos, marco) = (exif(6, true), marco(0xC2, 8, 40, 20, 3));
+        let de_varios_barridos = [marco.clone(), barrido(), barrido(), barrido()];
+        let todo = [vec![], datos.clone(), marco, barrido(), barrido(), vec![]];
+        for jpg in [armado(&[relleno(&todo)]), armado(&de_varios_barridos)] {
+            assert!(desde_jpg(&jpg).is_ok());
+            let limpio = jpg::jpg_sin_datos(&jpg).unwrap();
+            assert!(!limpio.windows(4).any(|trozo| trozo == b"Exif"));
+            assert!(desde_jpg(&limpio).is_ok());
+            let barridos = |jpg: &[u8]| {
+                let leido = jpg::leer(jpg).unwrap();
+                let suyos = leido.segmentos.iter().filter(|uno| uno.codigo == BARRIDO);
+                suyos.count()
+            };
+            assert_eq!(barridos(&limpio), barridos(&jpg));
+        }
+    }
+
+    #[test]
+    fn una_imagen_muy_delgada_mide_al_menos_tres_puntos() {
+        for (ancho, alto, esperada) in [(4000, 1, (792., 3.)), (1, 4000, (3., 792.))] {
+            let documento = desde_pixeles(&[9; 16_000], ancho, alto).unwrap();
+            assert_eq!(hoja(&documento), esperada);
+            assert_eq!(en_la_hoja(&documento, AD), esperada);
+        }
+        let de_lado = armado(&[exif(6, true), marco(0xC0, 8, 4000, 1, 3), barrido()]);
+        assert_eq!(hoja(&desde_jpg(&de_lado).unwrap()), (3., 792.));
     }
 
     #[test]

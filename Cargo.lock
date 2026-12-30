@@ -50,6 +50,7 @@ dependencies = [
 name = "armar"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "getrandom",
  "lopdf",
 ]

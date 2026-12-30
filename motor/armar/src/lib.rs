@@ -4,6 +4,7 @@ mod documento;
 mod errores;
 mod hoja;
 mod imagenes;
+mod jpg;
 mod lectura;
 mod limpieza;
 mod sellos;

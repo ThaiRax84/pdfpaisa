@@ -1,5 +1,6 @@
 {
   "dependencias": [
+    { "pieza": "armar", "nombre": "flate2", "version": "=1.2.0", "porOmision": false, "funciones": [] },
     { "pieza": "armar", "nombre": "getrandom", "version": "=0.4.4", "porOmision": true, "funciones": [] },
     { "pieza": "armar", "nombre": "lopdf", "version": "=0.48.0", "porOmision": false, "funciones": [] },
     { "pieza": "dibujar", "nombre": "hayro", "version": "=0.10.0", "porOmision": true, "funciones": [] }
