@@ -72,8 +72,8 @@ export function crearDescarga({ pedidos, avisos }) {
     });
   }
 
-  async function enZip(lista, base) {
-    const empacado = await pedidos.empacar(lista);
+  async function enZip(lista, base, corte) {
+    const empacado = await pedidos.empacar(lista, { signal: corte });
     if (!empacado.ok) return empacado;
     return {
       ok: true,
@@ -83,21 +83,21 @@ export function crearDescarga({ pedidos, avisos }) {
     };
   }
 
-  function enPdf({ salidas: hechos }, { salidas, base }) {
+  function enPdf({ salidas: hechos }, { salidas, base }, corte) {
     if (hechos.length === 1) {
       const cuantos = plural(salidas[0].length, 'hoja', 'hojas');
       return { ok: true, datos: hechos[0], nombre: nombreDeSalida(base, 'pdf'), cuantos };
     }
     const lista = hechos.map((bytes, i) => ({ nombre: nombreDeSalida(base, 'pdf', i + 1, hechos.length), bytes }));
-    return enZip(lista, base);
+    return enZip(lista, base, corte);
   }
 
   async function enImagenes(hojas, { formato, ppp, base }, corte) {
     const hechas = [];
     for (const [i, hoja] of hojas.entries()) {
-      avance(`Armando las imágenes: hoja ${i + 1} de ${hojas.length}`, i, hojas.length);
-      const imagen = await hojaAImagen(pedidos, hoja, { ppp, tipo: formato });
       if (corte.aborted) return CANCELADO;
+      avance(`Armando las imágenes: hoja ${i + 1} de ${hojas.length}`, i, hojas.length);
+      const imagen = await hojaAImagen(pedidos, hoja, { ppp, tipo: formato, signal: corte });
       if (!imagen.ok) return { ...imagen, archivo: hoja.archivo };
       hechas.push(imagen.datos);
     }
@@ -110,13 +110,13 @@ export function crearDescarga({ pedidos, avisos }) {
         bytes: new Uint8Array(await imagen.arrayBuffer()),
       })),
     );
-    return enZip(lista, base);
+    return enZip(lista, base, corte);
   }
 
   // El número y la marca los escribe el motor en un PDF de paso, que no llega a la mesa, y de ahí
   // salen las imágenes: así salen iguales que en el PDF.
   async function deSellado(pdf, trabajo, corte) {
-    const agregado = await pedidos.agregar(pdf);
+    const agregado = await pedidos.agregar(pdf, { signal: corte });
     if (!agregado.ok) return agregado;
     const { clave, paginas } = agregado;
     try {
@@ -131,14 +131,14 @@ export function crearDescarga({ pedidos, avisos }) {
     const { formato, salidas, sellos } = trabajo;
     const esPdf = formato === 'pdf';
     if (!esPdf && !sellos.numerar && !sellos.marca) return enImagenes(salidas.flat(), trabajo, corte);
-    const armado = await pedidos.exportar(paraExportar(esPdf ? salidas : [salidas.flat()]), sellos);
-    if (corte.aborted) return CANCELADO;
+    const pedido = paraExportar(esPdf ? salidas : [salidas.flat()]);
+    const armado = await pedidos.exportar(pedido, sellos, { signal: corte });
     if (!armado.ok) return armado;
     // En una imagen no hay campos que llenar: ahí ese aviso no dice nada.
     const visto = { ...armado, formularios: esPdf && armado.formularios };
     const hayQuePreguntar = visto.camposSinDibujo > 0 || visto.dudas;
     if (hayQuePreguntar && !(await preguntar(visto, corte))) return CANCELADO;
-    const hecho = await (esPdf ? enPdf(armado, trabajo) : deSellado(armado.salidas[0], trabajo, corte));
+    const hecho = await (esPdf ? enPdf(armado, trabajo, corte) : deSellado(armado.salidas[0], trabajo, corte));
     return { ...hecho, formularios: visto.formularios };
   }
 
@@ -175,7 +175,6 @@ export function crearDescarga({ pedidos, avisos }) {
     avance(queArma(trabajo));
     $('[data-accion="cancelar-armado"]').focus();
     const hecho = await intentar(trabajo, corte);
-    // El motor no se puede detener a media exportación: lo que llegue de una cancelada se tira.
     if (corte.aborted) return;
     if (hecho.ok) return entregar(hecho);
     reposo();

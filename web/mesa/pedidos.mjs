@@ -8,20 +8,25 @@ const LIMITE_EXPORTAR = 5 * 60_000;
 const INSERVIBLE = new Set(['tardo-demasiado', 'motor-detenido']);
 const UNA_HOJA = [[{ archivo: 0, pagina: 1, giro: 0 }]];
 const CANCELADO = Object.freeze({ ok: false, error: 'cancelado' });
+const SIN_CORTE = new AbortController().signal;
 
 let ultimoId = 0;
 
 const nuevoWorker = () => new Worker(MOTOR, { type: 'module' });
 
+const cortado = (cortes) => cortes.some(({ aborted }) => aborted);
+
 // Contesta una sola vez: con la respuesta del motor o con el motivo por el que no va a llegar.
-function preguntar(worker, pedido, { limite, corte, transferir = [] }) {
+// Basta con que se corte uno de los `cortes`: `AbortSignal.any` falta en navegadores que sí pueden
+// con el motor.
+function preguntar(worker, pedido, { limite, cortes, transferir = [] }) {
   const id = ++ultimoId;
   return new Promise((listo) => {
     const terminar = (respuesta) => {
       clearTimeout(reloj);
       worker.removeEventListener('message', alContestar);
       worker.removeEventListener('error', alFallar);
-      corte.removeEventListener('abort', alCortar);
+      for (const corte of cortes) corte.removeEventListener('abort', alCortar);
       listo(respuesta);
     };
     const alContestar = ({ data: { id: suyo, ...respuesta } }) => {
@@ -35,16 +40,16 @@ function preguntar(worker, pedido, { limite, corte, transferir = [] }) {
     const reloj = setTimeout(terminar, limite, { ok: false, error: 'tardo-demasiado' });
     worker.addEventListener('message', alContestar);
     worker.addEventListener('error', alFallar);
-    corte.addEventListener('abort', alCortar);
+    for (const corte of cortes) corte.addEventListener('abort', alCortar);
     worker.postMessage({ id, ...pedido }, transferir);
   });
 }
 
-async function enWorkerNuevo(pedido, corte, transferir) {
-  if (corte.aborted) return CANCELADO;
+async function enWorkerNuevo(pedido, cortes, transferir) {
+  if (cortado(cortes)) return CANCELADO;
   const worker = nuevoWorker();
   try {
-    return await preguntar(worker, pedido, { limite: LIMITE_EXPORTAR, corte, transferir });
+    return await preguntar(worker, pedido, { limite: LIMITE_EXPORTAR, cortes, transferir });
   } finally {
     worker.terminate();
   }
@@ -108,7 +113,7 @@ function crearDibujante(corte) {
   async function hablar(pedido) {
     if (corte.aborted) return CANCELADO;
     worker ??= nuevoWorker();
-    const respuesta = await preguntar(worker, pedido, { limite: LIMITE_DIBUJO, corte });
+    const respuesta = await preguntar(worker, pedido, { limite: LIMITE_DIBUJO, cortes: [corte] });
     if (INSERVIBLE.has(respuesta.error)) soltar();
     return respuesta;
   }
@@ -134,7 +139,7 @@ function crearDibujante(corte) {
   }
 
   return {
-    abrir: (clave, bytes) => cola.encolar(() => abrirAhora(clave, bytes), { clave }),
+    abrir: (clave, bytes, signal) => cola.encolar(() => abrirAhora(clave, bytes), { clave, signal }),
     pedir: (clave, bytes, pedido, opciones) =>
       cola.encolar(() => conAbierto(clave, bytes, pedido), { ...opciones, clave }),
     cerrar(clave) {
@@ -145,14 +150,15 @@ function crearDibujante(corte) {
 }
 
 // Una imagen entra como un PDF de una hoja: de ahí en adelante todo la trata como a los demás.
-async function aPdf(tipo, bytes, corte) {
+async function aPdf(tipo, bytes, cortes) {
+  if (cortado(cortes)) return CANCELADO;
   const preparado = await paraMotor({ tipo, bytes });
   if (!preparado.ok) return preparado;
   const { archivo } = preparado;
   // Lo que se acaba de crear se entrega; los bytes de la persona se copian.
   const entregados = archivo.bytes === bytes ? [] : [archivo.bytes.buffer];
   const pedido = { accion: 'exportar', archivos: [archivo], salidas: conNumeros(UNA_HOJA) };
-  const { ok, error, salidas } = await enWorkerNuevo(pedido, corte, entregados);
+  const { ok, error, salidas } = await enWorkerNuevo(pedido, cortes, entregados);
   return ok ? { ok, bytes: salidas[0] } : { ok, error };
 }
 
@@ -174,21 +180,26 @@ export function crearPedidos() {
   let taller = crearTaller();
   let ultimaClave = 0;
 
-  async function agregar(original) {
+  // Al cortarse `signal`, lo que haya entrado se suelta y contesta «cancelado».
+  async function agregar(original, { signal = SIN_CORTE } = {}) {
     const { archivos, dibujante, conversiones, corte } = taller;
+    const cortes = [corte, signal];
     const conocido = await reconocer(original);
     if (!conocido.ok) return conocido;
     const { tipo } = conocido;
     const listo =
       tipo === 'pdf'
         ? { ok: true, bytes: original }
-        : await conversiones.encolar(() => aPdf(tipo, original, corte), { signal: corte });
+        : await conversiones.encolar(() => aPdf(tipo, original, cortes), { signal });
     if (!listo.ok) return listo;
     const { bytes } = listo;
     const clave = ++ultimaClave;
-    const abierto = await dibujante.abrir(clave, bytes);
+    const abierto = await dibujante.abrir(clave, bytes, signal);
     if (!abierto.ok) return abierto;
-    if (corte.aborted) return CANCELADO;
+    if (cortado(cortes)) {
+      dibujante.cerrar(clave);
+      return CANCELADO;
+    }
     archivos.set(clave, bytes);
     return { ok: true, clave, tipo, paginas: abierto.paginas };
   }
@@ -201,7 +212,8 @@ export function crearPedidos() {
   }
 
   // `numerar.inicio` es el número de la primera hoja; el de cada salida lo decide `conNumeros`.
-  async function exportar({ claves, salidas }, { numerar, marca } = {}) {
+  // Al cortarse `signal` se termina su worker: el motor no se puede detener a media exportación.
+  async function exportar({ claves, salidas }, { numerar, marca } = {}, { signal = SIN_CORTE } = {}) {
     const { archivos, corte } = taller;
     if (!claves.every((clave) => archivos.has(clave))) return CANCELADO;
     const { inicio, ...estilo } = numerar ?? {};
@@ -212,7 +224,7 @@ export function crearPedidos() {
       numerar: numerar && estilo,
       marca,
     };
-    const respuesta = await enWorkerNuevo(pedido, corte);
+    const respuesta = await enWorkerNuevo(pedido, [corte, signal]);
     if (respuesta.archivo === undefined) return respuesta;
     return { ...respuesta, archivo: claves[respuesta.archivo] };
   }
@@ -221,7 +233,7 @@ export function crearPedidos() {
     agregar,
     dibujar: (clave, pagina, ancho, opciones) =>
       pedirHoja(clave, { accion: 'dibujar', pagina, ancho }, opciones),
-    medir: (clave, pagina) => pedirHoja(clave, { accion: 'medir', pagina }),
+    medir: (clave, pagina, opciones) => pedirHoja(clave, { accion: 'medir', pagina }, opciones),
     // Solo cuando el archivo ya no puede volver: ver `archivosEnUso` en documento.mjs.
     async soltar(clave) {
       if (taller.archivos.delete(clave)) await taller.dibujante.cerrar(clave);
@@ -232,6 +244,7 @@ export function crearPedidos() {
       taller = crearTaller();
     },
     exportar,
-    empacar: (lista) => enWorkerNuevo({ accion: 'empacar', archivos: lista }, taller.corte),
+    empacar: (lista, { signal = SIN_CORTE } = {}) =>
+      enWorkerNuevo({ accion: 'empacar', archivos: lista }, [taller.corte, signal]),
   };
 }

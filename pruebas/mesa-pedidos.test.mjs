@@ -337,3 +337,40 @@ test('exportar tiene 5 minutos; empacar también usa un worker nuevo', async () 
   assert.deepEqual(ultimo().recibidos[0].archivos, lista);
   assert.equal(ultimo().vivo, false);
 });
+
+test('cortar la señal de un pedido termina su worker y deja los demás', async () => {
+  const pedidos = await conPdf();
+  const cancelado = { ok: false, error: 'cancelado' };
+  const lista = [{ nombre: 'a.pdf', bytes: PDF }];
+  const enSuWorker = [
+    (opciones) => pedidos.exportar({ claves: [1], salidas: UNA_HOJA }, {}, opciones),
+    (opciones) => pedidos.empacar(lista, opciones),
+    (opciones) => pedidos.agregar(JPG, opciones),
+  ];
+  for (const pedir of enSuWorker) {
+    const control = new AbortController();
+    const cortada = pedir({ signal: control.signal });
+    await turno();
+    const suyo = ultimo();
+    assert.notEqual(suyo, workers[0]);
+    control.abort();
+    assert.deepEqual(await cortada, cancelado);
+    assert.equal(suyo.vivo, false);
+    const antes = workers.length;
+    assert.deepEqual(await pedir({ signal: control.signal }), cancelado);
+    assert.equal(workers.length, antes, 'cortada desde antes, no estrena worker');
+  }
+  assert.ok(workers[0].vivo, 'el que dibuja sigue');
+});
+
+test('un PDF que se corta mientras abre se cierra y no queda registrado', async () => {
+  const pedidos = await conPdf();
+  const control = new AbortController();
+  const cortado = pedidos.agregar(PDF, { signal: control.signal });
+  await turno();
+  control.abort();
+  assert.deepEqual(await contestando(cortado, { ok: true, paginas: 9 }), { ok: false, error: 'cancelado' });
+  await turno();
+  assert.deepEqual(enviados(ultimo()), ['abrir 1', 'abrir 2', 'cerrar 2']);
+  assert.deepEqual(await pedidos.dibujar(2, 1, 100), { ok: false, error: 'cancelado' });
+});

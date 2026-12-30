@@ -64,10 +64,10 @@ export async function aImagen({ ancho, alto, imagen }, tipo, giro = 0) {
 }
 
 // PDF a imagen: la hoja como se ve en la mesa, a 100, 150 o 300 puntos por pulgada.
-export async function hojaAImagen(pedidos, { archivo, pagina, giro }, { ppp, tipo }) {
-  const medida = await pedidos.medir(archivo, pagina);
+export async function hojaAImagen(pedidos, { archivo, pagina, giro }, { ppp, tipo, signal }) {
+  const medida = await pedidos.medir(archivo, pagina, { signal });
   if (!medida.ok) return medida;
-  const dibujo = await pedidos.dibujar(archivo, pagina, anchoAPpp(medida, ppp));
+  const dibujo = await pedidos.dibujar(archivo, pagina, anchoAPpp(medida, ppp), { signal });
   if (!dibujo.ok) return dibujo;
   return { ok: true, datos: await aImagen(dibujo, tipo, giro) };
 }

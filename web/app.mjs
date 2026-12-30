@@ -321,7 +321,8 @@ function quitar(claves) {
 function quitarDocumento(boton) {
   const { archivo } = boton.closest('.ceja').dataset;
   if (archivo === undefined) {
-    const { nombre } = estado.abriendo;
+    const { nombre, cancelar } = estado.abriendo;
+    cancelar();
     estado.abriendo = null;
     pintar();
     return avisos.decir(`Se canceló ${nombre}.`);
@@ -393,25 +394,22 @@ function bajar() {
 
 /* ---------- Agregar y vaciar ---------- */
 
-async function leerYAgregar(archivo) {
+async function leerYAgregar(archivo, signal) {
   try {
-    return await pedidos.agregar(new Uint8Array(await archivo.arrayBuffer()));
+    return await pedidos.agregar(new Uint8Array(await archivo.arrayBuffer()), { signal });
   } catch (error) {
     console.error(error);
     return { ok: false, error: 'no-se-leyo' };
   }
 }
 
-async function agregar(archivo, corte, puestas) {
+async function agregar(archivo, puestas) {
   const este = identidadNueva(archivo.name);
-  estado.abriendo = este;
+  const control = new AbortController();
+  estado.abriendo = { ...este, cancelar: () => control.abort() };
   pintar();
-  const respuesta = await leerYAgregar(archivo);
-  // Si se canceló o se vació la mesa mientras abría, lo que haya entrado se suelta.
-  if (corte.aborted || estado.abriendo !== este) {
-    if (respuesta.ok) pedidos.soltar(respuesta.clave);
-    return;
-  }
+  const respuesta = await leerYAgregar(archivo, control.signal);
+  if (control.signal.aborted) return;
   estado.abriendo = null;
   if (respuesta.ok) {
     const { clave, tipo, paginas } = respuesta;
@@ -431,7 +429,7 @@ async function abrirUno(archivo, corte, puestas) {
   const abre = !pesado || (await avisos.preguntarPesado(archivo, enPantallaTactil, corte));
   if (corte.aborted) return;
   estado.porAbrir -= 1;
-  if (abre) await agregar(archivo, corte, puestas);
+  if (abre) await agregar(archivo, puestas);
   else pintar();
 }
 
@@ -456,6 +454,7 @@ function recibir(archivos) {
 function vaciarMesa() {
   $('#d-vaciar').close();
   tanda.abort();
+  estado.abriendo?.cancelar();
   tanda = new AbortController();
   turno = Promise.resolve();
   descarga.reposo();
