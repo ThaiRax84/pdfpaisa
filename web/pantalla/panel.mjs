@@ -212,7 +212,8 @@ export function crearPanel({ leer, hacer, lamina }) {
     const imagen = formato !== 'pdf';
     formulario.querySelector(`input[name="modo"][value="${modo}"]`).checked = true;
     formulario.querySelector(`input[name="formato"][value="${formato}"]`).checked = true;
-    if (document.activeElement !== rangos) rangos.value = escritos;
+    // Volver a poner lo mismo movería el cursor de quien está escribiendo.
+    if (rangos.value !== escritos) rangos.value = escritos;
     $('#t-todo').textContent = imagen ? 'Todas las hojas' : 'Todo en un PDF';
     $('#n-elegidas').textContent = elegidas || '';
     for (const renglon of document.querySelectorAll('.solo-pdf')) renglon.hidden = imagen;

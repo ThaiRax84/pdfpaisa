@@ -18,7 +18,7 @@ import {
 import { crearPedidos } from './mesa/pedidos.mjs';
 import { copiaDe, crearAvisos, plural } from './pantalla/avisos.mjs';
 import { crearDescarga } from './pantalla/descarga.mjs';
-import { cortarDespues, crearHojas } from './pantalla/hojas.mjs';
+import { cortarDespues, crearHojas, seguirHojas } from './pantalla/hojas.mjs';
 import { crearPanel, opcionesIniciales, salidasDe, sellosPara } from './pantalla/panel.mjs';
 
 // Los mismos pasos que guarda la mesa: así cada paso de aquí tiene el suyo allá.
@@ -196,6 +196,7 @@ function ponerMesa(mesa) {
 function cambiarMesa(mesa) {
   if (mesa === estado.mesa) return false;
   anotar(true);
+  Object.assign(estado.opciones, seguirHojas(estado.mesa, mesa, estado.opciones));
   ponerMesa(mesa);
   return true;
 }

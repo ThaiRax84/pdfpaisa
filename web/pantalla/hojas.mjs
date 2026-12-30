@@ -1,7 +1,7 @@
 // La cuadrícula: las hojas con sus miniaturas, cortarlas, arrastrarlas, verlas en grande y el teclado.
 import { aImagen, anchoAPpp } from '../mesa/salida.mjs';
 import { copiaDe, plural } from './avisos.mjs';
-import { claveDeSellos, comoSeVe, pintarPagina, pintarSellos } from './panel.mjs';
+import { claveDeSellos, comoSeVe, pintarPagina, pintarSellos, salidasDe } from './panel.mjs';
 
 const CONSERVADAS = 120;
 // Antes de medir una hoja se le guarda el hueco de una carta.
@@ -13,16 +13,26 @@ const PRESION_LARGA = 380;
 
 const columnasDe = (lista) => getComputedStyle(lista).gridTemplateColumns.split(' ').length;
 
+// De cada archivo que saldría, el lugar en la mesa de su primera y su última hoja.
+function tramosDe(salidas, hojas) {
+  const lugar = new Map(hojas.map(({ clave }, i) => [clave, i + 1]));
+  return salidas.map((salida) => [lugar.get(salida[0].clave), lugar.get(salida.at(-1).clave)]);
+}
+
 const enTexto = (tramos) => tramos.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(', ');
+
+// Un solo tramo con todas las hojas es lo mismo que no cortar.
+function enOpciones(tramos, total) {
+  const entero = tramos.length === 1 && tramos[0][0] === 1 && tramos[0][1] === total;
+  return entero || !tramos.length ? { modo: 'todo' } : { modo: 'rangos', rangos: enTexto(tramos) };
+}
 
 // Corta, o vuelve a pegar, después de la hoja del lugar `i`. Los cortes son el texto de los rangos:
 // devuelve las opciones que quedan, o solo lo que hay que decir si ahí no se puede.
 export function cortarDespues({ hojas }, { salidas, error }, modo, i) {
   const [p, n] = [i + 1, hojas.length];
   if (p >= n) return { dicho: 'La última hoja no tiene nada después para cortar.' };
-  const lugar = new Map(hojas.map(({ clave }, k) => [clave, k + 1]));
-  const vigentes = error || modo === 'elegidas' ? [hojas] : salidas;
-  const tramos = vigentes.map((salida) => [lugar.get(salida[0].clave), lugar.get(salida.at(-1).clave)]);
+  const tramos = tramosDe(error || modo === 'elegidas' ? [hojas] : salidas, hojas);
   const partido = tramos.findIndex(([a, b]) => a <= p && p < b);
   let dicho;
   if (partido >= 0) {
@@ -37,9 +47,28 @@ export function cortarDespues({ hojas }, { salidas, error }, modo, i) {
     tramos.splice(luego, 1);
     dicho = `Las hojas ${p} y ${p + 1} quedan en el mismo PDF.`;
   }
-  const entera = tramos.length === 1 && tramos[0][0] === 1 && tramos[0][1] === n;
-  const reparto = entera ? { modo: 'todo' } : { modo: 'rangos', rangos: enTexto(tramos) };
-  return { dicho, cambio: { formato: 'pdf', ...reparto } };
+  return { dicho, cambio: { formato: 'pdf', ...enOpciones(tramos, n) } };
+}
+
+// Los cortes son de las hojas. Al quitar, cada tramo pierde las que salieron; al agregar, las nuevas
+// entran donde esté la última. Al mover o girar siguen las mismas y el corte se queda en su lugar.
+// Devuelve las opciones que cambian: un texto que todavía dice lo mismo, o que no vale, no se toca.
+export function seguirHojas(antes, despues, opciones) {
+  const total = despues.hojas.length;
+  if (opciones.modo !== 'rangos' || total === antes.hojas.length) return {};
+  const { salidas, error } = salidasDe(antes, opciones);
+  if (error) return {};
+  const [habia, hay] = [antes, despues].map(({ hojas }) => new Set(hojas.map(({ clave }) => clave)));
+  const ultima = antes.hojas.at(-1);
+  const nuevas = despues.hojas.filter(({ clave }) => !habia.has(clave));
+  const siguen = salidas.map((salida) => [
+    ...salida.filter(({ clave }) => hay.has(clave)),
+    ...(salida.at(-1) === ultima ? nuevas : []),
+  ]);
+  const quedan = enOpciones(tramosDe(siguen.filter(({ length }) => length), despues.hojas), total);
+  const escrito = salidasDe(despues, opciones);
+  const dice = escrito.error ? '' : enTexto(tramosDe(escrito.salidas, despues.hojas));
+  return dice === quedan.rangos ? {} : quedan;
 }
 
 // Para cada hoja que va: su lugar en la descarga, en qué archivo cae y si ahí empieza o termina.
