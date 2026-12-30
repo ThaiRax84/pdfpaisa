@@ -27,6 +27,10 @@ const TEXTOS = {
       `«${nombre}» no es una imagen que podamos abrir`,
       'Guárdala de nuevo como JPG o PNG y agrégala otra vez.',
     ],
+    vacio: (nombre) => [
+      `«${nombre}» está vacío`,
+      'Vuelve a descargarlo de donde lo sacaste o pide otra copia, y agrégalo de nuevo.',
+    ],
     'tipo-desconocido': (nombre) => [
       `«${nombre}» no es PDF, JPG ni PNG`,
       'Guárdalo como PDF desde el programa donde lo hiciste y vuelve a agregarlo.',

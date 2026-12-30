@@ -133,6 +133,7 @@ async function abrirImagen(tipo, bytes) {
 }
 
 export async function reconocer(bytes) {
+  if (!bytes.length) return { ok: false, error: 'vacio' };
   const tipo = tipoDe(bytes);
   if (!tipo) return { ok: false, error: 'tipo-desconocido' };
   if (DIRECTOS.has(tipo)) return { ok: true, tipo };
