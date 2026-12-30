@@ -182,7 +182,13 @@ function exportar(motor, pedido) {
   const total = motor.exportar();
   if (total < 0) return fallo(total);
   const hechas = Array.from({ length: total }, (_, i) => leerSalida(motor, i));
-  return { ok: true, salidas: hechas, formularios };
+  return {
+    ok: true,
+    salidas: hechas,
+    formularios,
+    dudas: motor.dudas() === 1,
+    camposSinDibujo: motor.campos_sin_dibujo(),
+  };
 }
 
 function empacar(motor, { archivos }) {

@@ -1,46 +1,40 @@
 use crate::errores::{NO_ES_PDF, Resultado};
 use crate::hoja::{Agregador, agregar_recursos, copia_de};
-use crate::lectura::{caja, con_area, lista, nombre, numero, resolver};
+use crate::lectura::{caja, con_area, heredado, lista, nombre, numero, resolver};
+use crate::limpieza::se_queda;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
+use std::collections::HashSet;
 
 const OCULTO: i64 = 1 << 1;
 const NO_SE_VE: i64 = 1 << 5;
 
-/// Cómo se ve un campo y dónde.
+/// Cómo se ve una anotación y dónde.
 struct Pintura {
     apariencia: ObjectId,
+    caja: [f64; 4],
     /// Matriz que lleva la apariencia a su lugar en la hoja.
     lugar: [f64; 6],
     capa: Option<Object>,
 }
 
 /// Vuelve parte de la hoja lo que se ve de cada campo y quita los campos, con su nombre y su valor.
-/// Sin el `AcroForm`, que lleva a las demás páginas, algunos visores no los muestran.
+/// Sin el `AcroForm`, que lleva a las demás páginas, algunos visores no los muestran. Devuelve
+/// cuántos tenían valor y no traían con qué dibujarse.
 pub fn pintar(
     documento: &mut Document,
     pagina: ObjectId,
     agregador: &mut Agregador,
-) -> Resultado<()> {
+    conservadas: &HashSet<ObjectId>,
+) -> Resultado<usize> {
     let Ok(hoja) = documento.get_dictionary(pagina) else {
-        return Ok(());
+        return Ok(0);
     };
-    let es_campo = |anotacion: &&Object| {
-        resolver(documento, anotacion)
-            .as_dict()
-            .is_ok_and(|anotacion| nombre(documento, anotacion, b"Subtype") == Some(b"Widget"))
-    };
-    let (campos, otras): (Vec<&Object>, Vec<&Object>) =
-        lista(documento, hoja, b"Annots").iter().partition(es_campo);
-    if campos.is_empty() {
-        return Ok(());
+    let (pinturas, quedan, sin_dibujo) = separar(documento, hoja, conservadas);
+    if pinturas.is_empty() && quedan.is_none() {
+        return Ok(sin_dibujo);
     }
-    let pinturas: Vec<Pintura> = campos
-        .into_iter()
-        .filter_map(|campo| pintura(documento, resolver(documento, campo).as_dict().ok()?))
-        .collect();
-    let otras: Vec<Object> = otras.into_iter().cloned().collect();
-    let mut recursos = copia_de(documento, hoja.get(b"Resources").ok())?;
+    let mut recursos = copia_de(documento, hoja.get(b"Resources").ok());
 
     for pintura in &pinturas {
         if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&pintura.apariencia) {
@@ -48,29 +42,96 @@ pub fn pintar(
             flujo.dict.set("Subtype", "Form");
         }
     }
-    if let Ok(hoja) = documento.get_dictionary_mut(pagina) {
-        hoja.set("Annots", otras);
+    if let (Ok(hoja), Some(quedan)) = (documento.get_dictionary_mut(pagina), quedan) {
+        hoja.set("Annots", quedan);
     }
-    if pinturas.is_empty() {
-        return Ok(());
+    if !pinturas.is_empty() {
+        let dibujo = dibujar(documento, &mut recursos, pinturas)?;
+        agregador.agregar(documento, pagina, dibujo, recursos.into())?;
     }
-    let dibujo = dibujar(documento, &mut recursos, pinturas)?;
-    agregador.agregar(documento, pagina, dibujo, recursos.into())
+    Ok(sin_dibujo)
 }
 
-/// `None` si el campo no se ve.
-fn pintura(documento: &Document, campo: &Dictionary) -> Option<Pintura> {
-    let banderas = campo
+/// Lo que se pinta, de abajo arriba; las anotaciones que quedan, si alguna se va, y cuántos campos
+/// con valor no traen dibujo.
+fn separar(
+    documento: &Document,
+    hoja: &Dictionary,
+    conservadas: &HashSet<ObjectId>,
+) -> (Vec<Pintura>, Option<Vec<Object>>, usize) {
+    let anotaciones = lista(documento, hoja, b"Annots");
+    let mut pinturas: Vec<Pintura> = Vec::new();
+    let mut quedan = Vec::new();
+    let mut sin_dibujo = 0;
+    for entrada in anotaciones.iter().rev() {
+        let anotacion = resolver(documento, entrada).as_dict().ok();
+        let campo =
+            anotacion.filter(|de| nombre(documento, de, b"Subtype") == Some(b"Widget".as_slice()));
+        if let Some(campo) = campo {
+            match pintura(documento, campo) {
+                Some(pintura) => pinturas.push(pintura),
+                None => sin_dibujo += usize::from(dice_algo(documento, campo)),
+            }
+            continue;
+        }
+        // Lo que estaba debajo de algo que se pinta quedaría encima si siguiera como anotación.
+        let debajo = anotacion
+            .filter(|_| !pinturas.is_empty())
+            .filter(|de| se_queda(documento, de, conservadas))
+            .and_then(|de| pintura(documento, de))
+            .filter(|una| pinturas.iter().any(|otra| se_cruzan(una.caja, otra.caja)));
+        match debajo {
+            Some(pintura) => pinturas.push(pintura),
+            None => quedan.push(entrada.clone()),
+        }
+    }
+    pinturas.reverse();
+    quedan.reverse();
+    let quedan = (quedan.len() < anotaciones.len()).then_some(quedan);
+    (pinturas, quedan, sin_dibujo)
+}
+
+fn se_cruzan(una: [f64; 4], otra: [f64; 4]) -> bool {
+    una[0] < otra[2] && otra[0] < una[2] && una[1] < otra[3] && otra[1] < una[3]
+}
+
+fn no_se_ve(documento: &Document, anotacion: &Dictionary) -> bool {
+    anotacion
         .get(b"F")
         .and_then(|banderas| resolver(documento, banderas).as_i64())
-        .unwrap_or(0);
-    if banderas & (OCULTO | NO_SE_VE) != 0 {
+        .is_ok_and(|banderas| banderas & (OCULTO | NO_SE_VE) != 0)
+}
+
+/// Si es un campo de texto o de lista a la vista y con valor, suyo o de su padre.
+fn dice_algo(documento: &Document, campo: &Dictionary) -> bool {
+    let suyo =
+        |clave: &[u8]| heredado(documento, campo, clave).map(|valor| resolver(documento, valor));
+    let escribe = suyo(b"FT")
+        .and_then(|clase| clase.as_name().ok())
+        .is_some_and(|clase| matches!(clase, b"Tx" | b"Ch"));
+    let vacio = match suyo(b"V") {
+        None | Some(Object::Null) => true,
+        Some(Object::String(texto, _)) => matches!(texto.as_slice(), b"" | b"\xFE\xFF"),
+        Some(Object::Array(elegidos)) => elegidos.is_empty(),
+        Some(_) => false,
+    };
+    escribe
+        && !vacio
+        && !no_se_ve(documento, campo)
+        && caja(documento, campo.get(b"Rect").ok()).is_some()
+}
+
+/// `None` si la anotación no se ve o no trae apariencia.
+fn pintura(documento: &Document, anotacion: &Dictionary) -> Option<Pintura> {
+    if no_se_ve(documento, anotacion) {
         return None;
     }
-    let apariencias = resolver(documento, campo.get(b"AP").ok()?).as_dict().ok()?;
+    let apariencias = resolver(documento, anotacion.get(b"AP").ok()?)
+        .as_dict()
+        .ok()?;
     let mut normal = apariencias.get(b"N").ok()?;
     if let Object::Dictionary(estados) = resolver(documento, normal) {
-        normal = estados.get(nombre(documento, campo, b"AS")?).ok()?;
+        normal = estados.get(nombre(documento, anotacion, b"AS")?).ok()?;
     }
     let Ok((Some(apariencia), Object::Stream(flujo))) = documento.dereference(normal) else {
         return None;
@@ -81,11 +142,12 @@ fn pintura(documento: &Document, campo: &Dictionary) -> Option<Pintura> {
     ) {
         return None;
     }
-    let destino = caja(documento, campo.get(b"Rect").ok())?;
+    let destino = caja(documento, anotacion.get(b"Rect").ok())?;
     Some(Pintura {
         apariencia,
+        caja: destino,
         lugar: encajar(caja_dibujada(documento, &flujo.dict)?, destino)?,
-        capa: campo.get(b"OC").ok().cloned(),
+        capa: anotacion.get(b"OC").ok().cloned(),
     })
 }
 
@@ -146,10 +208,10 @@ fn dibujar(
     pinturas: Vec<Pintura>,
 ) -> Resultado<Vec<u8>> {
     let apariencias = pinturas.iter().map(|pintura| pintura.apariencia.into());
-    let apariencias = agregar_recursos(documento, recursos, "XObject", "PaisaCampo", apariencias)?;
+    let apariencias = agregar_recursos(documento, recursos, "XObject", "PaisaCampo", apariencias);
     let capas = pinturas.iter().filter_map(|pintura| pintura.capa.clone());
     let mut capas =
-        agregar_recursos(documento, recursos, "Properties", "PaisaCapa", capas)?.into_iter();
+        agregar_recursos(documento, recursos, "Properties", "PaisaCapa", capas).into_iter();
     let mut operaciones = Vec::new();
     for (pintura, apariencia) in pinturas.into_iter().zip(apariencias) {
         let capa = pintura.capa.and_then(|_| capas.next());
@@ -174,6 +236,11 @@ fn dibujar(
 mod pruebas {
     use super::*;
     use lopdf::{Stream, dictionary};
+
+    fn pintar_todo(documento: &mut Document, hoja: ObjectId) -> usize {
+        let conservadas = HashSet::from([hoja]);
+        pintar(documento, hoja, &mut Agregador::default(), &conservadas).unwrap()
+    }
 
     fn lados(lados: [f64; 4]) -> Object {
         lados.map(Object::from).to_vec().into()
@@ -201,7 +268,7 @@ mod pruebas {
     /// Lo que se dibujó encima de la hoja; nada si el campo no se ve.
     fn pintado(forma: Dictionary, cambios: Dictionary) -> Option<Vec<Operation>> {
         let (mut documento, id) = hoja_con(forma, cambios);
-        pintar(&mut documento, id, &mut Agregador::default()).unwrap();
+        pintar_todo(&mut documento, id);
         let hoja = documento.get_dictionary(id).unwrap();
         assert_eq!(lista(&documento, hoja, b"Annots").len(), 1);
         let dibujo = lista(&documento, hoja, b"Contents").last()?;
@@ -291,7 +358,7 @@ mod pruebas {
         ];
         let hoja = documento.get_dictionary_mut(id).unwrap();
         hoja.set("Annots", casillas);
-        pintar(&mut documento, id, &mut Agregador::default()).unwrap();
+        pintar_todo(&mut documento, id);
         let recursos = documento.get_dictionary(id).unwrap().get(b"Resources");
         let formas = recursos
             .unwrap()
@@ -302,6 +369,102 @@ mod pruebas {
         assert_eq!(formas.as_dict().unwrap().len(), 1);
         let forma = documento.get_object(marcada).unwrap().as_stream().unwrap();
         assert_eq!(forma.dict.get(b"Subtype").unwrap(), &Object::from("Form"));
+    }
+
+    /// De varias anotaciones iguales salvo por su clase y su lugar: cuáles se pintan y cuáles quedan.
+    fn repartidas(anotaciones: &[(&str, [f64; 4])]) -> (Vec<String>, Vec<usize>) {
+        let mut documento = Document::with_version("1.7");
+        let todas: Vec<Object> = (0..)
+            .zip(anotaciones)
+            .map(|(numero, &(clase, lugar))| {
+                let forma = Stream::new(forma([0.0, 0.0, 9.0, 9.0]), Vec::new());
+                let apariencia = dictionary! { "N" => documento.add_object(forma) };
+                let anotacion = dictionary! {
+                    "Subtype" => clase, "Rect" => lados(lugar), "AP" => apariencia, "NM" => numero,
+                };
+                anotacion.into()
+            })
+            .collect();
+        let id = documento.add_object(dictionary! { "Type" => "Page", "Annots" => todas });
+        pintar_todo(&mut documento, id);
+        let hoja = documento.get_dictionary(id).unwrap();
+        let quedan = lista(&documento, hoja, b"Annots");
+        let quedan = quedan.iter().map(|una| {
+            let numero = una.as_dict().unwrap().get(b"NM").unwrap().as_i64();
+            numero.unwrap() as usize
+        });
+        let dibujo = lista(&documento, hoja, b"Contents").last();
+        let lugares = dibujo.map_or_else(Vec::new, |dibujo| {
+            let dibujo = resolver(&documento, dibujo).as_stream().unwrap();
+            let operaciones = Content::decode(&dibujo.content).unwrap().operations;
+            let lugares = operaciones.iter().filter(|una| una.operator == "cm");
+            lugares
+                .map(|una| una.operands[4].as_float_f64().unwrap().to_string())
+                .collect()
+        });
+        (lugares, quedan.collect())
+    }
+
+    #[test]
+    fn lo_que_estaba_debajo_de_un_campo_se_pinta_antes_que_el() {
+        let en = |x: f64| [x, 0.0, x + 9.0, 9.0];
+        let caso = |anotaciones: &[(&str, [f64; 4])], pintadas: &[&str], quedan: &[usize]| {
+            let (lugares, siguen) = repartidas(anotaciones);
+            assert_eq!(lugares, pintadas, "{anotaciones:?}");
+            assert_eq!(siguen, quedan, "{anotaciones:?}");
+        };
+        caso(&[("Stamp", en(1.0)), ("Widget", en(5.0))], &["1", "5"], &[]);
+        caso(&[("Widget", en(5.0)), ("Stamp", en(1.0))], &["5"], &[1]);
+        caso(&[("Stamp", en(50.0)), ("Widget", en(5.0))], &["5"], &[0]);
+        // La de hasta abajo solo toca a la de en medio, pero también quedaría encima de ella.
+        let tres = [
+            ("Stamp", en(20.0)),
+            ("Stamp", en(13.0)),
+            ("Widget", en(5.0)),
+        ];
+        caso(&tres, &["20", "13", "5"], &[]);
+        caso(&[("Stamp", en(1.0)), ("Stamp", en(1.0))], &[], &[0, 1]);
+        caso(
+            &[("FileAttachment", en(1.0)), ("Widget", en(1.0))],
+            &["1"],
+            &[0],
+        );
+    }
+
+    #[test]
+    fn cuenta_los_campos_con_valor_que_no_traen_dibujo() {
+        let valor = |clase: &str, valor: Object, banderas: i64| {
+            let mut campo = dictionary! { "FT" => clase, "V" => valor, "F" => banderas };
+            campo.set("AP", Object::Null);
+            campo
+        };
+        let hola = || Object::string_literal("hola");
+        let casos = [
+            (valor("Tx", hola(), 4), 1),
+            (valor("Ch", vec![hola()].into(), 0), 1),
+            (valor("Tx", hola(), 2), 0),
+            (valor("Tx", hola(), 32), 0),
+            (valor("Btn", "Si".into(), 0), 0),
+            (valor("Tx", Object::string_literal(""), 0), 0),
+            (valor("Ch", Vec::new().into(), 0), 0),
+            (valor("Tx", Object::Null, 0), 0),
+        ];
+        for (campo, esperado) in casos {
+            let (mut documento, id) = hoja_con(Dictionary::new(), campo.clone());
+            assert_eq!(pintar_todo(&mut documento, id), esperado, "{campo:?}");
+        }
+        let con_dibujo = dictionary! { "FT" => "Tx", "V" => hola() };
+        let (mut documento, id) = hoja_con(forma([0.0, 0.0, 9.0, 9.0]), con_dibujo);
+        assert_eq!(pintar_todo(&mut documento, id), 0);
+
+        let (mut documento, id) = hoja_con(Dictionary::new(), Dictionary::new());
+        let padre = documento.add_object(dictionary! { "FT" => "Tx", "V" => hola() });
+        let campo = dictionary! {
+            "Subtype" => "Widget", "Parent" => padre, "Rect" => lados([0.0, 0.0, 9.0, 9.0]),
+        };
+        let hoja = documento.get_dictionary_mut(id).unwrap();
+        hoja.set("Annots", vec![campo.into()]);
+        assert_eq!(pintar_todo(&mut documento, id), 1);
     }
 
     #[test]

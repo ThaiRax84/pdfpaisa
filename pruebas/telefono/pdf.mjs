@@ -16,8 +16,8 @@ export function armarPdf(objetos, trailer = '') {
   return codificar(pdf);
 }
 
-export const flujo = (contenido) =>
-  `<< /Length ${contenido.length} >>\nstream\n${contenido}\nendstream`;
+export const flujo = (contenido, claves = '') =>
+  `<< /Length ${contenido.length} ${claves} >>\nstream\n${contenido}\nendstream`;
 
 // Cada página lleva negro el cuarto de abajo a la izquierda, para comprobar lo dibujado.
 export const cuartoNegro = (ancho, alto) => `0 g 0 0 ${ancho / 2} ${alto / 2} re f`;

@@ -1,7 +1,9 @@
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use std::borrow::Cow;
+use std::io::Read;
 
 const TOPE_DECODIFICADO: usize = 64 << 20;
+const TOPE_DE_PADRES: usize = 256;
 
 pub fn resolver<'a>(documento: &'a Document, valor: &'a Object) -> &'a Object {
     documento
@@ -43,6 +45,41 @@ pub fn caja(documento: &Document, valor: Option<&Object>) -> Option<[f64; 4]> {
 
 pub fn con_area(caja: [f64; 4]) -> Option<[f64; 4]> {
     (caja[2] > caja[0] && caja[3] > caja[1]).then_some(caja)
+}
+
+/// El valor de `clave` en `desde` o en el más cercano de sus padres que la tenga.
+pub fn heredado<'a>(
+    documento: &'a Document,
+    desde: &'a Dictionary,
+    clave: &[u8],
+) -> Option<&'a Object> {
+    let mut nodo = desde;
+    for _ in 0..TOPE_DE_PADRES {
+        if let Ok(valor) = nodo.get(clave) {
+            return Some(valor);
+        }
+        nodo = resolver(documento, nodo.get(b"Parent").ok()?)
+            .as_dict()
+            .ok()?;
+    }
+    None
+}
+
+/// Visita los objetos y todo lo que traen escrito dentro, sin seguir referencias.
+pub fn recorrer<'a>(
+    objetos: impl IntoIterator<Item = &'a Object>,
+    mut visitar: impl FnMut(&'a Object),
+) {
+    let mut pendientes: Vec<&Object> = objetos.into_iter().collect();
+    while let Some(objeto) = pendientes.pop() {
+        visitar(objeto);
+        match objeto {
+            Object::Array(partes) => pendientes.extend(partes),
+            Object::Dictionary(de) => pendientes.extend(de.iter().map(|(_, valor)| valor)),
+            Object::Stream(flujo) => pendientes.extend(flujo.dict.iter().map(|(_, valor)| valor)),
+            _ => {}
+        }
+    }
 }
 
 pub fn filtros(documento: &Document, flujo: &Stream) -> Option<Vec<Vec<u8>>> {
@@ -101,16 +138,46 @@ pub fn decodificar<'a>(
         .map(Cow::Owned)
 }
 
-/// El contenido sin ningún filtro; `None` si no se puede leer.
+/// El contenido sin ningún filtro; `None` si no se puede leer. lopdf también contesta vacío
+/// cuando no entendió los bytes: eso no es haberlo leído.
 pub fn completo<'a>(documento: &Document, flujo: &'a Stream) -> Option<Cow<'a, [u8]>> {
-    decodificar(documento, flujo, filtros(documento, flujo)?.len())
+    let filtros = filtros(documento, flujo)?;
+    let leido = decodificar(documento, flujo, filtros.len())?;
+    if leido.is_empty() && !flujo.content.is_empty() {
+        for (cuantos, filtro) in filtros.iter().enumerate() {
+            let antes = decodificar(documento, flujo, cuantos)?;
+            if antes.is_empty() {
+                break;
+            }
+            if decodificar(documento, flujo, cuantos + 1)?.is_empty() && !es_vacio(filtro, &antes) {
+                return None;
+            }
+        }
+    }
+    Some(leido)
+}
+
+/// Si `datos` es como escribe ese filtro que no hay nada.
+fn es_vacio(filtro: &[u8], datos: &[u8]) -> bool {
+    match filtro {
+        b"FlateDecode" | b"Fl" => {
+            let mut lector = flate2::read::ZlibDecoder::new(datos);
+            matches!(lector.read_to_end(&mut Vec::new()), Ok(0))
+        }
+        b"ASCII85Decode" | b"A85" => datos.trim_ascii_start().starts_with(b"~>"),
+        b"ASCIIHexDecode" | b"AHx" => datos.trim_ascii_start().starts_with(b">"),
+        // «Borrar la tabla» y «fin», o solo «fin», en códigos de nueve bits.
+        b"LZWDecode" | b"LZW" => matches!(datos, [0x80, 0x40, ..] | [0x80, 0x80, ..]),
+        b"RunLengthDecode" | b"RL" => datos.starts_with(&[128]),
+        _ => false,
+    }
 }
 
 pub fn contiene(datos: &[u8], buscado: &[u8]) -> bool {
     buscar(datos, buscado).is_some()
 }
 
-fn buscar(datos: &[u8], buscado: &[u8]) -> Option<usize> {
+pub fn buscar(datos: &[u8], buscado: &[u8]) -> Option<usize> {
     let &[primero, segundo, ..] = buscado else {
         return None;
     };

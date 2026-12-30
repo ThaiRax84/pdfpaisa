@@ -149,6 +149,26 @@ test('PDF a imagen: JPG, y la hoja enorme se achica a 12 megapíxeles', async ()
   assert.deepEqual(visto.enorme.esquinas, ['blanco', 'blanco', 'negro', 'blanco']);
 });
 
+test('un WebP con pérdida pasa a JPG con sus colores y su medida', async () => {
+  const visto = await pestana.evaluar(`(async () => {
+    const lienzo = new OffscreenCanvas(40, 20);
+    const pincel = lienzo.getContext('2d', { alpha: false });
+    pincel.fillStyle = '#f00';
+    pincel.fillRect(0, 0, 20, 20);
+    pincel.fillStyle = '#00f';
+    pincel.fillRect(20, 0, 20, 20);
+    const foto = await lienzo.convertToBlob({ type: 'image/webp', quality: 0.9 });
+    const bytes = new Uint8Array(await foto.arrayBuffer());
+    const { archivo } = await mesa.paraMotor({ tipo: 'webp', bytes });
+    const { clave, paginas } = await pedidos.agregar(bytes);
+    const { ancho, alto } = await pedidos.medir(clave, 1);
+    const { imagen } = await pedidos.dibujar(clave, 1, 100);
+    const pixel = (x) => [...imagen.slice(4 * x, 4 * x + 3)].map((c) => Math.round(c / 255));
+    return [archivo.tipo, mesa.tipoDe(archivo.bytes), paginas, ancho, alto, pixel(10), pixel(90)];
+  })()`);
+  assert.deepEqual(visto, ['jpg', 'jpg', 1, 792, 396, [1, 0, 0], [0, 0, 1]]);
+});
+
 test('PNG y WebP pasan a pixeles; lo que no se puede abrir lo dice', async () => {
   const visto = await pestana.evaluar(`(async () => {
     const salida = {};
@@ -198,11 +218,14 @@ const NUMERAR = `{
   vertical: 'abajo', horizontal: 'derecha', formato: 'pagina', inicio: 3, tamano: 12,
 }`;
 
-// El motor de dibujo lo abre; el que arma no puede agregarle la letra de un sello.
-const RECURSOS_ROTOS = armarPdf([
+// El motor de dibujo lo abre; el que arma no sabe si lo ilegible usa la letra de la otra hoja.
+const ILEGIBLE = armarPdf([
   '<< /Type /Catalog /Pages 2 0 R >>',
-  '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 7 >>',
+  `<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100 100]
+    /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>`,
+  '<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>',
+  '<< /Type /Page /Parent 2 0 R >>',
+  flujo('????', '/Filter /Raro'),
 ]);
 
 test('una imagen entra como PDF: tiene miniatura, medida y también sale como imagen', async () => {
@@ -282,10 +305,10 @@ test('exportar: cada error llega con su código y el archivo que fue', async () 
     const exportar = (hojas, sellos) => pedidos.exportar(mesa.paraExportar([hojas]), sellos);
     const marca = (texto) => ({ marca: { texto, tamano: 40, opacidad: 0.5 } });
     const numerar = (cambio) => ({ numerar: { ...${NUMERAR}, ...cambio } });
-    const recursosRotos = await pedidos.agregar(${bytes(RECURSOS_ROTOS)});
+    const ilegible = await pedidos.agregar(${bytes(ILEGIBLE)});
     return {
       clave: pdf.archivo,
-      rota: await exportar([{ ...pdf, archivo: recursosRotos.clave }], marca('x')),
+      ilegible: await exportar([{ ...pdf, archivo: ilegible.clave }]),
       pagina: await exportar([{ ...pdf, pagina: 5 }]),
       cero: await exportar([{ ...pdf, pagina: 0 }]),
       giro: await exportar([{ ...pdf, giro: 45 }]),
@@ -301,7 +324,7 @@ test('exportar: cada error llega con su código y el archivo que fue', async () 
   const fallo = (error, archivo) => ({ ok: false, error, ...(archivo && { archivo }) });
   assert.deepEqual(visto, {
     clave,
-    rota: fallo(-1),
+    ilegible: fallo(-5),
     pagina: fallo(-3),
     cero: fallo(-3, clave),
     giro: fallo(-3, clave),

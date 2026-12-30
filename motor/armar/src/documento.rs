@@ -1,10 +1,6 @@
-use crate::errores::{
-    CON_CONTRASENA, DEMASIADO_GRANDE, NO_ES_PDF, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS,
-};
-use lopdf::{
-    DecompressError, Dictionary, Document, Error, Object, ObjectId, Stream, StringFormat,
-    dictionary,
-};
+use crate::carga::cargar;
+use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
 use std::iter;
 
@@ -34,25 +30,10 @@ pub struct Armado {
     pub paginas: Vec<ObjectId>,
     /// Si dejó fuera alguna hoja de un archivo que sí usa.
     pub faltan_hojas: bool,
-}
-
-pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
-    let documento = Document::load_mem(bytes).map_err(clasificar)?;
-    // lopdf carga sin descifrar el que pide contraseña y le deja puesto el /Encrypt.
-    if documento.trailer.has(b"Encrypt") {
-        return Err(CON_CONTRASENA);
-    }
-    Ok(documento)
-}
-
-fn clasificar(error: Error) -> i32 {
-    match error {
-        Error::InvalidPassword | Error::Decryption(_) | Error::UnsupportedSecurityHandler(_) => {
-            CON_CONTRASENA
-        }
-        Error::Decompress(DecompressError::MemoryLimitExceeded { .. }) => DEMASIADO_GRANDE,
-        _ => NO_ES_PDF,
-    }
+    /// Si una hoja elegida no está en su archivo: sale en blanco.
+    pub faltan_en_el_archivo: bool,
+    /// El número al que apunta lo que llevaba a una hoja que no sale.
+    pub fuera: ObjectId,
 }
 
 impl Fuente {
@@ -298,7 +279,9 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
     validar(fuentes, elegidas)?;
     let mut documento = Document::with_version("1.7");
     let raiz = documento.new_object_id();
-    // Número que nunca se define: ahí apunta lo que llevaba a una página que no sale.
+    // Números que nunca se definen: a uno apunta lo que llevaba a una página que no sale, y al otro
+    // lo que ya no estaba en su archivo.
+    let fuera = documento.new_object_id();
     let ausente = documento.new_object_id();
     let paginas: Vec<ObjectId> = elegidas.iter().map(|_| documento.new_object_id()).collect();
     let mut capas = Capas::default();
@@ -315,16 +298,23 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
             })
             .collect();
         if !suyas.is_empty() {
-            let mut copia = Copia::nueva(fuente, &mut documento, ausente, &suyas);
+            let mut copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
             faltan_hojas |= copia.faltan_hojas();
             copia.copiar(&suyas, raiz, &mut capas);
         }
     }
     cerrar(&mut documento, raiz, &paginas, capas);
+    let falta = |eleccion: &Eleccion| {
+        let fuente = &fuentes[eleccion.archivo];
+        let hoja = fuente.paginas[eleccion.pagina - 1];
+        fuente.documento.get_dictionary(hoja).is_err()
+    };
     Ok(Armado {
         documento,
         paginas,
         faltan_hojas,
+        faltan_en_el_archivo: elegidas.iter().any(falta),
+        fuera,
     })
 }
 
@@ -385,6 +375,7 @@ struct Copia<'a> {
     pendientes: Vec<(ObjectId, ObjectId)>,
     // Las anotaciones de las hojas elegidas; las demás del archivo no salen.
     salen: HashSet<ObjectId>,
+    fuera: ObjectId,
     ausente: ObjectId,
 }
 
@@ -392,7 +383,7 @@ impl<'a> Copia<'a> {
     fn nueva(
         fuente: &'a Fuente,
         destino: &'a mut Document,
-        ausente: ObjectId,
+        [fuera, ausente]: [ObjectId; 2],
         hojas: &[Hoja],
     ) -> Self {
         let mut nuevos = HashMap::new();
@@ -410,6 +401,7 @@ impl<'a> Copia<'a> {
             salen: anotaciones_de(&fuente.documento, &elegidas)
                 .into_iter()
                 .collect(),
+            fuera,
             ausente,
         }
     }
@@ -503,6 +495,8 @@ impl<'a> Copia<'a> {
             let nuevo = self.destino.new_object_id();
             self.pendientes.push((origen, nuevo));
             nuevo
+        } else if self.origen.objects.contains_key(&origen) {
+            self.fuera
         } else {
             self.ausente
         };
@@ -571,11 +565,11 @@ impl<'a> Copia<'a> {
     }
 
     fn referencias(&mut self, origenes: &[ObjectId]) -> Vec<Object> {
-        let ausente = self.ausente;
+        let sin_nada = [self.fuera, self.ausente];
         origenes
             .iter()
             .map(|&id| self.referencia(id))
-            .filter(|&id| id != ausente)
+            .filter(|id| !sin_nada.contains(id))
             .map(Object::Reference)
             .collect()
     }
@@ -672,6 +666,7 @@ pub fn guardar(mut armado: Armado) -> Resultado<Vec<u8>> {
 #[cfg(test)]
 pub mod pruebas {
     use super::*;
+    use crate::errores::{CON_CONTRASENA, NO_ES_PDF};
     use lopdf::{EncryptionState, EncryptionVersion, Permissions};
     use std::time::Instant;
 
@@ -809,7 +804,7 @@ pub mod pruebas {
             .count()
     }
 
-    fn cifrado(clave: &str) -> Vec<u8> {
+    pub fn cifrado(clave: &str) -> Document {
         let (mut documento, _) = base(1);
         let id = texto_de("0123456789abcdef");
         documento.trailer.set("ID", vec![id.clone(), id]);
@@ -822,7 +817,7 @@ pub mod pruebas {
         })
         .unwrap();
         documento.encrypt(&estado).unwrap();
-        bytes(&mut documento)
+        documento
     }
 
     #[test]
@@ -835,10 +830,10 @@ pub mod pruebas {
     #[test]
     fn con_contrasena_es_menos_dos_y_la_vacia_abre_sin_cifrado() {
         assert_eq!(
-            Fuente::abrir(&cifrado("secreta")).err(),
+            Fuente::abrir(&bytes(&mut cifrado("secreta"))).err(),
             Some(CON_CONTRASENA)
         );
-        let abierto = Fuente::abrir(&cifrado("")).unwrap();
+        let abierto = Fuente::abrir(&bytes(&mut cifrado(""))).unwrap();
         let armado = armar(&[abierto], &[eleccion(0, 1, 0)]).unwrap();
         assert_eq!(textos(&armado), ["pagina 1"]);
         let salida = Document::load_mem(&guardar(armado).unwrap()).unwrap();

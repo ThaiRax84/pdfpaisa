@@ -1,16 +1,13 @@
-use crate::errores::{DEMASIADO_GRANDE, NO_ES_PDF, Resultado, SIN_ESA_PAGINA};
-use crate::lectura::{completo, contiene, par, resolver};
-use lopdf::{Dictionary, Document, Error, Object, ObjectId, Stream};
+use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA};
+use crate::lectura::{completo, resolver};
+use crate::palabras::Trozos;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{BTreeMap, HashMap};
 
-const ESPACIOS: &[u8] = b"\0\t\n\x0c\r ";
-const DELIMITADORES: &[u8] = b"()<>[]{}/%";
-// Lo que se mira después de un `EI` para saber si ahí sigue texto o todavía es imagen.
-const TRAS_LA_IMAGEN: usize = 10;
 // Un contenido repetido en la lista multiplica los suyos: sin tope, unos bytes pedirían gigas.
-const TOPE_DE_PARES: i64 = 1 << 20;
+const TOPE_ABIERTOS: i64 = 1 << 20;
 
-/// Lo que unos contenidos hacen con la pila de estados que manejan `q` y `Q`.
+/// Lo que un contenido hace con la pila de estados que manejan `q` y `Q`.
 #[derive(Clone, Copy, Default)]
 struct Pila {
     /// Hasta dónde baja: cada `Q` sin su `q` resta uno.
@@ -19,18 +16,14 @@ struct Pila {
     neto: i64,
 }
 
-impl Pila {
-    fn sumar(&mut self, otra: Self) {
-        self.minimo = self.minimo.min(self.neto + otra.minimo);
-        self.neto += otra.neto;
-    }
-}
-
 /// El único lugar que agrega contenido a una hoja.
 #[derive(Default)]
 pub struct Agregador {
     pilas: HashMap<ObjectId, Option<Pila>>,
-    abren: BTreeMap<usize, ObjectId>,
+    /// Los contenidos sin sus `Q` sobrantes: cuáles sobran depende de los `q` abiertos al llegar.
+    corregidos: HashMap<(ObjectId, i64), ObjectId>,
+    abre: Option<ObjectId>,
+    /// Los que cierran la hoja, por cuántos `q` cierran.
     cierran: BTreeMap<usize, ObjectId>,
 }
 
@@ -44,14 +37,28 @@ impl Agregador {
         recursos: Object,
     ) -> Resultado<()> {
         let originales = originales(documento, pagina)?;
-        let pila = self.pila_de(documento, &originales).unwrap_or_default();
-        let abiertos = pares(1 - pila.minimo)?;
-        let por_cerrar = pares(1 - pila.minimo + pila.neto)?;
-        let abre = compartido(documento, &mut self.abren, abiertos, |n| b"q\n".repeat(n))?;
-        let cierra = compartido(documento, &mut self.cierran, por_cerrar, |n| {
-            [b"\n".as_slice(), &b"Q\n".repeat(n)].concat()
-        })?;
-        let dibujo = crear(documento, Stream::new(Dictionary::new(), dibujo))?;
+        let (originales, abiertos) = match self.sin_sobrantes(documento, &originales)? {
+            Some(corregidos) => corregidos,
+            None => (originales, 0),
+        };
+        if abiertos > TOPE_ABIERTOS {
+            return Err(DEMASIADO_GRANDE);
+        }
+        let por_cerrar = usize::try_from(abiertos + 1).map_err(|_| DEMASIADO_GRANDE)?;
+        let abre = match self.abre {
+            Some(abre) => abre,
+            None => *self.abre.insert(crear(documento, plano(b"q\n".to_vec()))?),
+        };
+        let cierra = match self.cierran.get(&por_cerrar) {
+            Some(&cierra) => cierra,
+            None => {
+                let cierra = [b"\n".as_slice(), &b"Q\n".repeat(por_cerrar)].concat();
+                let cierra = crear(documento, plano(cierra))?;
+                self.cierran.insert(por_cerrar, cierra);
+                cierra
+            }
+        };
+        let dibujo = crear(documento, plano(dibujo))?;
         let mut contenidos = vec![Object::Reference(abre)];
         contenidos.extend(originales);
         contenidos.extend([cierra.into(), dibujo.into()]);
@@ -63,11 +70,18 @@ impl Agregador {
         Ok(())
     }
 
-    /// `None` si algún contenido no se puede leer.
-    fn pila_de(&mut self, documento: &Document, contenidos: &[Object]) -> Option<Pila> {
-        let mut pila = Pila::default();
+    /// Los contenidos sin los `Q` que ningún `q` abrió, que los visores ignoran, y cuántos `q`
+    /// dejan abiertos. `None` si alguno no se puede leer.
+    fn sin_sobrantes(
+        &mut self,
+        documento: &mut Document,
+        contenidos: &[Object],
+    ) -> Resultado<Option<(Vec<Object>, i64)>> {
+        let mut corregidos = Vec::with_capacity(contenidos.len());
+        let mut abiertos = 0;
         for contenido in contenidos {
             let Ok((Some(id), Object::Stream(flujo))) = documento.dereference(contenido) else {
+                corregidos.push(contenido.clone());
                 continue;
             };
             // Muchas hojas pueden compartir un contenido enorme: cada uno se lee una vez.
@@ -75,34 +89,36 @@ impl Agregador {
                 .pilas
                 .entry(id)
                 .or_insert_with(|| pila_en(&completo(documento, flujo)?));
-            pila.sumar((*suya)?);
+            let Some(pila) = *suya else {
+                return Ok(None);
+            };
+            let sobran = (-(abiertos + pila.minimo)).max(0);
+            if sobran == 0 {
+                corregidos.push(contenido.clone());
+            } else {
+                let corregido = match self.corregidos.get(&(id, abiertos)) {
+                    Some(&corregido) => corregido,
+                    None => {
+                        let Some(leido) = completo(documento, flujo) else {
+                            return Ok(None);
+                        };
+                        let mut corregido = plano(quitar_sobrantes(leido.into_owned(), abiertos));
+                        corregido.compress().map_err(|_| DEMASIADO_GRANDE)?;
+                        let corregido = crear(documento, corregido)?;
+                        self.corregidos.insert((id, abiertos), corregido);
+                        corregido
+                    }
+                };
+                corregidos.push(corregido.into());
+            }
+            abiertos += pila.neto + sobran;
         }
-        Some(pila)
+        Ok(Some((corregidos, abiertos)))
     }
 }
 
-fn pares(cuantos: i64) -> Resultado<usize> {
-    if cuantos > TOPE_DE_PARES {
-        return Err(DEMASIADO_GRANDE);
-    }
-    usize::try_from(cuantos).map_err(|_| DEMASIADO_GRANDE)
-}
-
-fn compartido(
-    documento: &mut Document,
-    hechos: &mut BTreeMap<usize, ObjectId>,
-    cuantos: usize,
-    contenido: impl FnOnce(usize) -> Vec<u8>,
-) -> Resultado<ObjectId> {
-    if let Some(&hecho) = hechos.get(&cuantos) {
-        return Ok(hecho);
-    }
-    let nuevo = crear(
-        documento,
-        Stream::new(Dictionary::new(), contenido(cuantos)),
-    )?;
-    hechos.insert(cuantos, nuevo);
-    Ok(nuevo)
+fn plano(contenido: Vec<u8>) -> Stream {
+    Stream::new(Dictionary::new(), contenido)
 }
 
 // `add_object` de lopdf entra en pánico cuando un PDF ya gastó los números de objeto.
@@ -112,16 +128,12 @@ pub fn crear(documento: &mut Document, objeto: impl Into<Object>) -> Resultado<O
         .map_err(|_| DEMASIADO_GRANDE)
 }
 
-/// Copia un diccionario que puede faltar; si hay otra cosa en su lugar, el PDF está roto.
-pub fn copia_de(documento: &Document, valor: Option<&Object>) -> Resultado<Dictionary> {
-    let Some(valor) = valor else {
-        return Ok(Dictionary::new());
-    };
-    match documento.dereference(valor) {
-        Ok((_, Object::Dictionary(diccionario))) => Ok(diccionario.clone()),
-        Ok((_, Object::Null)) | Err(Error::ObjectNotFound(_)) => Ok(Dictionary::new()),
-        _ => Err(NO_ES_PDF),
-    }
+/// Copia un diccionario que puede faltar; si hay otra cosa en su lugar, es como si faltara.
+pub fn copia_de(documento: &Document, valor: Option<&Object>) -> Dictionary {
+    valor
+        .and_then(|valor| resolver(documento, valor).as_dict().ok())
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Agrega los objetos a una clase de recursos y devuelve los nombres libres que les tocaron.
@@ -131,8 +143,8 @@ pub fn agregar_recursos(
     clase: &str,
     base: &str,
     objetos: impl IntoIterator<Item = Object>,
-) -> Resultado<Vec<Vec<u8>>> {
-    let mut grupo = copia_de(documento, recursos.get(clase.as_bytes()).ok())?;
+) -> Vec<Vec<u8>> {
+    let mut grupo = copia_de(documento, recursos.get(clase.as_bytes()).ok());
     let mut intento = 0;
     let mut nombre = base.as_bytes().to_vec();
     let mut nombres = Vec::new();
@@ -147,7 +159,7 @@ pub fn agregar_recursos(
     if !nombres.is_empty() {
         recursos.set(clase, grupo);
     }
-    Ok(nombres)
+    nombres
 }
 
 fn originales(documento: &Document, pagina: ObjectId) -> Resultado<Vec<Object>> {
@@ -155,106 +167,45 @@ fn originales(documento: &Document, pagina: ObjectId) -> Resultado<Vec<Object>> 
         .get_dictionary(pagina)
         .map_err(|_| SIN_ESA_PAGINA)?;
     match pagina.get(b"Contents") {
-        Err(_) | Ok(Object::Null) => Ok(Vec::new()),
         Ok(Object::Array(lista)) => Ok(lista.clone()),
         // La referencia puede ser a un flujo o a un objeto que guarda la lista.
         Ok(referencia @ Object::Reference(_)) => Ok(match resolver(documento, referencia) {
             Object::Array(lista) => lista.clone(),
             _ => vec![referencia.clone()],
         }),
-        Ok(_) => Err(NO_ES_PDF),
+        _ => Ok(Vec::new()),
     }
 }
 
 /// Sigue los `q` y `Q` que son operadores; `None` si acaba a medio texto o a media imagen.
 fn pila_en(contenido: &[u8]) -> Option<Pila> {
     let mut pila = Pila::default();
-    let mut resto = contenido;
-    let mut imagen = resto;
-    while let Some((&byte, cola)) = resto.split_first() {
-        resto = match byte {
-            b'%' => desde_el(cola, |byte| matches!(byte, b'\n' | b'\r')),
-            b'(' => tras_texto(cola)?,
-            b'<' if !cola.starts_with(b"<") => desde_el(cola, |byte| byte == b'>'),
-            b'<' => &cola[1..],
-            b'/' => desde_el(cola, |byte| !es_regular(byte)),
-            _ if !es_regular(byte) => cola,
-            _ => {
-                let cola = desde_el(resto, |byte| !es_regular(byte));
-                match &resto[..resto.len() - cola.len()] {
-                    b"q" => pila.sumar(Pila { minimo: 0, neto: 1 }),
-                    b"Q" => pila.sumar(Pila {
-                        minimo: -1,
-                        neto: -1,
-                    }),
-                    b"BI" => imagen = cola,
-                    b"ID" => {
-                        let descripcion = &imagen[..imagen.len() - resto.len()];
-                        resto = tras_imagen(descripcion, cola)?;
-                        continue;
-                    }
-                    _ => {}
-                }
-                cola
-            }
-        };
+    let mut trozos = Trozos::de(contenido);
+    for trozo in &mut trozos {
+        match &contenido[trozo] {
+            b"q" => pila.neto += 1,
+            b"Q" => pila.neto -= 1,
+            _ => {}
+        }
+        pila.minimo = pila.minimo.min(pila.neto);
     }
-    Some(pila)
+    (!trozos.a_medias).then_some(pila)
 }
 
-fn es_regular(byte: u8) -> bool {
-    !ESPACIOS.contains(&byte) && !DELIMITADORES.contains(&byte)
-}
-
-fn desde_el(datos: &[u8], es: impl Fn(u8) -> bool) -> &[u8] {
-    let fin = datos.iter().position(|&byte| es(byte));
-    &datos[fin.unwrap_or(datos.len())..]
-}
-
-/// Lo que sigue al paréntesis que cierra un texto; adentro puede haber pares y escapes.
-fn tras_texto(datos: &[u8]) -> Option<&[u8]> {
-    let mut abiertos = 1_usize;
-    let mut bytes = datos.iter();
-    while abiertos > 0 {
-        match bytes.next()? {
-            b'\\' => {
-                bytes.next()?;
-            }
-            b'(' => abiertos += 1,
-            b')' => abiertos -= 1,
+fn quitar_sobrantes(mut contenido: Vec<u8>, mut abiertos: i64) -> Vec<u8> {
+    let mut sobrantes = Vec::new();
+    for trozo in Trozos::de(&contenido) {
+        match &contenido[trozo.clone()] {
+            b"q" => abiertos += 1,
+            b"Q" if abiertos == 0 => sobrantes.push(trozo.start),
+            b"Q" => abiertos -= 1,
             _ => {}
         }
     }
-    Some(bytes.as_slice())
-}
-
-/// Lo que sigue al `EI` que cierra una imagen incrustada.
-fn tras_imagen<'a>(descripcion: &[u8], datos: &'a [u8]) -> Option<&'a [u8]> {
-    // Solo ASCII85 puede escribir `EI` entre texto; termina con `~>`.
-    let en_letras = contiene(descripcion, b"/A85") || contiene(descripcion, b"/ASCII85Decode");
-    let mut desde = if en_letras {
-        par(datos, 0, |a, b| (a == b'~') & (b == b'>'))?
-    } else {
-        0
-    };
-    loop {
-        let fin = par(datos, desde, |a, b| (a == b'E') & (b == b'I'))?;
-        let cola = &datos[fin + 2..];
-        if sigue_texto(cola) {
-            return Some(cola);
-        }
-        desde = fin + 1;
+    for sobrante in sobrantes {
+        contenido[sobrante] = b' ';
     }
-}
-
-/// Entre los bytes de la imagen puede haber un `EI` por azar, pero no seguido de texto.
-fn sigue_texto(cola: &[u8]) -> bool {
-    let espacio = |byte: &u8| matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
-    cola.first().is_none_or(espacio)
-        && cola
-            .iter()
-            .take(TRAS_LA_IMAGEN)
-            .all(|byte| espacio(byte) || byte.is_ascii_graphic())
+    contenido
 }
 
 #[cfg(test)]
@@ -313,7 +264,7 @@ mod pruebas {
         for palabra in texto.split_whitespace() {
             match palabra {
                 "q" => pila.push(actual.clone()),
-                "Q" => actual = pila.pop().unwrap_or(actual),
+                "Q" => actual = pila.pop().unwrap(),
                 otra => actual.push(otra.to_string()),
             }
         }
@@ -342,13 +293,13 @@ mod pruebas {
             .iter()
             .map(|id| {
                 let flujo = documento.dereference(id).unwrap().1.as_stream().unwrap();
-                flujo.content.clone()
+                completo(&documento, flujo).unwrap_or_default().into_owned()
             })
             .collect()
     }
 
-    fn plano(contenido: &str) -> Stream {
-        Stream::new(Dictionary::new(), contenido.as_bytes().to_vec())
+    fn de_texto(contenido: &str) -> Stream {
+        plano(contenido.as_bytes().to_vec())
     }
 
     #[test]
@@ -363,7 +314,7 @@ mod pruebas {
             &[],
         ];
         for contenidos in casos {
-            let flujos: Vec<Stream> = contenidos.iter().map(|c| plano(c)).collect();
+            let flujos: Vec<Stream> = contenidos.iter().map(|c| de_texto(c)).collect();
             assert!(
                 estado_al_final(&sellada(&flujos)).is_empty(),
                 "{contenidos:?}"
@@ -374,15 +325,56 @@ mod pruebas {
     #[test]
     fn un_contenido_ilegible_se_encierra_con_un_solo_par() {
         let raro = Stream::new(dictionary! { "Filter" => "Raro" }, b"??".to_vec());
-        let flujos = sellada(&[plano("Q Q"), raro]);
+        let flujos = sellada(&[de_texto("Q Q"), raro]);
         assert_eq!(flujos[0], b"q\n");
         assert_eq!(flujos[3], b"\nQ\n");
     }
 
     #[test]
+    fn los_q_que_sobran_se_vuelven_espacios_y_lo_demas_no_se_toca() {
+        let mut segundo = de_texto("Q (Q) Tj Q mueve");
+        segundo.dict.set("Filter", "ASCIIHexDecode");
+        let letras = segundo.content.iter().map(|byte| format!("{byte:02x}"));
+        segundo.content = (letras.collect::<String>() + ">").into_bytes();
+        let flujos = sellada(&[de_texto("q escala"), segundo.clone(), segundo]);
+        let esperados = [
+            "q\n",
+            "q escala",
+            "Q (Q) Tj   mueve",
+            "  (Q) Tj   mueve",
+            "\nQ\n",
+            "SELLO",
+        ];
+        assert_eq!(flujos, esperados.map(|texto| texto.as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn un_contenido_se_corrige_una_sola_vez_por_como_llega_la_pila() {
+        let mut documento = Document::with_version("1.7");
+        let comun = documento.add_object(de_texto("Q Q escala"));
+        let abre = documento.add_object(de_texto("q"));
+        let mut agregador = Agregador::default();
+        let mut segundos = Vec::new();
+        for lista in [vec![comun], vec![comun], vec![abre, comun]] {
+            let lista: Vec<Object> = lista.into_iter().map(Object::from).collect();
+            let pagina = documento.add_object(dictionary! { "Contents" => lista });
+            agregador
+                .agregar(&mut documento, pagina, Vec::new(), Object::Null)
+                .unwrap();
+            let hoja = documento.get_dictionary(pagina).unwrap();
+            let contenidos = hoja.get(b"Contents").unwrap().as_array().unwrap();
+            segundos.push(contenidos[contenidos.len() - 3].as_reference().unwrap());
+        }
+        assert_eq!(segundos[0], segundos[1]);
+        assert_ne!(segundos[0], segundos[2]);
+        let original = documento.get_object(comun).unwrap().as_stream().unwrap();
+        assert_eq!(original.content, b"Q Q escala");
+    }
+
+    #[test]
     fn un_contenido_repetido_sin_fin_no_pide_memoria_sin_fin() {
         let mut documento = Document::with_version("1.7");
-        let flujo = documento.add_object(plano(&"Q ".repeat(1 << 11)));
+        let flujo = documento.add_object(de_texto(&"q ".repeat(1 << 11)));
         let lista = vec![Object::from(flujo); 1 << 10];
         let pagina = documento.add_object(dictionary! { "Contents" => lista });
         let resultado =
@@ -395,7 +387,7 @@ mod pruebas {
         let documento = Document::with_version("1.7");
         let mut recursos = dictionary! { "Font" => dictionary! { "A" => 1, "A2" => 2 } };
         let objetos = [7, 8, 9].map(Object::from);
-        let nombres = agregar_recursos(&documento, &mut recursos, "Font", "A", objetos).unwrap();
+        let nombres = agregar_recursos(&documento, &mut recursos, "Font", "A", objetos);
         assert_eq!(nombres, [b"A1".to_vec(), b"A3".to_vec(), b"A4".to_vec()]);
         assert_eq!(recursos.get(b"Font").unwrap().as_dict().unwrap().len(), 5);
     }

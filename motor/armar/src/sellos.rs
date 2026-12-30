@@ -1,15 +1,13 @@
 use crate::errores::{DEMASIADO_GRANDE, NO_ES_PDF, Resultado, SIN_ESA_PAGINA, TEXTO_IMPOSIBLE};
 use crate::hoja::{Agregador, agregar_recursos, copia_de, crear};
-use crate::lectura::{caja, con_area, numero};
+use crate::lectura::{caja, con_area, heredado, numero};
 use lopdf::content::{Content, Operation};
-use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat, dictionary};
-use std::collections::BTreeMap;
+use lopdf::{Document, Object, ObjectId, StringFormat, dictionary};
 
 const MARGEN: f64 = 28.0;
 const GRIS_OSCURO: f64 = 0.25;
 const GRIS_MEDIO: f64 = 0.5;
 const CARTA: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
-const TOPE_DE_PADRES: usize = 256;
 
 // Medidas verticales de Helvetica, en veces el tamaño de la letra.
 const MAYUSCULA: f64 = 0.718;
@@ -144,24 +142,6 @@ impl Hoja {
     }
 }
 
-fn heredado<'a>(
-    documento: &'a Document,
-    pagina: &'a Dictionary,
-    clave: &[u8],
-) -> Option<&'a Object> {
-    let mut nodo = pagina;
-    for _ in 0..TOPE_DE_PADRES {
-        if let Ok(valor) = nodo.get(clave) {
-            return Some(valor);
-        }
-        nodo = nodo
-            .get_deref(b"Parent", documento)
-            .and_then(Object::as_dict)
-            .ok()?;
-    }
-    None
-}
-
 fn cruce(una: [f64; 4], otra: [f64; 4]) -> Option<[f64; 4]> {
     con_area([
         una[0].max(otra[0]),
@@ -269,7 +249,6 @@ fn byte_winansi(letra: char) -> Resultado<u8> {
 }
 
 /// Con qué nombres quedaron la letra y la transparencia, si la hay, en los recursos de una hoja.
-#[derive(Clone)]
 struct Nombres {
     letra: Vec<Vec<u8>>,
     transparencia: Vec<Vec<u8>>,
@@ -280,9 +259,6 @@ struct Sellador {
     agregador: Agregador,
     letra: ObjectId,
     transparencia: Option<ObjectId>,
-    // Los recursos que comparten cientos de hojas se copian una sola vez: una copia por hoja
-    // agotaría la memoria.
-    copiados: BTreeMap<ObjectId, (ObjectId, Nombres)>,
 }
 
 impl Sellador {
@@ -301,7 +277,6 @@ impl Sellador {
             agregador: Agregador::default(),
             transparencia: transparencia.transpose()?,
             letra: crear(documento, letra)?,
-            copiados: BTreeMap::new(),
         })
     }
 
@@ -319,21 +294,14 @@ impl Sellador {
 
     /// Una copia de los recursos de la hoja, con la letra y la transparencia agregadas.
     fn recursos_para(
-        &mut self,
-        documento: &mut Document,
+        &self,
+        documento: &Document,
         pagina: ObjectId,
     ) -> Resultado<(Object, Nombres)> {
         let pagina = documento
             .get_dictionary(pagina)
             .map_err(|_| SIN_ESA_PAGINA)?;
-        let actuales = heredado(documento, pagina, b"Resources").cloned();
-        let compartidos = actuales
-            .as_ref()
-            .and_then(|actuales| actuales.as_reference().ok());
-        if let Some((copia, nombres)) = compartidos.and_then(|id| self.copiados.get(&id)) {
-            return Ok(((*copia).into(), nombres.clone()));
-        }
-        let mut recursos = copia_de(documento, actuales.as_ref())?;
+        let mut recursos = copia_de(documento, heredado(documento, pagina, b"Resources"));
         let nombres = Nombres {
             letra: agregar_recursos(
                 documento,
@@ -341,21 +309,16 @@ impl Sellador {
                 "Font",
                 "PaisaLetra",
                 [self.letra.into()],
-            )?,
+            ),
             transparencia: agregar_recursos(
                 documento,
                 &mut recursos,
                 "ExtGState",
                 "PaisaVelo",
                 self.transparencia.map(Object::from),
-            )?,
+            ),
         };
-        let Some(compartidos) = compartidos else {
-            return Ok((recursos.into(), nombres));
-        };
-        let copia = crear(documento, recursos)?;
-        self.copiados.insert(compartidos, (copia, nombres.clone()));
-        Ok((copia.into(), nombres))
+        Ok((recursos.into(), nombres))
     }
 }
 
@@ -392,7 +355,7 @@ fn como_nombres(nombres: Vec<Vec<u8>>) -> Vec<Object> {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use lopdf::Stream;
+    use lopdf::{Dictionary, Stream};
 
     const RECORTE: [f64; 4] = [30.0, 100.0, 430.0, 700.0];
 
@@ -826,11 +789,6 @@ mod pruebas {
             assert_eq!(operandos[0].as_name().unwrap(), b"PaisaLetra1");
             assert!(letras.has(b"PaisaLetra1"));
         }
-        let recursos = |hoja| {
-            let pagina = documento.get_dictionary(hoja).unwrap();
-            pagina.get(b"Resources").unwrap().as_reference().unwrap()
-        };
-        assert_eq!(recursos(hojas[0]), recursos(hojas[1]));
     }
 
     #[test]
@@ -879,7 +837,7 @@ mod pruebas {
     }
 
     #[test]
-    fn los_circulos_no_atoran_y_los_recursos_rotos_se_reportan() {
+    fn los_circulos_no_atoran_y_los_recursos_rotos_son_como_ninguno() {
         let (mut documento, hojas) = una(dictionary! { "Type" => "Page" });
         let circulo = documento.new_object_id();
         documento.set_object(circulo, dictionary! { "Parent" => circulo });
@@ -893,8 +851,8 @@ mod pruebas {
         for roto in [Object::Reference(ida), Object::Integer(1)] {
             let pagina = documento.get_dictionary_mut(hojas[0]).unwrap();
             pagina.set("Resources", roto);
-            let resultado = numerar(&mut documento, &hojas, &abajo_derecha());
-            assert_eq!(resultado, Err(NO_ES_PDF));
+            assert_eq!(numerar(&mut documento, &hojas, &abajo_derecha()), Ok(()));
+            assert!(letras(&documento, hojas[0]).has(b"PaisaLetra"));
         }
     }
 

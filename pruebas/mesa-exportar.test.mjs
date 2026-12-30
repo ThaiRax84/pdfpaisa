@@ -29,6 +29,15 @@ const exportar = (archivos, salidas, sellos) =>
   pedir({ accion: 'exportar', archivos, salidas, ...sellos });
 const NUMERAR = { vertical: 'abajo', horizontal: 'derecha', formato: 'pagina', tamano: 12 };
 
+// El motor de dibujo lo abre y pinta lo demás de la hoja.
+const conContenido = (contenido, campo) =>
+  armarPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Annots [${campo}] >>`,
+    contenido,
+  ]);
+
 // Un JPG de 2 x 1 que el motor acepta: lo comprimido no se decodifica al armar.
 const segmento = (codigo, datos) =>
   Buffer.concat([Buffer.from([0xff, codigo, 0, datos.length + 2]), Buffer.from(datos, 'latin1')]);
@@ -56,6 +65,7 @@ test('arma cada salida con sus hojas y la numeración que trae', async () => {
   const hecho = await exportar(archivos, salidas, { numerar: NUMERAR, marca });
   assert.equal(hecho.ok, true, String(hecho.error));
   assert.equal(hecho.formularios, false);
+  assert.deepEqual([hecho.dudas, hecho.camposSinDibujo], [false, 0]);
   assert.deepEqual(hecho.salidas.map(paginasDe), [2, 2]);
   assert.deepEqual(hecho.salidas.map((bytes) => sellosDe(bytes).sort()), [
     ['Borrador ñ', 'Borrador ñ', 'Página 3 de 6', 'Página 4 de 6'],
@@ -171,6 +181,20 @@ function documentoConSecretos() {
 }
 
 const marcas = (texto, cual) => [...new Set(texto.match(new RegExp(`${cual}-[A-Z-]+`, 'g')))].sort();
+
+test('avisa de lo que no se pudo leer y de los campos que no traen dibujo', async () => {
+  const campo = '<< /Subtype /Widget /FT /Tx /V (hola) /Rect [1 1 8 8] >>';
+  const bueno = conContenido(flujo('0 0 9 9 re f'), campo);
+  const roto = conContenido(flujo('no es zlib', '/Filter /FlateDecode'), '');
+  const avisos = async (...bytes) => {
+    const hojas = bytes.map((_, i) => hoja(i, 1));
+    const hecho = await exportar(bytes.map(pdf), [salida(hojas)]);
+    return [hecho.dudas, hecho.camposSinDibujo];
+  };
+  assert.deepEqual(await avisos(bueno), [false, 1]);
+  assert.deepEqual(await avisos(roto), [true, 0]);
+  assert.deepEqual(await avisos(bueno, roto, bueno), [true, 2]);
+});
 
 test('lo quitado y los datos ocultos no están en ningún byte de lo que sale', async () => {
   const original = documentoConSecretos();

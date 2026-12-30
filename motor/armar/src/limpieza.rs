@@ -3,11 +3,11 @@ use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::hoja::Agregador;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
-use crate::lectura::{completo, decodificar, filtros, lista, nombre, par, parametros, resolver};
+use crate::lectura::{
+    completo, decodificar, filtros, heredado, lista, nombre, par, parametros, recorrer, resolver,
+};
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-const TOPE_HERENCIA: usize = 64;
 
 // Lista de lo que se queda: cualquier otra clave de una página puede traer datos de otra.
 const DE_PAGINA: [&[u8]; 13] = [
@@ -78,17 +78,29 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
 /// Nombres que usa cada flujo de contenido; `None` si no se pudo leer.
 type Lecturas = HashMap<ObjectId, Option<BTreeSet<Vec<u8>>>>;
 
-/// Deja en el documento solo lo que se ve en `paginas`. Devuelve si quedó algún contenido que no se
-/// pudo leer: conserva todos sus recursos, porque no se sabe cuáles usa.
-pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<bool> {
+/// Lo que hay que saber de un documento ya limpio.
+#[derive(Debug, Default, PartialEq)]
+pub struct Limpieza {
+    /// Si quedó un contenido que no se pudo leer y que conserva todos sus recursos, porque no se
+    /// sabe cuáles usa.
+    pub conserva_de_mas: bool,
+    /// Si quedó un contenido, una forma o una letra que no se pudo leer.
+    pub dudas: bool,
+    /// Campos con valor que no traían con qué dibujarse.
+    pub campos_sin_dibujo: usize,
+}
+
+/// Deja en el documento solo lo que se ve en `paginas`.
+pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<Limpieza> {
     let conservadas: HashSet<ObjectId> = paginas.iter().copied().collect();
     let sobrantes = sobrantes(documento, &conservadas);
     let capas = capas_de(documento);
     let mut agregador = Agregador::default();
     let mut recorte = Recorte::default();
+    let mut campos_sin_dibujo = 0;
     for &pagina in paginas {
         limpiar_pagina(documento, pagina);
-        campos::pintar(documento, pagina, &mut agregador)?;
+        campos_sin_dibujo += campos::pintar(documento, pagina, &mut agregador, &conservadas)?;
         limpiar_anotaciones(documento, pagina, &conservadas);
         recorte.de_pagina(documento, pagina);
     }
@@ -101,7 +113,51 @@ pub fn limpiar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<bool
     }
     limpiar_imagenes(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
-    Ok(recorte.ilegibles.iter().any(vive))
+    let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
+    Ok(Limpieza {
+        conserva_de_mas: recorte.ilegibles.iter().any(vive),
+        dudas: recorte.lecturas.iter().any(sin_leer),
+        campos_sin_dibujo,
+    })
+}
+
+/// Si el contenido o los recursos de una hoja llevan a un objeto que no existe, sin contar `fuera`, o
+/// si donde va un contenido o una forma hay un diccionario: así deja lopdf un flujo mal escrito.
+pub fn falta_algo(documento: &Document, paginas: &[ObjectId], fuera: ObjectId) -> bool {
+    let sin_dibujo = |objeto: &Object| resolver(documento, objeto).as_dict().is_ok();
+    let mut vistos: HashSet<ObjectId> = paginas.iter().copied().chain([fuera]).collect();
+    let mut pendientes: Vec<&Object> = Vec::new();
+    for hoja in paginas
+        .iter()
+        .filter_map(|&id| documento.get_dictionary(id).ok())
+    {
+        let contenido = hoja.get(b"Contents").ok();
+        let partes = lista(documento, hoja, b"Contents").iter().chain(contenido);
+        if partes.into_iter().any(sin_dibujo) {
+            return true;
+        }
+        pendientes.extend(contenido.into_iter().chain(hoja.get(b"Resources").ok()));
+    }
+    while !pendientes.is_empty() {
+        let mut citados = Vec::new();
+        let mut falta = false;
+        recorrer(pendientes, |objeto| {
+            citados.extend(objeto.as_reference().ok().filter(|&id| vistos.insert(id)));
+            let formas = diccionario(objeto).and_then(|de| hijo(documento, de, b"XObject"));
+            falta |= formas.is_some_and(|formas| formas.iter().any(|(_, una)| sin_dibujo(una)));
+        });
+        falta |= citados
+            .iter()
+            .any(|citado| !documento.objects.contains_key(citado));
+        if falta {
+            return true;
+        }
+        pendientes = citados
+            .iter()
+            .filter_map(|citado| documento.objects.get(citado))
+            .collect();
+    }
+    false
 }
 
 pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
@@ -159,18 +215,6 @@ fn hijo<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> Option
     diccionario(resolver(documento, de.get(clave).ok()?))
 }
 
-fn heredado(documento: &Document, desde: &Dictionary, clave: &[u8]) -> Option<Object> {
-    let mut actual = desde;
-    for _ in 0..TOPE_HERENCIA {
-        if let Ok(valor) = actual.get(clave) {
-            return Some(valor.clone());
-        }
-        let padre = actual.get(b"Parent").and_then(Object::as_reference).ok()?;
-        actual = documento.get_dictionary(padre).ok()?;
-    }
-    None
-}
-
 fn quitar(diccionario: &mut Dictionary, claves: &[&[u8]]) {
     for clave in claves {
         diccionario.remove(clave);
@@ -204,7 +248,7 @@ fn limpiar_pagina(documento: &mut Document, pagina: ObjectId) {
         .collect();
     for clave in HEREDABLE_DE_PAGINA {
         if let Some(valor) = heredado(documento, original, clave) {
-            limpia.set(clave, valor);
+            limpia.set(clave, valor.clone());
         }
     }
     limpia.set("Type", "Page");
@@ -247,7 +291,12 @@ fn limpiar_anotaciones(
     }
 }
 
-fn se_queda(documento: &Document, anotacion: &Dictionary, conservadas: &HashSet<ObjectId>) -> bool {
+/// Si una anotación sale: a la vista, sin anexos y sin llevar a una hoja que no sale.
+pub fn se_queda(
+    documento: &Document,
+    anotacion: &Dictionary,
+    conservadas: &HashSet<ObjectId>,
+) -> bool {
     // Sin `Subtype` no es una anotación: podría ser una página metida en la lista.
     let Some(clase) = nombre(documento, anotacion, b"Subtype") else {
         return false;
@@ -341,15 +390,21 @@ impl Recorte {
     }
 
     fn recortar(&mut self, documento: &mut Document, dueno: ObjectId, contenidos: Vec<ObjectId>) {
-        let Some(recursos) = documento
+        let recursos = documento
             .objects
             .get(&dueno)
             .and_then(diccionario)
-            .and_then(|de| hijo(documento, de, b"Resources"))
-        else {
+            .and_then(|de| hijo(documento, de, b"Resources"));
+        let ninguno = Dictionary::new();
+        let usados = usados(
+            documento,
+            recursos.unwrap_or(&ninguno),
+            contenidos,
+            &mut self.lecturas,
+        );
+        let Some(recursos) = recursos else {
             return;
         };
-        let usados = usados(documento, recursos, contenidos, &mut self.lecturas);
         let elegidos = elegir(documento, recursos, usados.as_ref());
         if usados.is_none() && !elegidos.is_empty() {
             self.ilegibles.push(dueno);
@@ -524,10 +579,10 @@ fn apariencias_sin_recursos(documento: &Document, pagina: ObjectId) -> Vec<Objec
 }
 
 fn leer_nombres(documento: &Document, id: ObjectId) -> Option<BTreeSet<Vec<u8>>> {
-    let Ok(Object::Stream(flujo)) = documento.get_object(id) else {
-        return Some(BTreeSet::new());
-    };
-    Some(nombres_en(&completo(documento, flujo)?))
+    match documento.get_object(id) {
+        Ok(Object::Stream(flujo)) => Some(nombres_en(&completo(documento, flujo)?)),
+        _ => Some(BTreeSet::new()),
+    }
 }
 
 /// Junta de más a propósito (también lo que hay en textos): así nunca falta uno que sí se usa.
@@ -610,6 +665,12 @@ fn sanear(objeto: &mut Object, sobrantes: &HashSet<ObjectId>, pendientes: &mut V
             Object::Reference(id) if sobrantes.contains(id) => *parte = Object::Null,
             Object::Reference(id) => pendientes.push(*id),
             Object::Array(lista) => partes.extend(lista),
+            // Un contenido puede nombrar uno entre sus propiedades: el nombre debe seguir ahí.
+            Object::Dictionary(_) | Object::Stream(_)
+                if matches!(parte.type_name(), Ok(b"Metadata")) =>
+            {
+                *parte = Dictionary::new().into();
+            }
             Object::Dictionary(diccionario) => {
                 quitar(diccionario, &DE_TODO_DICCIONARIO);
                 partes.extend(diccionario.iter_mut().map(|(_, valor)| valor));

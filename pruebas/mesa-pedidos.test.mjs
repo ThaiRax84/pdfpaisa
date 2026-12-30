@@ -292,7 +292,8 @@ test('cada exportación estrena worker y lo termina; el error dice qué archivo 
     numerar: { vertical: 'abajo', horizontal: 'centro', formato: 'total', inicio: 1, tamano: 12 },
     marca: { texto: 'copia', tamano: 40, opacidad: 0.3 },
   };
-  const salidas = { salidas: [UNA_HOJA[0]], formularios: false, ok: true };
+  const avisos = { formularios: false, dudas: true, camposSinDibujo: 2 };
+  const salidas = { salidas: [UNA_HOJA[0]], ...avisos, ok: true };
   const bien = pedidos.exportar({ claves: [2, 1], salidas: UNA_HOJA }, ajustes);
   assert.deepEqual(await contestando(bien, salidas), salidas);
   const { id, ...pedido } = ultimo().recibidos[0];

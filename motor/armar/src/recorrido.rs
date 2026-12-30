@@ -1,4 +1,5 @@
 //! El recorrido completo por las funciones que exporta el módulo: lo que promete PDF Paisa.
+use crate::carga::pruebas::{CONTENIDO, HOJA, agregar, escribir};
 use crate::errores::QUEDO_ALGO;
 use crate::{comun, lectura};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
@@ -293,4 +294,145 @@ fn las_capas_de_las_hojas_que_no_salen_no_dejan_su_nombre() {
     );
     let vista = propiedades.get(b"D").unwrap().as_dict().unwrap();
     assert_eq!(vista.get(b"OFF").unwrap().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn los_sellos_quedan_encima_de_los_campos_pintados() {
+    let mut d = Document::with_version("1.7");
+    let suya = forma(&mut d, "(CAMPO) Tj");
+    let apariencia = dictionary! { "N" => suya };
+    let campo = dictionary! { "Subtype" => "Widget", "Rect" => caja(), "AP" => apariencia };
+    let hoja = dictionary! { "Annots" => vec![campo.into()] };
+    abrir(&pdf(d, vec![hoja], Dictionary::new()));
+    pedir(1, 1, &[(0, 1, 0)]);
+    let (puntero, largo) = meter(b"COPIA");
+    assert_eq!(crate::marcar(puntero, largo, 40.0, 0.2), 0);
+    let salida = recoger().unwrap().remove(0);
+
+    let hoja = salida.page_iter().next().unwrap();
+    let contenido = String::from_utf8(salida.get_page_content(hoja)).unwrap();
+    let campo = contenido.find("/PaisaCampo Do").unwrap();
+    let marca = contenido.to_lowercase().find("<434f504941>").unwrap();
+    assert!(campo < marca, "{contenido}");
+}
+
+#[test]
+fn una_propiedad_que_es_metadatos_sale_vacia_y_sin_datos() {
+    let mut d = Document::with_version("1.7");
+    let de = dictionary! { "Type" => "Metadata", "Subtype" => "XML" };
+    let suelta = flujo(&mut d, de.clone(), "SECRETO");
+    let mut con_datos = de;
+    con_datos.set("Metadata", suelta);
+    let propiedades = dictionary! { "MC0" => con_datos, "MC1" => suelta };
+    let contenido = flujo(
+        &mut d,
+        Dictionary::new(),
+        "/A /MC0 BDC EMC /A /MC1 BDC (hoja) Tj EMC",
+    );
+    let recursos = dictionary! { "Properties" => propiedades };
+    let hoja = dictionary! { "Contents" => contenido, "Resources" => recursos };
+    let salida = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+    let dicho = todo(&salida);
+    assert!(dicho.contains("MC0") && dicho.contains("(hoja)"), "{dicho}");
+    assert!(
+        !dicho.contains("SECRETO") && !dicho.contains("Metadata"),
+        "{dicho}"
+    );
+}
+
+#[test]
+fn una_nota_borrada_y_todavia_citada_no_vuelve_aunque_se_rehaga_el_indice() {
+    let nota = "5 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (SECRETO) >>\nendobj\n";
+    let antes = escribir(&[HOJA[0], HOJA[1], HOJA[2], CONTENIDO, nota]);
+    let con_nota = exportar(antes.as_bytes(), &[(0, 1, 0)]).unwrap();
+    assert!(todo(&con_nota).contains("SECRETO"));
+    let borrada = agregar(&antes, &[], &[5], "");
+    let lugar = format!("{:010} 00000 n", antes.find(CONTENIDO).unwrap());
+    for pdf in [
+        borrada.clone(),
+        borrada.replace(&lugar, "0000000003 00000 n"),
+    ] {
+        let dicho = todo(&exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap());
+        assert!(dicho.contains("(uno)"), "{dicho}");
+        assert!(!dicho.contains("SECRETO"), "{dicho}");
+    }
+}
+
+#[test]
+fn avisa_de_lo_que_no_se_pudo_leer_y_de_lo_que_falta() {
+    let caso = |armar: &dyn Fn(&mut Document) -> Dictionary| {
+        let mut d = Document::with_version("1.7");
+        let hoja = armar(&mut d);
+        exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+        crate::dudas()
+    };
+    let con_forma = |d: &mut Document, forma: ObjectId| {
+        let contenido = flujo(d, Dictionary::new(), "/Uno Do");
+        let recursos = dictionary! { "XObject" => dictionary! { "Uno" => forma } };
+        dictionary! { "Contents" => contenido, "Resources" => recursos }
+    };
+    let comprimido = || dictionary! { "Filter" => "FlateDecode" };
+    let sin_dudas: [&dyn Fn(&mut Document) -> Dictionary; 4] = [
+        &|_| Dictionary::new(),
+        &|d| dictionary! { "Contents" => flujo(d, Dictionary::new(), "0 0 9 9 re f") },
+        &|d| {
+            let mut vacio = Stream::new(Dictionary::new(), vec![b' '; 99]);
+            vacio.compress().unwrap();
+            dictionary! { "Contents" => d.add_object(vacio) }
+        },
+        &|d| {
+            let buena = forma(d, "f");
+            con_forma(d, buena)
+        },
+    ];
+    for (numero, armar) in sin_dudas.into_iter().enumerate() {
+        assert_eq!(caso(armar), 0, "sin dudas {numero}");
+    }
+    let con_dudas: [&dyn Fn(&mut Document) -> Dictionary; 7] = [
+        &|d| dictionary! { "Contents" => flujo(d, comprimido(), "esto no es zlib") },
+        &|d| dictionary! { "Contents" => flujo(d, dictionary! { "Filter" => "Raro" }, "??") },
+        &|_| dictionary! { "Contents" => (99, 0) },
+        &|d| dictionary! { "Contents" => d.add_object(dictionary! { "Length" => 9 }) },
+        &|d| con_forma(d, (99, 0)),
+        &|d| {
+            let mal_escrita = d.add_object(dictionary! { "Subtype" => "Form", "Length" => 9 });
+            con_forma(d, mal_escrita)
+        },
+        &|d| {
+            let de = dictionary! { "Subtype" => "Form", "BBox" => caja(), "Filter" => "Raro" };
+            let ilegible = flujo(d, de, "??");
+            con_forma(d, ilegible)
+        },
+    ];
+    for (numero, armar) in con_dudas.into_iter().enumerate() {
+        assert_eq!(caso(armar), 1, "con dudas {numero}");
+    }
+}
+
+#[test]
+fn lo_que_no_sale_a_proposito_no_da_dudas_y_los_avisos_se_reinician() {
+    let mut d = Document::with_version("1.7");
+    let otra = d.new_object_id();
+    let contenido = flujo(&mut d, Dictionary::new(), "/A /MC0 BDC EMC");
+    let recursos = dictionary! { "Properties" => dictionary! { "MC0" => otra } };
+    d.set_object(otra, dictionary! { "Type" => "Page" });
+    let sin_dibujo = dictionary! {
+        "Subtype" => "Widget", "FT" => "Tx", "V" => Object::string_literal("hola"),
+        "Rect" => caja(),
+    };
+    let primera = dictionary! {
+        "Contents" => contenido, "Resources" => recursos, "Annots" => vec![sin_dibujo.into()],
+    };
+    let segunda = dictionary! { "Contents" => (99, 0) };
+    abrir(&pdf(d, vec![primera, segunda], Dictionary::new()));
+    let avisos = |hojas: Hojas| {
+        crate::ESTADO.with_borrow_mut(|estado| estado.salidas.clear());
+        pedir(1, 1, hojas);
+        recoger().unwrap();
+        (crate::dudas(), crate::campos_sin_dibujo())
+    };
+    assert_eq!(avisos(&[(0, 1, 0)]), (0, 1));
+    assert_eq!(avisos(&[(0, 2, 0)]), (1, 0));
+    assert_eq!(avisos(&[(0, 1, 0), (0, 2, 0)]), (1, 1));
+    assert_eq!(avisos(&[(0, 1, 0)]), (0, 1));
 }

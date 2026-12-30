@@ -1,4 +1,5 @@
 mod campos;
+mod carga;
 #[path = "../../comun.rs"]
 mod comun;
 mod documento;
@@ -9,6 +10,7 @@ mod jp2;
 mod jpg;
 mod lectura;
 mod limpieza;
+mod palabras;
 mod sellos;
 mod zip;
 
@@ -17,6 +19,7 @@ use errores::{
     DEMASIADO_GRANDE, NO_ES_PDF, QUEDO_ALGO, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS,
     TEXTO_IMPOSIBLE,
 };
+use limpieza::Limpieza;
 use sellos::{Formato, Horizontal, Marca, Numeracion, Vertical};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -42,6 +45,9 @@ struct Estado {
     nombre: Option<String>,
     archivos: Vec<(String, Arc<Vec<u8>>)>,
     exportadas: Vec<Vec<u8>>,
+    /// Lo que hay que avisar de la última exportación.
+    dudas: bool,
+    campos_sin_dibujo: usize,
 }
 
 thread_local! {
@@ -85,7 +91,7 @@ pub extern "C" fn contar(puntero: *const u8, largo: usize) -> i32 {
 }
 
 fn paginas(puntero: *const u8, largo: usize) -> Resultado<usize> {
-    let documento = documento::cargar(&entrada(puntero, largo)?)?;
+    let documento = carga::cargar(&entrada(puntero, largo)?)?;
     match documento.page_iter().count() {
         0 => Err(NO_ES_PDF),
         total => Ok(total),
@@ -209,33 +215,52 @@ pub extern "C" fn exportar() -> i32 {
         if estado.salidas.is_empty() {
             return Err(SIN_PAGINAS);
         }
-        let exportadas = estado
-            .salidas
-            .iter()
-            .map(|salida| una_salida(estado, salida))
-            .collect::<Resultado<_>>()?;
+        (estado.dudas, estado.campos_sin_dibujo) = (false, 0);
+        let mut exportadas = Vec::with_capacity(estado.salidas.len());
+        for salida in &estado.salidas {
+            let (bytes, avisos) = una_salida(estado, salida)?;
+            exportadas.push(bytes);
+            estado.dudas |= avisos.dudas;
+            estado.campos_sin_dibujo += avisos.campos_sin_dibujo;
+        }
         estado.exportadas = exportadas;
         Ok(estado.exportadas.len())
     })
 }
 
-fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<Vec<u8>> {
+/// Si en lo exportado queda algo que no se pudo leer o que se cita y no existe.
+#[unsafe(no_mangle)]
+pub extern "C" fn dudas() -> i32 {
+    con_estado(|estado| Ok(usize::from(estado.dudas)))
+}
+
+/// Cuántos campos con valor de lo exportado no traían con qué dibujarse.
+#[unsafe(no_mangle)]
+pub extern "C" fn campos_sin_dibujo() -> i32 {
+    con_estado(|estado| Ok(estado.campos_sin_dibujo))
+}
+
+fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<(Vec<u8>, Limpieza)> {
     let mut armado = documento::armar(&estado.fuentes, &salida.hojas)?;
     let (documento, paginas) = (&mut armado.documento, &armado.paginas);
+    let mut avisos = limpieza::limpiar(documento, paginas)?;
+    avisos.dudas |=
+        armado.faltan_en_el_archivo || limpieza::falta_algo(documento, paginas, armado.fuera);
+    // Lo que no se pudo leer conserva todos sus recursos: podrían ser de una hoja que no sale.
+    if avisos.conserva_de_mas && armado.faltan_hojas {
+        return Err(QUEDO_ALGO);
+    }
+    // Los sellos van después de limpiar, que pinta los campos: así quedan encima de ellos.
     if let Some(numeracion) = &estado.numeracion {
         sellos::numerar(documento, paginas, numeracion, salida.inicio, salida.total)?;
     }
     if let Some(marca) = &estado.marca {
         sellos::marcar(documento, paginas, marca)?;
     }
-    // Lo que no se pudo leer conserva todos sus recursos: podrían ser de una hoja que no sale.
-    if limpieza::limpiar(documento, paginas)? && armado.faltan_hojas {
-        return Err(QUEDO_ALGO);
-    }
     let esperadas = paginas.len();
     let bytes = documento::guardar(armado)?;
     limpieza::revisar(&bytes, esperadas)?;
-    Ok(bytes)
+    Ok((bytes, avisos))
 }
 
 #[unsafe(no_mangle)]
