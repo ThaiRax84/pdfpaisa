@@ -1,5 +1,5 @@
 use crate::errores::{CON_CONTRASENA, DEMASIADO_GRANDE, NO_ES_PDF, Resultado};
-use crate::lectura::{buscar, filtros, par, recorrer, resolver};
+use crate::lectura::{buscar, filtros, nombre, par, recorrer, resolver};
 use crate::palabras::{Trozos, es_regular};
 use lopdf::xref::{Xref, XrefEntry};
 use lopdf::{
@@ -150,12 +150,16 @@ fn borrado(indice: &Xref, id: ObjectId) -> bool {
     }
 }
 
-/// Lo que se citó y no se cargó, sin contar lo borrado.
+/// Lo que se citó y no se cargó, sin contar lo borrado ni el diccionario de cifrado, que lopdf quita
+/// después de usarlo.
 fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
+    let cifrado = documento.encryption_state.as_ref();
+    let cifrado = cifrado.and_then(|estado| estado.encrypt_object_id());
     let mut faltan = BTreeSet::new();
     recorrer(documento.objects.values(), |objeto| {
         if let &Object::Reference(id) = objeto
             && !documento.objects.contains_key(&id)
+            && cifrado != Some(id)
             && !borrado(&documento.reference_table, id)
         {
             faltan.insert(id);
@@ -286,6 +290,18 @@ fn reconstruir(
     let largo = copia.len();
     copia.extend_from_slice(&indice);
     let mut documento = abrir(&copia).ok()?;
+
+    // Sin el `trailer` que lo decía, un cifrado se leería como basura.
+    let quedo_cifrado = |objeto: &Object| {
+        let cifrado = objeto
+            .as_dict()
+            .ok()
+            .filter(|de| de.has(b"O") && de.has(b"U"));
+        cifrado.is_some_and(|de| nombre(&documento, de, b"Filter") == Some(b"Standard"))
+    };
+    if !documento.was_encrypted() && documento.objects.values().any(quedo_cifrado) {
+        return None;
+    }
 
     let cargados = |documento: &Document, id: &ObjectId| documento.objects.contains_key(id);
     let sin_cargar: Vec<&Definicion> = ultimas
@@ -636,6 +652,28 @@ pub mod pruebas {
             flujo.unwrap().dict.set("Filter", vec!["Crypt".into()]);
         });
         assert_eq!(suyo, Some(CON_CONTRASENA));
+    }
+
+    #[test]
+    fn un_cifrado_que_abre_sin_contrasena_tambien_se_rehace() {
+        let bueno = bytes(&mut cifrado(""));
+        let esperado = cargar(&bueno).unwrap();
+        let contenidos = |documento: &Document| -> Vec<Vec<u8>> {
+            let flujos = documento.objects.values();
+            let flujos = flujos.filter_map(|objeto| objeto.as_stream().ok());
+            flujos.map(|flujo| flujo.content.clone()).collect()
+        };
+        assert!(!contenidos(&esperado).is_empty());
+        assert!(faltan(&esperado).is_empty());
+        // Una línea de más corre todas las posiciones del índice.
+        let renglon = bueno.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+        let (cabeza, cuerpo) = bueno.split_at(renglon);
+        let corrido = [cabeza, b"% una linea de mas\n", cuerpo].concat();
+        let rehecho = cargar(&corrido).unwrap();
+        assert_eq!(contenidos(&rehecho), contenidos(&esperado));
+        // Sin nada que diga que está cifrado, abrirlo daría basura.
+        let indice = buscar(&bueno, b"/Encrypt").unwrap();
+        assert_eq!(cargar(&bueno[..indice]).err(), Some(NO_ES_PDF));
     }
 
     #[test]
