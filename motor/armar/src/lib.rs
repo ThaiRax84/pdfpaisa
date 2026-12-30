@@ -99,9 +99,11 @@ fn paginas(puntero: *const u8, largo: usize) -> Resultado<usize> {
     }
 }
 
-fn agregar(fuente: Resultado<Fuente>) -> i32 {
+fn agregar(puntero: *const u8, largo: usize, leer: impl FnOnce(&[u8]) -> Resultado<Fuente>) -> i32 {
     con_estado(|estado| {
-        let fuente = fuente?;
+        // Se sueltan al final: si algo chico ocupara su lugar, el archivo siguiente no cabría ahí.
+        let bytes = entrada(puntero, largo)?;
+        let fuente = leer(&bytes)?;
         let total = fuente.total();
         estado.fuentes.push(Some(fuente));
         Ok(total)
@@ -110,25 +112,21 @@ fn agregar(fuente: Resultado<Fuente>) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agregar_pdf(puntero: *const u8, largo: usize) -> i32 {
-    agregar(entrada(puntero, largo).and_then(|bytes| Fuente::abrir(&bytes)))
+    agregar(puntero, largo, Fuente::abrir)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agregar_jpg(puntero: *const u8, largo: usize) -> i32 {
-    agregar(
-        entrada(puntero, largo)
-            .and_then(|bytes| imagenes::desde_jpg(&bytes))
-            .and_then(Fuente::de_documento),
-    )
+    agregar(puntero, largo, |bytes| {
+        Fuente::de_documento(imagenes::desde_jpg(bytes)?)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agregar_pixeles(puntero: *const u8, largo: usize, ancho: u32, alto: u32) -> i32 {
-    agregar(
-        entrada(puntero, largo)
-            .and_then(|bytes| imagenes::desde_pixeles(&bytes, ancho, alto))
-            .and_then(Fuente::de_documento),
-    )
+    agregar(puntero, largo, |bytes| {
+        Fuente::de_documento(imagenes::desde_pixeles(bytes, ancho, alto)?)
+    })
 }
 
 #[unsafe(no_mangle)]

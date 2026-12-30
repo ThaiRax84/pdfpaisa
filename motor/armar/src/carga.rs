@@ -6,6 +6,7 @@ use lopdf::{
     DEFAULT_MAX_DECOMPRESSED_SIZE, DecompressError, Document, Error, Object, ObjectId, ObjectStream,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hint::black_box;
 use std::ops::Range;
 
 const CABEZA: &[u8] = b"%PDF-1.7\n";
@@ -13,10 +14,17 @@ const CABEZA: &[u8] = b"%PDF-1.7\n";
 const LARGO_DE_UN_VALOR: usize = 4096;
 // Donde se busca el `startxref`: después puede venir basura.
 const COLA: usize = 1024;
+// Lo que llegó a ocupar cada objeto en el PDF con más objetos que se probó, y un tope por si el
+// archivo miente al decir cuántos tiene.
+const BYTES_POR_OBJETO: usize = 3300;
+const VECES_LO_QUE_PESA: usize = 150;
+// Para que muchos archivos chicos no pidan cada uno lo suyo.
+const PEDIDO_MINIMO: usize = 4 << 20;
 
 /// Abre un PDF. lopdf deja fuera, sin avisar, lo que no encuentra donde dice el índice: si algo
 /// citado falta y sí está en los bytes, se abre de nuevo con un índice hecho aquí.
 pub fn cargar(bytes: &[u8]) -> Resultado<Document> {
+    apartar(bytes);
     let mut primera = abrir(bytes);
     let mut anterior = match &primera {
         Ok(documento) => Anterior::de(documento),
@@ -150,26 +158,47 @@ fn miembros(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object>
     }
 }
 
+/// Pide de una vez al navegador lo que el PDF ocupará ya abierto y armado, según los objetos que dice
+/// tener. El reparto lo pide de 64 KB en 64 KB, y cada pedido cuesta más mientras más hay: con miles
+/// de objetos se iba casi todo el tiempo en eso. Lo que aquí se suelta queda libre para lo que sigue.
+fn apartar(bytes: &[u8]) {
+    let objetos = indice_anunciado(bytes).and_then(|indice| {
+        let dicho = &indice[buscar(indice, b"/Size")? + 5..];
+        natural(dicho.trim_ascii_start())
+    });
+    let de_objetos = objetos.unwrap_or(0).saturating_mul(BYTES_POR_OBJETO);
+    let tope = bytes.len().saturating_mul(VECES_LO_QUE_PESA);
+    let todo = bytes.len().saturating_add(de_objetos.min(tope));
+    let mut espacio = Vec::<u8>::new();
+    // Si no cabe se irá pidiendo de a poco: no es un error.
+    let _ = espacio.try_reserve_exact(todo.max(PEDIDO_MINIMO));
+    // Sin esto el compilador puede quitar el pedido, porque nadie usa el espacio.
+    black_box(espacio);
+}
+
 /// Si el PDF dice bien dónde está su índice. Si no, lopdf lo adivina y no sabe qué se borró.
 fn indice_en_su_lugar(bytes: &[u8]) -> bool {
-    let Some(base) = buscar(bytes, b"%PDF-") else {
-        return false;
-    };
-    let bytes = &bytes[base..];
-    let cola = &bytes[bytes.len().saturating_sub(COLA)..];
-    let anuncio = cola.windows(9).rposition(|nueve| nueve == b"startxref");
-    let lugar = anuncio.and_then(|aqui| {
-        let cifras = cola[aqui + 9..].trim_ascii_start();
-        let fin = cifras.iter().position(|byte| !byte.is_ascii_digit());
-        let cifras = std::str::from_utf8(&cifras[..fin.unwrap_or(cifras.len())]).ok()?;
-        bytes.get(cifras.parse::<usize>().ok()?..)
-    });
-    lugar.is_some_and(|indice| {
-        let indice = indice.trim_ascii_start();
+    indice_anunciado(bytes).is_some_and(|indice| {
         let mut palabras = Trozos::de(&indice[..indice.len().min(LARGO_DE_UN_VALOR)]);
         let tercera = palabras.nth(2).map(|palabra| &indice[palabra]);
         indice.starts_with(b"xref") || tercera == Some(b"obj")
     })
+}
+
+/// Lo que hay donde el PDF dice que está su índice.
+fn indice_anunciado(bytes: &[u8]) -> Option<&[u8]> {
+    let bytes = &bytes[buscar(bytes, b"%PDF-")?..];
+    let cola = &bytes[bytes.len().saturating_sub(COLA)..];
+    let anuncio = cola.windows(9).rposition(|nueve| nueve == b"startxref")?;
+    let lugar = natural(cola[anuncio + 9..].trim_ascii_start())?;
+    Some(bytes.get(lugar..)?.trim_ascii_start())
+}
+
+/// El número con el que empieza `datos`.
+fn natural(datos: &[u8]) -> Option<usize> {
+    let fin = datos.iter().position(|byte| !byte.is_ascii_digit());
+    let cifras = &datos[..fin.unwrap_or(datos.len())];
+    std::str::from_utf8(cifras).ok()?.parse().ok()
 }
 
 /// Lo que da por borrado el último índice que hay en los bytes, sin contar lo que se volvió a definir

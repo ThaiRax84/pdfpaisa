@@ -2,12 +2,22 @@
 // recuperar de los bytes que salen. Pide dist/ ya construido.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { RAIZ } from '../herramientas/comun.mjs';
 import { dentroDelZip, paginasDe, sellosDe, todoLoQueDice } from './leer.mjs';
 import { armarPdf, flujo, pdfDePaginas } from './telefono/pdf.mjs';
+
+const Original = WebAssembly.Instance;
+let motor;
+WebAssembly.Instance = class {
+  constructor(modulo) {
+    motor = new Original(modulo);
+    this.exports = motor.exports;
+  }
+};
+after(() => (WebAssembly.Instance = Original));
 
 let oyente;
 const esperas = new Map();
@@ -42,17 +52,19 @@ const conContenido = (contenido, campo) =>
 // Un JPG de 2 x 1 que el motor acepta: lo comprimido no se decodifica al armar.
 const segmento = (codigo, datos) =>
   Buffer.concat([Buffer.from([0xff, codigo, 0, datos.length + 2]), Buffer.from(datos, 'latin1')]);
-const foto = (...extras) =>
+const fotoDe = (comprimido, ...extras) =>
   new Uint8Array(
     Buffer.concat([
       Buffer.from([0xff, 0xd8]),
       ...extras,
       segmento(0xc0, '\x08\0\x01\0\x02\x01\x01\x11\0'),
       segmento(0xda, '\x01\x01\0\0?\0'),
-      Buffer.from([0x12, 0x34, 0xff, 0xd9]),
+      comprimido,
+      Buffer.from([0xff, 0xd9]),
       Buffer.from('SECRETO-PEGADO-AL-FINAL'),
     ]),
   );
+const foto = (...extras) => fotoDe(Buffer.from([0x12, 0x34]), ...extras);
 const EXIF = segmento(0xe1, 'Exif\0\0SECRETO-GPS');
 const MINIATURA = segmento(0xe0, 'JFIF\0\x01\x01\0\0\x01\0\x01\x05\x01SECRETO-MINIAT');
 
@@ -105,6 +117,25 @@ test('lo que recibe el worker se suelta en cuanto lo tiene el motor', async () =
   oyente({ data: { id: ultimo, accion: 'exportar', archivos, salidas: [salida([hoja(1, 2)])] } });
   assert.equal((await hecho).ok, true);
   assert.equal(bytes.buffer.byteLength, 0);
+});
+
+test('unir dos escaneos no ocupa más de tres veces lo que pesan', async () => {
+  const ruido = latin(fotoDe(Buffer.alloc(1024 * 1024, 0x55)));
+  const escaneo = armarPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R 9 0 R] /Count 4 /MediaBox [0 0 612 792] >>',
+    ...Array.from({ length: 4 }, (_, i) => [
+      `<< /Type /Page /Parent 2 0 R /Contents 11 0 R
+        /Resources << /XObject << /Im ${4 + 2 * i} 0 R >> >> >>`,
+      flujo(ruido, '/Subtype /Image /Filter /DCTDecode'),
+    ]).flat(),
+    flujo('/Im Do'),
+  ]);
+  const hojas = [0, 1].flatMap((archivo) => [1, 2, 3, 4].map((pagina) => hoja(archivo, pagina)));
+  const { salidas } = await exportar([pdf(escaneo), pdf(escaneo)], [salida(hojas)]);
+  assert.ok(salidas[0].length > 8 * 1024 * 1024);
+  const veces = motor.exports.memory.buffer.byteLength / (2 * escaneo.length);
+  assert.ok(veces < 3, `ocupó ${veces.toFixed(2)} veces`);
 });
 
 test('un acento suelto se escribe igual que la letra completa', async () => {
