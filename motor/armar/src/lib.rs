@@ -384,7 +384,6 @@ mod pruebas {
     }
 
     #[test]
-    #[ignore = "pasa por limpieza, sellos, imagenes y zip, que construyen otras partes: quitar al unir"]
     fn recorrido_completo() {
         reiniciar();
         assert_eq!(con(agregar_pdf, &pdf(3)), 3);
