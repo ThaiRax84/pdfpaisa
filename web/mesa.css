@@ -58,6 +58,8 @@ button svg, .tijera svg { width: 18px; height: 18px; flex: none; fill: none; str
 .mesa { position: relative; background: var(--mesa); color: var(--blanco); display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .mesa :focus-visible { outline-color: var(--blanco); }
 .superficie { flex: 1; min-height: 0; overflow-y: auto; padding: 22px var(--hueco) 60px; scrollbar-color: #8fb8aa transparent; }
+/* Sin contener su tamaño, cualquier cambio de la página vuelve a medir las miles de hojas. En el celular la mesa crece con ellas. */
+@media (min-width: 901px) { .superficie { contain: strict; } }
 
 /* Archivos: cejas de fólder */
 .archivos { display: flex; align-items: flex-end; gap: 16px; background: var(--mesa-honda); padding: 10px 16px 0 var(--hueco); min-height: 48px; }
