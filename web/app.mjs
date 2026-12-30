@@ -1,18 +1,630 @@
-const avisar = (texto) => {
-  const aviso = document.createElement('p');
-  aviso.setAttribute('role', 'alert');
-  aviso.textContent = texto;
-  document.body.append(aviso);
+// Arranque de la pantalla. El estado de la mesa vive aquí: cada pieza lo lee y avisa lo que hizo
+// la persona.
+import {
+  agregarArchivo,
+  archivosEnUso,
+  deshacer,
+  elegir,
+  elegirNinguna,
+  elegirRango,
+  elegirTodas,
+  girar,
+  mesaVacia,
+  mover,
+  quitarArchivo,
+  quitarHojas,
+  rehacer,
+} from './mesa/documento.mjs';
+import { crearPedidos } from './mesa/pedidos.mjs';
+import { copiaDe, crearAvisos, plural } from './pantalla/avisos.mjs';
+import { crearDescarga } from './pantalla/descarga.mjs';
+import { cortarDespues, crearHojas } from './pantalla/hojas.mjs';
+import { crearPanel, opcionesIniciales, salidasDe, sellosPara } from './pantalla/panel.mjs';
+
+// Los mismos pasos que guarda la mesa: así cada paso de aquí tiene el suyo allá.
+const PASOS = 100;
+const PESADO_EN_TELEFONO = 50 * 1024 * 1024;
+const PESADO = 200 * 1024 * 1024;
+const COLORES = 6;
+
+const $ = (selector) => document.querySelector(selector);
+const angosto = matchMedia('(max-width: 900px)');
+const enTelefono = matchMedia('(hover: none) and (pointer: coarse)');
+
+const estadoInicial = () => ({
+  mesa: mesaVacia(),
+  opciones: opcionesIniciales(),
+  // Pasos para deshacer. La mesa guarda sus hojas; los cortes son opciones y se guardan aquí.
+  hechos: [],
+  deshechos: [],
+  foco: null,
+  ancla: null,
+  archivos: new Map(), // de cada clave: nombre, letra y color
+  abriendo: null,
+  porAbrir: 0,
+});
+
+const estado = estadoInicial();
+let lugarDelFoco = 0;
+let tanda = new AbortController();
+let turno = Promise.resolve();
+
+const pedidos = crearPedidos();
+const avisos = crearAvisos();
+const leer = () => estado;
+const hacer = (accion, dato) => ACCIONES[accion](dato);
+const hojas = crearHojas({ pedidos, leer, hacer });
+const panel = crearPanel({ leer, hacer, lamina: hojas.lamina });
+const descarga = crearDescarga({ pedidos, avisos });
+
+const salidas = () => salidasDe(estado.mesa, estado.opciones);
+const lugarDe = (buscada) => estado.mesa.hojas.findIndex(({ clave }) => clave === buscada);
+const elegidasEnOrden = () =>
+  estado.mesa.hojas.filter(({ clave }) => estado.mesa.elegidas.has(clave)).map(({ clave }) => clave);
+const clavesDe = (archivo) =>
+  estado.mesa.hojas.filter((hoja) => hoja.archivo === archivo).map(({ clave }) => clave);
+const conHojas = () => {
+  const usados = new Set(estado.mesa.hojas.map(({ archivo }) => archivo));
+  return estado.mesa.archivos.filter(({ clave }) => usados.has(clave));
+};
+const seQuitaron = (n) =>
+  `${n === 1 ? 'Se quitó 1 hoja' : `Se quitaron ${n} hojas`}. Puedes deshacerlo.`;
+
+/* ---------- Pintar ---------- */
+
+const letraDe = (i) => String.fromCharCode(65 + (i % 26)).repeat(Math.floor(i / 26) + 1);
+
+function identidadNueva(nombre) {
+  const usados = new Set([...estado.archivos.values()].map(({ indice }) => indice));
+  let indice = 0;
+  while (usados.has(indice)) indice += 1;
+  return { nombre, indice, letra: letraDe(indice), clase: `t${indice % COLORES}` };
+}
+
+// Sin número de hojas, el archivo todavía se está abriendo.
+function ceja({ nombre, letra, clase }, cuantas) {
+  const nueva = copiaDe('t-ceja');
+  nueva.classList.add(clase);
+  const [elegirlo, fuera] = nueva.querySelectorAll('button');
+  elegirlo.querySelector('b').textContent = letra;
+  elegirlo.querySelector('.rotulo').textContent = nombre.replace(/\.\w+$/, '');
+  elegirlo.querySelector('.cuantas').textContent = cuantas ?? '';
+  if (cuantas === undefined) {
+    nueva.classList.add('cargando');
+    elegirlo.setAttribute('aria-label', `${nombre}, archivo ${letra}`);
+    fuera.setAttribute('aria-label', `Cancelar ${nombre}`);
+    fuera.title = 'Cancelar';
+    const barra = nueva.querySelector('progress');
+    barra.hidden = false;
+    barra.setAttribute('aria-label', `Abriendo ${nombre}`);
+  } else {
+    const suyas = plural(cuantas, 'hoja', 'hojas');
+    elegirlo.title = `Elegir las hojas de ${nombre}`;
+    elegirlo.setAttribute('aria-label', `Elegir ${suyas} de ${nombre}, archivo ${letra}`);
+    fuera.setAttribute('aria-label', `Quitar ${nombre} de la mesa`);
+    fuera.title = 'Quitar de la mesa';
+  }
+  return nueva;
+}
+
+function pintarCejas() {
+  const cuentas = new Map();
+  for (const { archivo } of estado.mesa.hojas) cuentas.set(archivo, (cuentas.get(archivo) ?? 0) + 1);
+  const nuevas = conHojas().map(({ clave }) => {
+    const nueva = ceja(estado.archivos.get(clave), cuentas.get(clave));
+    nueva.dataset.archivo = clave;
+    return nueva;
+  });
+  if (estado.abriendo) nuevas.push(ceja(estado.abriendo));
+  const cejas = $('#cejas');
+  const enfocado = cejas.contains(document.activeElement) && document.activeElement;
+  cejas.replaceChildren(...nuevas);
+  if (!enfocado) return;
+  const { archivo } = enfocado.closest('.ceja').dataset;
+  cejas.querySelector(`[data-archivo="${archivo}"] .${enfocado.className}`)?.focus();
+}
+
+function pintarBarra() {
+  const { mesa, hechos, deshechos } = estado;
+  const n = mesa.elegidas.size;
+  const cuenta = n ? plural(n, 'elegida', 'elegidas') : plural(mesa.hojas.length, 'hoja', 'hojas');
+  // Es una región viva: reescribir lo mismo lo volvería a decir.
+  if ($('#cuenta').textContent !== cuenta) $('#cuenta').textContent = cuenta;
+  for (const boton of document.querySelectorAll('[data-pide]')) boton.disabled = !n;
+  $('[data-accion="todas"]').disabled = n === mesa.hojas.length;
+  $('[data-accion="deshacer"]').disabled = !hechos.length;
+  $('[data-accion="rehacer"]').disabled = !deshechos.length;
+}
+
+// Si la hoja con el foco ya no está, lo toma la que quedó en su lugar.
+function asentarFoco() {
+  const { hojas: quedan } = estado.mesa;
+  let i = lugarDe(estado.foco);
+  if (i < 0) {
+    i = Math.max(0, Math.min(lugarDelFoco, quedan.length - 1));
+    estado.foco = quedan[i]?.clave ?? null;
+  }
+  lugarDelFoco = i;
+}
+
+function pintar({ animar = false } = {}) {
+  const { mesa, abriendo } = estado;
+  const hayHojas = mesa.hojas.length > 0 || Boolean(abriendo);
+  document.body.classList.toggle('sin-hojas', !hayHojas);
+  document.body.classList.toggle('hay-elegidas', mesa.elegidas.size > 0);
+  if (!hayHojas && panel.abierto()) panel.abrir(false);
+  const teniaFoco = hojas.tieneFoco();
+  asentarFoco();
+  const plan = salidas();
+  hojas.pintar(plan, { animar });
+  if (teniaFoco) hojas.enfocar(estado.foco);
+  pintarCejas();
+  pintarBarra();
+  panel.pintar(plan);
+}
+
+function recobrarFoco() {
+  const activo = document.activeElement;
+  if (activo !== document.body && !activo?.disabled) return;
+  if (estado.foco) hojas.enfocar(estado.foco);
+  else $('.hoja-entrada .fuerte').focus();
+}
+
+/* ---------- Cambiar la mesa ---------- */
+
+const cortesDe = ({ modo, rangos }) => ({ modo, rangos });
+
+function anotar(deMesa) {
+  estado.hechos = [...estado.hechos, { deMesa, cortes: cortesDe(estado.opciones) }].slice(-PASOS);
+  estado.deshechos = [];
+}
+
+// Lo que ya no puede volver ni con deshacer se suelta de la memoria.
+function ponerMesa(mesa) {
+  const antes = archivosEnUso(estado.mesa);
+  estado.mesa = mesa;
+  const quedan = archivosEnUso(mesa);
+  for (const clave of antes) {
+    if (quedan.has(clave)) continue;
+    pedidos.soltar(clave);
+    hojas.olvidar(clave);
+    estado.archivos.delete(clave);
+  }
+  descarga.descartarAviso();
+}
+
+function cambiarMesa(mesa) {
+  if (mesa === estado.mesa) return false;
+  anotar(true);
+  ponerMesa(mesa);
+  return true;
+}
+
+function cambiarCortes(cambio) {
+  anotar(false);
+  Object.assign(estado.opciones, cambio);
+  descarga.descartarResultado();
+}
+
+function regresar(de, a, enLaMesa, dicho) {
+  const paso = de.pop();
+  if (!paso) return;
+  a.push({ deMesa: paso.deMesa, cortes: cortesDe(estado.opciones) });
+  Object.assign(estado.opciones, paso.cortes);
+  if (paso.deMesa) ponerMesa(enLaMesa(estado.mesa));
+  pintar({ animar: true });
+  avisos.decir(dicho);
+}
+
+function elegirEn(mesa) {
+  estado.mesa = mesa;
+  if (estado.opciones.modo === 'elegidas') descarga.descartarAviso();
+  pintar();
+}
+
+// Las teclas sobre una hoja sin elegir actúan solo sobre ella.
+function tomarElFoco(pedido) {
+  if (!pedido?.conFoco || estado.mesa.elegidas.has(estado.foco)) return;
+  estado.ancla = estado.foco;
+  elegirEn(elegir(elegirNinguna(estado.mesa), estado.foco));
+}
+
+function ponerFoco(clave) {
+  const anterior = estado.foco;
+  if (clave === anterior) return;
+  estado.foco = clave;
+  asentarFoco();
+  hojas.repintar(anterior);
+  hojas.repintar(clave);
+}
+
+function girarElegidas(pedido, grados) {
+  tomarElFoco(pedido);
+  const n = estado.mesa.elegidas.size;
+  if (!cambiarMesa(girar(estado.mesa, estado.mesa.elegidas, grados))) return;
+  pintar();
+  avisos.decir(n === 1 ? 'Se giró 1 hoja.' : `Se giraron ${n} hojas.`);
+}
+
+function moverA(claves, posicion) {
+  if (!cambiarMesa(mover(estado.mesa, claves, posicion))) return false;
+  pintar({ animar: true });
+  const [primera, ultima] = [posicion + 1, posicion + claves.length];
+  avisos.decir(
+    claves.length === 1 ? `Ahora es la hoja ${primera}.` : `Ahora son las hojas ${primera} a ${ultima}.`,
+  );
+  return true;
+}
+
+// `antesDe` es un lugar de la mesa tal como está: ahí caen las que se mueven.
+function moverAntesDe(claves, antesDe) {
+  const cuales = new Set(claves);
+  const quietas = estado.mesa.hojas.slice(0, antesDe).filter(({ clave }) => !cuales.has(clave));
+  return moverA(claves, quietas.length);
+}
+
+function correr(pedido, paso) {
+  tomarElFoco(pedido);
+  const claves = elegidasEnOrden();
+  if (!claves.length) return;
+  const antesDe =
+    paso < 0
+      ? Math.max(0, lugarDe(claves[0]) - 1)
+      : Math.min(estado.mesa.hojas.length, lugarDe(claves.at(-1)) + 2);
+  if (!moverAntesDe(claves, antesDe)) {
+    avisos.decir(paso < 0 ? 'Ya están al principio.' : 'Ya están al final.');
+  }
+  hojas.asomar(claves[0]);
+}
+
+const lugaresParaMover = (claves) => estado.mesa.hojas.length - claves.length + 1;
+
+function abrirMover(pedido) {
+  tomarElFoco(pedido);
+  const claves = elegidasEnOrden();
+  if (!claves.length) return;
+  const una = claves.length === 1;
+  const primero = lugarDe(claves[0]) + 1;
+  const lugares = lugaresParaMover(claves);
+  $('#mover-titulo').textContent = una ? `Mover la hoja ${primero}` : `Mover ${claves.length} hojas`;
+  $('#mover-pide').textContent = `Que ${una ? 'quede' : 'empiecen'} en el lugar (1 a ${lugares})`;
+  const campo = $('#mover-a');
+  campo.max = lugares;
+  campo.value = Math.min(lugares, primero);
+  $('#d-mover').showModal();
+  campo.select();
+}
+
+function moverAlLugarPedido() {
+  const claves = elegidasEnOrden();
+  const pedido = Math.max(1, Math.min(Number($('#mover-a').value) || 1, lugaresParaMover(claves)));
+  moverA(claves, pedido - 1);
+  hojas.asomar(claves[0]);
+}
+
+function cortarEn(clave) {
+  const { modo } = estado.opciones;
+  const { dicho, cambio } = cortarDespues(estado.mesa, salidas(), modo, lugarDe(clave));
+  if (cambio) {
+    cambiarCortes(cambio);
+    pintar();
+  }
+  avisos.decir(dicho);
+}
+
+function quitar(claves) {
+  if (!cambiarMesa(quitarHojas(estado.mesa, claves))) return;
+  pintar({ animar: true });
+  avisos.decir(seQuitaron(claves.length));
+}
+
+function quitarDocumento(boton) {
+  const { archivo } = boton.closest('.ceja').dataset;
+  if (archivo === undefined) {
+    const { nombre } = estado.abriendo;
+    estado.abriendo = null;
+    pintar();
+    return avisos.decir(`Se canceló ${nombre}.`);
+  }
+  const n = clavesDe(Number(archivo)).length;
+  cambiarMesa(quitarArchivo(estado.mesa, Number(archivo)));
+  pintar({ animar: true });
+  avisos.decir(seQuitaron(n));
+}
+
+// Por tramos seguidos: `elegirRango` junta cada uno con lo ya elegido.
+function conSoloElegidas(mesa, archivo) {
+  let elegida = elegirNinguna(mesa);
+  let desde = null;
+  mesa.hojas.forEach((hoja, i) => {
+    if (hoja.archivo !== archivo) return;
+    desde ??= hoja.clave;
+    if (mesa.hojas[i + 1]?.archivo === archivo) return;
+    elegida = elegirRango(elegida, desde, hoja.clave);
+    desde = null;
+  });
+  return elegida;
+}
+
+function elegirDocumento(boton) {
+  const archivo = Number(boton.closest('.ceja').dataset.archivo);
+  const suyas = clavesDe(archivo);
+  if (!suyas.length) return;
+  const { elegidas } = estado.mesa;
+  const yaEstaban = suyas.length === elegidas.size && suyas.every((clave) => elegidas.has(clave));
+  elegirEn(yaEstaban ? elegirNinguna(estado.mesa) : conSoloElegidas(estado.mesa, archivo));
+  hojas.asomar(suyas[0]);
+}
+
+function extraer() {
+  const n = estado.mesa.elegidas.size;
+  cambiarCortes({ modo: 'elegidas' });
+  if (angosto.matches) panel.abrir(true);
+  pintar();
+  avisos.decir(`Solo se ${n === 1 ? 'descarga la hoja elegida' : `descargan las ${n} elegidas`}.`);
+  panel.enfocarBajar();
+}
+
+function cambiarOpciones({ cambio, anotar: conHistoria }) {
+  if (conHistoria) cambiarCortes(cambio);
+  else Object.assign(estado.opciones, cambio);
+  const { formato, modo } = estado.opciones;
+  if (formato !== 'pdf' && (modo === 'una' || modo === 'cada')) estado.opciones.modo = 'todo';
+  descarga.descartarResultado();
+  pintar();
+}
+
+/* ---------- Bajar ---------- */
+
+function bajar() {
+  const { salidas: van, error } = salidas();
+  const { opciones, porAbrir, abriendo, archivos } = estado;
+  if (error || porAbrir || abriendo || !van.flat().length) return;
+  const presentes = conHojas();
+  descarga.bajar({
+    salidas: van,
+    formato: opciones.formato,
+    ppp: opciones.ppp,
+    sellos: sellosPara(opciones),
+    base: presentes.length === 1 ? presentes[0].nombre : 'PDF unido',
+    nombreDe: (clave) => archivos.get(clave)?.nombre,
+  });
+}
+
+/* ---------- Agregar y vaciar ---------- */
+
+async function leerYAgregar(archivo) {
+  try {
+    return await pedidos.agregar(new Uint8Array(await archivo.arrayBuffer()));
+  } catch (error) {
+    console.error(error);
+    return { ok: false, error: 'no-se-leyo' };
+  }
+}
+
+async function agregar(archivo, corte, puestas) {
+  const este = identidadNueva(archivo.name);
+  estado.abriendo = este;
+  pintar();
+  const respuesta = await leerYAgregar(archivo);
+  // Si se canceló o se vació la mesa mientras abría, lo que haya entrado se suelta.
+  if (corte.aborted || estado.abriendo !== este) {
+    if (respuesta.ok) pedidos.soltar(respuesta.clave);
+    return;
+  }
+  estado.abriendo = null;
+  if (respuesta.ok) {
+    const { clave, tipo, paginas } = respuesta;
+    estado.archivos.set(clave, este);
+    cambiarMesa(agregarArchivo(estado.mesa, { clave, nombre: este.nombre, tipo, paginas }));
+    puestas.push(...clavesDe(clave));
+  } else {
+    avisos.fallo(respuesta.error, 'agregar', este.nombre);
+  }
+  pintar();
+}
+
+async function abrirUno(archivo, corte, puestas) {
+  if (corte.aborted) return;
+  const enPantallaTactil = enTelefono.matches;
+  const pesado = archivo.size >= (enPantallaTactil ? PESADO_EN_TELEFONO : PESADO);
+  const abre = !pesado || (await avisos.preguntarPesado(archivo, enPantallaTactil, corte));
+  if (corte.aborted) return;
+  estado.porAbrir -= 1;
+  if (abre) await agregar(archivo, corte, puestas);
+  else pintar();
+}
+
+function anunciar(puestas, corte) {
+  if (corte.aborted || !puestas.length) return;
+  const n = puestas.length;
+  avisos.decir(n === 1 ? 'Se agregó 1 hoja.' : `Se agregaron ${n} hojas.`);
+  hojas.asomar(puestas[0]);
+}
+
+// De uno en uno y en el orden en que se eligieron.
+function recibir(archivos) {
+  if (!archivos.length || document.body.classList.contains('sin-soporte')) return;
+  const { signal } = tanda;
+  const puestas = [];
+  estado.porAbrir += archivos.length;
+  for (const archivo of archivos) turno = turno.then(() => abrirUno(archivo, signal, puestas));
+  turno = turno.then(() => anunciar(puestas, signal));
+  pintar();
+}
+
+function vaciarMesa() {
+  $('#d-vaciar').close();
+  tanda.abort();
+  tanda = new AbortController();
+  turno = Promise.resolve();
+  descarga.reposo();
+  pedidos.vaciar();
+  Object.assign(estado, estadoInicial());
+  hojas.vaciar();
+  avisos.limpiar();
+  panel.reiniciar();
+  pintar();
+  $('.hoja-entrada .fuerte').focus();
+}
+
+/* ---------- Lo que hace la persona ---------- */
+
+const ACCIONES = {
+  agregar: () => $('#selector').click(),
+  deshacer: () => regresar(estado.hechos, estado.deshechos, deshacer, 'Cambio deshecho.'),
+  rehacer: () => regresar(estado.deshechos, estado.hechos, rehacer, 'Cambio rehecho.'),
+  vaciar: () => $('#d-vaciar').showModal(),
+  'vaciar-ya': vaciarMesa,
+  todas: () => elegirEn(elegirTodas(estado.mesa)),
+  ninguna: () => elegirEn(elegirNinguna(estado.mesa)),
+  alternar(clave) {
+    estado.ancla = clave;
+    elegirEn(elegir(estado.mesa, clave));
+  },
+  'elegir-hasta'(clave) {
+    if (lugarDe(estado.ancla) < 0) return ACCIONES.alternar(clave);
+    elegirEn(elegirRango(estado.mesa, estado.ancla, clave));
+  },
+  ir({ clave, seguido }) {
+    if (seguido) elegirEn(elegirRango(estado.mesa, estado.foco, clave));
+    ponerFoco(clave);
+    hojas.enfocar(clave);
+    hojas.asomar(clave);
+  },
+  foco: ponerFoco,
+  'girar-izq': (pedido) => girarElegidas(pedido, -90),
+  'girar-der': (pedido) => girarElegidas(pedido, 90),
+  antes: (pedido) => correr(pedido, -1),
+  despues: (pedido) => correr(pedido, 1),
+  mover: abrirMover,
+  'soltar-en': ({ claves, antesDe }) => moverAntesDe(claves, antesDe),
+  cortar: () => cortarEn(elegidasEnOrden().at(-1)),
+  'cortar-en': cortarEn,
+  ver: () => hojas.ver(elegidasEnOrden()[0]),
+  'ver-hoja': (clave) => hojas.ver(clave),
+  'ver-cerrado'(clave) {
+    if (!clave) return;
+    ponerFoco(clave);
+    hojas.enfocar(clave);
+  },
+  extraer,
+  quitar: () => quitar(elegidasEnOrden()),
+  'quitar-foco': () => quitar(estado.mesa.elegidas.size ? elegidasEnOrden() : [estado.foco]),
+  'quitar-doc': quitarDocumento,
+  'elegir-doc': elegirDocumento,
+  teclas: () => $('#d-teclas').showModal(),
+  panel: () => panel.abrir(!panel.abierto()),
+  opciones: cambiarOpciones,
+  descargar: bajar,
+  'otra-vez': bajar,
+  'descargar-ya': () => descarga.aceptar(),
+  'cancelar-armado'() {
+    descarga.reposo();
+    panel.enfocarBajar();
+    avisos.decir('Se canceló la descarga.');
+  },
+  seguir() {
+    descarga.reposo();
+    panel.enfocarBajar();
+  },
+  volver() {
+    descarga.reposo();
+    if (panel.abierto()) panel.abrir(false);
+  },
+  lamina: () => panel.pintar(salidas()),
+  'fallo-de-dibujo': ({ archivo, error }) =>
+    avisos.fallo(error, 'dibujar', estado.archivos.get(archivo)?.nombre),
 };
 
-const motor = new Worker('motor.mjs', { type: 'module' });
-motor.addEventListener('message', ({ data }) => {
-  if (data.error === 'navegador-sin-soporte') {
-    avisar('Tu navegador no puede abrir el motor de PDF Paisa. Actualízalo o prueba con otro.');
+document.addEventListener('click', ({ target }) => {
+  const boton = target.closest('[data-accion]');
+  if (boton && !boton.disabled) {
+    hacer(boton.dataset.accion, boton);
+    recobrarFoco();
+  } else {
+    target.closest('[data-cierra]')?.closest('dialog').close();
   }
 });
-motor.addEventListener('error', () => avisar('No se pudo arrancar el motor. Recarga la página.'));
-// Un pedido vacío: la respuesta dice si este navegador puede con el motor.
-motor.postMessage({ id: 0, accion: 'contar', bytes: new Uint8Array() });
 
-navigator.serviceWorker.register('sw.js');
+document.addEventListener('keydown', (evento) => {
+  if (!(evento.ctrlKey || evento.metaKey) || $('dialog[open]')) return;
+  // En un campo de texto, deshacer es el del navegador.
+  if (document.activeElement.matches('input:not([type="radio"], [type="checkbox"]), select')) return;
+  const tecla = evento.key.toLowerCase();
+  if (tecla !== 'z' && tecla !== 'y') return;
+  evento.preventDefault();
+  hacer(tecla === 'y' || evento.shiftKey ? 'rehacer' : 'deshacer');
+  recobrarFoco();
+});
+
+$('#f-mover').addEventListener('submit', moverAlLugarPedido);
+$('#selector').addEventListener('change', ({ target }) => {
+  recibir([...target.files]);
+  target.value = '';
+});
+$('#cejas').addEventListener(
+  'wheel',
+  (evento) => {
+    if (!evento.deltaX) evento.currentTarget.scrollLeft += evento.deltaY;
+  },
+  { passive: true },
+);
+
+// Archivos soltados en cualquier parte de la ventana.
+let dentro = 0;
+const traeArchivos = (evento) => evento.dataTransfer?.types.includes('Files');
+const soltando = (si) => document.body.classList.toggle('soltando', si);
+addEventListener('dragenter', (evento) => {
+  if (!traeArchivos(evento)) return;
+  dentro += 1;
+  soltando(true);
+});
+addEventListener('dragleave', (evento) => {
+  if (!traeArchivos(evento)) return;
+  dentro -= 1;
+  if (dentro <= 0) {
+    dentro = 0;
+    soltando(false);
+  }
+});
+addEventListener('dragover', (evento) => traeArchivos(evento) && evento.preventDefault());
+addEventListener('drop', (evento) => {
+  if (!traeArchivos(evento)) return;
+  evento.preventDefault();
+  dentro = 0;
+  soltando(false);
+  recibir([...evento.dataTransfer.files]);
+});
+
+/* ---------- Arranque ---------- */
+
+// Un pedido vacío: la respuesta dice si este navegador puede con el motor.
+function revisarSoporte() {
+  const motor = new Worker('motor.mjs', { type: 'module' });
+  motor.addEventListener('message', ({ data }) => {
+    motor.terminate();
+    if (data.error === 'navegador-sin-soporte') avisos.sinSoporte();
+  });
+  motor.addEventListener('error', () => {
+    motor.terminate();
+    avisos.fallo('motor-no-arranco', 'agregar');
+  });
+  motor.postMessage({ id: 0, accion: 'contar', bytes: new Uint8Array() });
+}
+
+async function guardarPrograma() {
+  const sinRed = $('#sin-red');
+  sinRed.textContent = 'Guardando el programa para usarlo sin internet';
+  try {
+    await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    sinRed.textContent = 'Ya puedes desconectarte';
+  } catch (error) {
+    sinRed.textContent = '';
+    console.error(error);
+  }
+}
+
+revisarSoporte();
+guardarPrograma();
