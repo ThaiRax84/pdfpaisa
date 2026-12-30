@@ -198,6 +198,42 @@ async function bajar(accion) {
   return bajado;
 }
 
+// Los workers vivos, lo que se les pide y cuántos exportaron a la vez. Lo que pida la acción de
+// `retener` no les llega hasta `soltarRetenido`, como si el motor tardara.
+const VIGILAR = `
+  window.vivos = new Set();
+  window.exportan = () => [...vivos].filter(({ exporta }) => exporta).length;
+  window.juntos = 0;
+  window.pedidos = [];
+  window.Worker = class extends Worker {
+    constructor(...datos) { super(...datos); vivos.add(this); }
+    terminate() { vivos.delete(this); super.terminate(); }
+    postMessage(pedido, transferidos) {
+      const { accion, archivo } = pedido;
+      this.exporta ||= accion === 'exportar';
+      window.juntos = Math.max(juntos, exportan());
+      const seguir = () => super.postMessage(pedido, transferidos);
+      if (accion === window.retener) window.soltarRetenido = seguir;
+      else seguir();
+      pedidos.push({ accion, archivo });
+      document.documentElement.dataset.pedido = accion;
+    }
+  };`;
+const PIDIO = (accion) => hasta(`document.documentElement.dataset.pedido === '${accion}'`);
+const MINIATURAS = (cuantas) => hasta(`document.querySelectorAll('.hoja image').length === ${cuantas}`);
+const TERMINA = hasta(`!document.querySelector('#revisa').hidden || !document.querySelector('#hecho').hidden`);
+
+// Un PDF de una hoja con un campo de texto que dice «hola»; `dibujo` es cómo se ve.
+const conCampo = (dibujo) =>
+  armarPdf([
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 90 90] /Contents 4 0 R /Annots [5 0 R] >>',
+    flujo('0 0 9 9 re f'),
+    `<< /Type /Annot /Subtype /Widget /FT /Tx /T (campo) /V (hola) /Rect [10 10 80 80] ${dibujo ? '/AP << /N 6 0 R >>' : ''} >>`,
+    ...(dibujo ? [flujo(dibujo, '/Type /XObject /Subtype /Form /BBox [0 0 70 70]')] : []),
+  ]);
+
 const hoja = (n) => `.hoja:nth-child(${n}) .papel`;
 const HOJAS = `[...document.querySelectorAll('.hoja')].map((h) => h.getAttribute('aria-label'))`;
 
@@ -303,13 +339,7 @@ test('4. un nombre de archivo con etiquetas sale como texto y no crea nada', asy
 });
 
 test('5. vaciar pregunta, no deja hojas y el motor suelta los archivos', async () => {
-  const pagina = await abrir(servidor.direccion, {
-    alCargar: `window.vivos = new Set();
-      window.Worker = class extends Worker {
-        constructor(...datos) { super(...datos); window.vivos.add(this); }
-        terminate() { window.vivos.delete(this); super.terminate(); }
-      };`,
-  });
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR });
   await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[300, 400], [310, 400], [320, 400]]))], 3);
   await pagina.evaluar(hasta(`document.querySelectorAll('.hoja image').length === 3`));
   await clic(pagina, '[data-accion="vaciar"]');
@@ -426,6 +456,120 @@ test('9. con 2,000 hojas, elegir y girar responden en menos de 100 ms', async (t
   assert.ok(Math.max(...elegir, ...girar) < 100, `elegir ${resumen(elegir)}; girar ${resumen(girar)}`);
   const miniaturas = await pagina.evaluar(`document.querySelectorAll('.hoja image').length`);
   assert.ok(miniaturas <= 120, `${miniaturas} miniaturas`);
+});
+
+test('10. cancelar termina el worker de esa descarga y la siguiente sale bien', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR });
+  await elegirArchivos(pagina, [archivo('Lento.pdf', pdfDePaginas([[300, 400], [310, 400]]))], 2);
+  await pagina.evaluar(MINIATURAS(2));
+  const antes = empezadas;
+
+  await pagina.evaluar(`window.retener = 'exportar'`);
+  await clic(pagina, '#descargar');
+  await pagina.evaluar(PIDIO('exportar'));
+  assert.equal(await pagina.evaluar('exportan()'), 1);
+  await clic(pagina, '[data-accion="cancelar-armado"]');
+  assert.equal(await pagina.evaluar('exportan()'), 0);
+  await pagina.evaluar(`window.retener = ''`);
+  const { bytes } = await bajar(() => clic(pagina, '#descargar'));
+  assert.deepEqual(hojasDe(bytes).map(({ ancho }) => ancho), [300, 310]);
+  assert.equal(empezadas, antes + 1);
+  assert.equal(await pagina.evaluar('juntos'), 1);
+
+  // Al sacar imágenes se corta entre hoja y hoja, y se suelta el PDF de paso.
+  await clic(pagina, '[data-accion="seguir"]');
+  await clic(pagina, '.opcion:has([value="png"])');
+  await pagina.evaluar(`pedidos.length = 0; window.retener = 'dibujar'`);
+  await clic(pagina, '#descargar');
+  await pagina.evaluar(PIDIO('dibujar'));
+  await clic(pagina, '[data-accion="cancelar-armado"]');
+  await pagina.evaluar('soltarRetenido()');
+  await pagina.evaluar(PIDIO('cerrar'));
+  const pedido = await pagina.evaluar('pedidos.map(({ accion }) => accion)');
+  assert.deepEqual(pedido, ['exportar', 'abrir', 'medir', 'dibujar', 'cerrar']);
+  assert.equal(empezadas, antes + 1);
+
+  // Lo mismo al cancelar una imagen que se está abriendo: volverla PDF también es exportar.
+  await pagina.evaluar(`window.retener = 'exportar'`);
+  await meter(pagina, 'Foto.png', png(120, 80));
+  await pagina.evaluar(PIDIO('exportar'));
+  await clic(pagina, '.ceja.cargando .fuera');
+  assert.equal(await pagina.evaluar('exportan()'), 0);
+  assert.equal(await pagina.evaluar(`document.querySelectorAll('.ceja').length`), 1);
+});
+
+test('11. los cortes siguen a sus hojas al quitar, deshacer y agregar', async () => {
+  const pagina = await abrir();
+  const medidas = [300, 310, 320, 330, 340, 350].map((ancho) => [ancho, 400]);
+  await elegirArchivos(pagina, [archivo('Seis.pdf', pdfDePaginas(medidas))], 6);
+  const cortes = () => pagina.evaluar(`document.querySelector('#rangos').value`);
+  const anchos = async () => {
+    const { bytes } = await bajar(() => clic(pagina, '#descargar'));
+    return dentroDelZip(bytes).map(([, pdf]) => hojasDe(Buffer.from(pdf)).map(({ ancho }) => ancho));
+  };
+  await clic(pagina, '.hoja:nth-child(2) .tijera');
+  await clic(pagina, '.hoja:nth-child(4) .tijera');
+  await clic(pagina, hoja(3));
+  await clic(pagina, '[data-accion="quitar"]');
+  await pagina.evaluar(CON_HOJAS(5));
+  assert.equal(await cortes(), '1-2, 3, 4-5');
+  assert.deepEqual(await anchos(), [[300, 310], [330], [340, 350]]);
+
+  await clic(pagina, '[data-accion="deshacer"]');
+  await pagina.evaluar(CON_HOJAS(6));
+  assert.equal(await cortes(), '1-2, 3-4, 5-6');
+  await clic(pagina, '[data-accion="rehacer"]');
+  await pagina.evaluar(CON_HOJAS(5));
+  assert.equal(await cortes(), '1-2, 3, 4-5');
+
+  // Con el cursor en los rangos, el campo también dice los que quedaron.
+  await clic(pagina, '#rangos');
+  await elegirArchivos(pagina, [archivo('Otro.pdf', pdfDePaginas([[360, 400]]))], 6);
+  assert.equal(await cortes(), '1-2, 3, 4-6');
+  await clic(pagina, '[data-accion="seguir"]');
+  assert.deepEqual(await anchos(), [[300, 310], [330], [340, 350, 360]]);
+});
+
+test('12. un PNG de un campo sin dibujo pregunta antes de bajar', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR });
+  await elegirArchivos(pagina, [archivo('Vacío.pdf', conCampo())], 1);
+  await pagina.evaluar(MINIATURAS(1));
+  await clic(pagina, '.opcion:has([value="png"])');
+  const antes = empezadas;
+  await clic(pagina, '#descargar');
+  await pagina.evaluar(TERMINA);
+  const aviso = await pagina.evaluar(`document.querySelector('#revisa-avisos').innerText`);
+  assert.match(aviso, /Revisa tu formulario\.\s*Hay 1 campo/);
+  assert.doesNotMatch(aviso, /ya no se podrá llenar/);
+  assert.equal(empezadas, antes);
+  await pagina.evaluar(`window.retener = 'dibujar'`);
+  await clic(pagina, '[data-accion="descargar-ya"]');
+  await pagina.evaluar(PIDIO('dibujar'));
+  assert.equal(await pagina.evaluar('document.activeElement.dataset.accion'), 'cancelar-armado');
+  const { nombre } = await bajar(() => pagina.evaluar('soltarRetenido()'));
+  assert.equal(nombre, 'Vacío.png');
+});
+
+test('13. un formulario pregunta antes de bajar en PDF, no en PNG', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Solicitud.pdf', conCampo('BT (hola) Tj ET'))], 1);
+  const antes = empezadas;
+  await clic(pagina, '#descargar');
+  await pagina.evaluar(TERMINA);
+  const aviso = await pagina.evaluar(`document.querySelector('#revisa-avisos').innerText`);
+  assert.match(
+    aviso,
+    /^El formulario ya no se podrá llenar\.\s*Se ve igual, pero sus campos quedan fijos\. Si te falta llenarlo, hazlo antes en el archivo original\.$/,
+  );
+  assert.equal(empezadas, antes);
+  await bajar(() => clic(pagina, '[data-accion="descargar-ya"]'));
+  const listo = await pagina.evaluar(`document.querySelector('#hecho').innerText`);
+  assert.doesNotMatch(listo, /formulario/);
+
+  await clic(pagina, '[data-accion="seguir"]');
+  await clic(pagina, '.opcion:has([value="png"])');
+  const { nombre } = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(nombre, 'Solicitud.png');
 });
 
 test('8. nada se pidió a otro sitio y no quedan cookies ni almacenamiento', async () => {
