@@ -572,6 +572,454 @@ test('13. un formulario pregunta antes de bajar en PDF, no en PNG', async () => 
   assert.equal(nombre, 'Solicitud.png');
 });
 
+// Escribe en un campo como quien lo borra y teclea.
+async function escribir(pagina, selector, texto) {
+  await pagina.evaluar(`(() => {
+    const campo = document.querySelector(${JSON.stringify(selector)});
+    campo.focus();
+    campo.select();
+  })()`);
+  await tecla(pagina, 'Delete');
+  for (const letra of texto) await pagina.enviar('Input.insertText', { text: letra });
+}
+
+// Lo que un campo dice de sí mismo y si su botón se puede usar.
+const estadoDe = (pagina, id, boton = '#descargar') =>
+  pagina.evaluar(`(() => {
+    const campo = document.getElementById('${id}');
+    const error = document.getElementById('error-${id}');
+    return {
+      mal: campo.getAttribute('aria-invalid') === 'true',
+      error: error?.checkVisibility() ? error.textContent : '',
+      ligado: Boolean(campo.getAttribute('aria-describedby')?.split(' ').includes(error?.id)),
+      apagado: document.querySelector('${boton}').disabled,
+    };
+  })()`);
+const BIEN = { mal: false, error: '', ligado: true, apagado: false };
+const mal = (error) => ({ mal: true, error, ligado: true, apagado: true });
+
+const SELLOS = `[...document.querySelectorAll('.hoja .s')].map((sellos) => sellos.textContent)`;
+const medidaDe = (pagina, ancho, alto, densidad = 1) =>
+  pagina.enviar('Emulation.setDeviceMetricsOverride', {
+    width: ancho,
+    height: alto,
+    deviceScaleFactor: densidad,
+    mobile: false,
+  });
+
+test('14. un número mal escrito se dice y no se cambia; el que no se usa no estorba', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[300, 400], [310, 400], [320, 400]]))], 3);
+  await pagina.evaluar(MINIATURAS(3));
+  await clic(pagina, '#con-numero');
+  assert.deepEqual(await pagina.evaluar(SELLOS), ['1', '2', '3']);
+
+  const deInicio = mal('Escribe un número entero del 0 al 99999.');
+  for (const escrito of ['-5', '2.5', '100000', '1e3', '']) {
+    await escribir(pagina, '#num-inicio', escrito);
+    assert.deepEqual(await estadoDe(pagina, 'num-inicio'), deInicio, escrito);
+    assert.deepEqual(await pagina.evaluar(SELLOS), ['', '', ''], escrito);
+    assert.equal(await pagina.evaluar(`document.querySelector('#cerca .s').textContent`), '', escrito);
+  }
+  await escribir(pagina, '#num-inicio', '0');
+  assert.deepEqual(await estadoDe(pagina, 'num-inicio'), BIEN);
+  assert.deepEqual(await pagina.evaluar(SELLOS), ['0', '1', '2']);
+  await escribir(pagina, '#num-tam', '37');
+  assert.deepEqual(await estadoDe(pagina, 'num-tam'), mal('Escribe un número entero del 6 al 36.'));
+  assert.deepEqual(await pagina.evaluar(SELLOS), ['', '', '']);
+
+  // Apagado el número, sus dos campos mal escritos ya no cuentan.
+  await escribir(pagina, '#num-inicio', '-5');
+  await clic(pagina, '#con-numero');
+  assert.deepEqual(await estadoDe(pagina, 'num-inicio'), BIEN);
+  const entero = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(hojasDe(entero.bytes).length, 3);
+
+  await escribir(pagina, '#cada', '0');
+  assert.deepEqual(await estadoDe(pagina, 'cada'), mal('Escribe un número entero del 1 al 999.'));
+  await escribir(pagina, '#cada', '2.5');
+  assert.deepEqual(await estadoDe(pagina, 'cada'), mal('Escribe un número entero del 1 al 999.'));
+  await clic(pagina, '.renglon:has([value="todo"])');
+  assert.deepEqual(await estadoDe(pagina, 'cada'), BIEN);
+  const todo = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(todo.nombre, 'Tres.pdf');
+  await escribir(pagina, '#cada', '2');
+  const partido = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(dentroDelZip(partido.bytes).length, 2);
+});
+
+test('15. «Mover a» no acepta un lugar que no existe', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[300, 400], [310, 400], [320, 400]]))], 3);
+  await clic(pagina, hoja(1));
+  await clic(pagina, '[data-accion="mover"]');
+  const boton = '#f-mover [type="submit"]';
+  for (const escrito of ['9', '0', '1.5', '']) {
+    await escribir(pagina, '#mover-a', escrito);
+    assert.deepEqual(
+      await estadoDe(pagina, 'mover-a', boton),
+      mal('Escribe un número entero del 1 al 3.'),
+      escrito,
+    );
+    await tecla(pagina, 'Enter');
+    assert.equal(await pagina.evaluar(`document.querySelector('#d-mover').open`), true);
+  }
+  // Al volver a abrirlo no queda el error de antes.
+  await clic(pagina, '#d-mover [data-cierra]');
+  await clic(pagina, '[data-accion="mover"]');
+  assert.deepEqual(await estadoDe(pagina, 'mover-a', boton), BIEN);
+  await escribir(pagina, '#mover-a', '3');
+  await tecla(pagina, 'Enter');
+  const orden = await pagina.evaluar(`[...document.querySelectorAll('.origen')].map((o) => o.textContent)`);
+  assert.deepEqual(orden, ['A, hoja 2', 'A, hoja 3', 'A, hoja 1']);
+});
+
+// Lo que un lector de pantalla diría: los cambios de texto en una región viva.
+const ESCUCHAR = `
+  window.dicho = [];
+  new MutationObserver((cambios) => {
+    const vivas = new Set(cambios.map(({ target }) => (target.closest ?? (() => null)).call(target, '[aria-live], [role="status"], [role="alert"]')));
+    for (const viva of vivas) {
+      if (viva && viva.ariaLive !== 'off' && viva.textContent) dicho.push(viva.textContent);
+    }
+  }).observe(document, { subtree: true, childList: true });`;
+
+test('16. el error se dice una vez en voz alta, no con cada tecla', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: ESCUCHAR });
+  await elegirArchivos(pagina, [archivo('Una.pdf', pdfDePaginas([[300, 400]]))], 1);
+  await clic(pagina, '#con-numero');
+  await clic(pagina, '#marcar');
+  await pagina.evaluar(`dicho.length = 0`);
+  await escribir(pagina, '#num-inicio', '-523');
+  assert.deepEqual(await pagina.evaluar(`dicho`), ['Escribe un número entero del 0 al 99999.']);
+  await escribir(pagina, '#num-inicio', '7');
+  await pagina.evaluar(`dicho.length = 0`);
+  await escribir(pagina, '#marca-texto', 'x'.repeat(64));
+  assert.deepEqual(await pagina.evaluar(`dicho`), [
+    'Escribe el texto de la marca de agua.',
+    'La marca de agua lleva hasta 60 letras y tiene 61.',
+  ]);
+  assert.equal(
+    (await estadoDe(pagina, 'marca-texto')).error,
+    'La marca de agua lleva hasta 60 letras y tiene 64.',
+  );
+});
+
+test('17. la marca de agua dice qué letra no admite, cuántas sobran y si está vacía', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Una.pdf', pdfDePaginas([[300, 400]]))], 1);
+  await pagina.evaluar(MINIATURAS(1));
+  await clic(pagina, '#marcar');
+  const pegar = async (texto) => {
+    await escribir(pagina, '#marca-texto', '');
+    await pagina.enviar('Input.insertText', { text: texto });
+  };
+  const casos = [
+    ['COPIA 🙂', 'La marca de agua no admite «🙂». Quítalo para descargar.'],
+    ['Łódź', 'La marca de agua no admite «Ł». Quítalo para descargar.'],
+    ['equis x\u0301', 'La marca de agua no admite «x\u0301». Quítalo para descargar.'],
+    ['COPIA\u200b', 'La marca de agua trae un signo que no se ve. Bórrala y escríbela otra vez para descargar.'],
+    ['x'.repeat(500), 'La marca de agua lleva hasta 60 letras y tiene 500.'],
+    ['', 'Escribe el texto de la marca de agua.'],
+    ['   ', 'Escribe el texto de la marca de agua.'],
+  ];
+  for (const [texto, error] of casos) {
+    await pegar(texto);
+    assert.deepEqual(await estadoDe(pagina, 'marca-texto'), mal(error));
+    assert.equal(await pagina.evaluar(`document.querySelector('#marca-texto').value`), texto);
+    assert.deepEqual(await pagina.evaluar(SELLOS), ['']);
+  }
+  // Apagada no cuenta, y con un acento suelto que sí se junta con su letra vale.
+  await clic(pagina, '#marcar');
+  assert.deepEqual(await estadoDe(pagina, 'marca-texto'), BIEN);
+  await clic(pagina, '#marcar');
+  await pegar('Revisio\u0301n «ñ» 5 €');
+  assert.deepEqual(await estadoDe(pagina, 'marca-texto'), BIEN);
+  assert.deepEqual(await pagina.evaluar(SELLOS), ['Revisión «ñ» 5 €']);
+  const { bytes } = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(hojasDe(bytes).length, 1);
+});
+
+// Letra por letra contra el motor de verdad. El uno de antes evita que un acento suelto se junte con
+// otra letra; el motor recibe el texto como se lo manda `marcar` en motor.mjs.
+test('18. la página y el motor admiten las mismas letras en la marca', async () => {
+  const pagina = await abrir();
+  const [enLaPagina, enElMotor] = await pagina.evaluar(`(async () => {
+    const { errorDeMarca } = await import('./pantalla/campos.mjs');
+    const motor = (await WebAssembly.instantiate((await import('./armar.mjs')).default)).instance.exports;
+    const meter = (bytes) => {
+      const puntero = motor.reservar(bytes.length) >>> 0;
+      new Uint8Array(motor.memory.buffer, puntero, bytes.length).set(bytes);
+      return puntero;
+    };
+    const pdf = new Uint8Array([${pdfDePaginas([[9, 9]])}]);
+    motor.agregar_pdf(meter(pdf), pdf.length);
+    // Siempre queda una salida después: el motor suelta el PDF al hacer la última que lo usa.
+    const otraSalida = () => { motor.nueva_salida(1, 1); motor.pagina(0, 1, 0); };
+    otraSalida();
+    otraSalida();
+    const loAdmite = (texto) => {
+      const bytes = new TextEncoder().encode(texto.normalize('NFC'));
+      motor.marcar(meter(bytes), bytes.length, 48, 0.5);
+      const largo = motor.exportar();
+      if (largo > 0) otraSalida();
+      else if (largo !== -6) throw new Error('el motor contestó ' + largo);
+      return largo > 0;
+    };
+    const letras = [...Array.from({ length: 0x10000 }, (_, i) => i), 0x1f642];
+    const admitidas = (admite) => letras.filter((letra) => admite('1' + String.fromCodePoint(letra)));
+    return [admitidas((texto) => !errorDeMarca(texto)), admitidas(loAdmite)];
+  })()`);
+  assert.ok(enElMotor.length > 200, `${enElMotor.length} letras`);
+  assert.deepEqual(enLaPagina, enElMotor);
+});
+
+test('19. con la mesa vacía se pueden regresar las hojas, y no después de vaciar', async () => {
+  const pagina = await abrir();
+  await medidaDe(pagina, 390, 844);
+  const boton = '.hoja-entrada [data-accion="deshacer"]';
+  const seVe = (selector) => pagina.evaluar(`Boolean(document.querySelector('${selector}')?.checkVisibility())`);
+  assert.equal(await seVe(boton), false);
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[300, 400], [310, 400], [320, 400]]))], 3);
+  await clic(pagina, hoja(2));
+  await clic(pagina, '[data-accion="girar-der"]');
+  await clic(pagina, '[data-accion="ninguna"]');
+  await clic(pagina, '[data-accion="todas"]');
+  await clic(pagina, '[data-accion="quitar"]');
+  await pagina.evaluar(CON_HOJAS(0));
+  assert.equal(await seVe(boton), true);
+  const [regresar, elegir] = await Promise.all([boton, '.hoja-entrada .fuerte'].map((uno) => cajaDe(pagina, uno)));
+  assert.deepEqual([regresar.left, regresar.width], [elegir.left, elegir.width]);
+  assert.ok(regresar.y > elegir.y);
+  assert.equal(await pagina.evaluar(`document.querySelector('${boton}').textContent`), 'Regresar las hojas');
+  await clic(pagina, boton);
+  await pagina.evaluar(CON_HOJAS(3));
+  assert.match((await pagina.evaluar(HOJAS))[1], /girada a la derecha/);
+  assert.ok(await pagina.evaluar(`document.activeElement.matches('.hoja')`));
+
+  // Otro archivo después de quitar todo no se lleva los pasos de antes.
+  await clic(pagina, '[data-accion="todas"]');
+  await clic(pagina, '[data-accion="quitar"]');
+  await pagina.evaluar(CON_HOJAS(0));
+  await elegirArchivos(pagina, [archivo('Otro.pdf', pdfDePaginas([[360, 400]]))], 1);
+  await clic(pagina, '.generales [data-accion="deshacer"]');
+  await pagina.evaluar(CON_HOJAS(0));
+  await clic(pagina, boton);
+  await pagina.evaluar(CON_HOJAS(3));
+  await clic(pagina, '.generales [data-accion="deshacer"]');
+  assert.doesNotMatch((await pagina.evaluar(HOJAS))[1], /girada/);
+  await clic(pagina, '.generales [data-accion="deshacer"]');
+  await pagina.evaluar(CON_HOJAS(0));
+  assert.equal(await seVe(boton), false);
+
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[300, 400], [310, 400], [320, 400]]))], 3);
+  await clic(pagina, '[data-accion="vaciar"]');
+  await clic(pagina, '[data-accion="vaciar-ya"]');
+  assert.equal(await seVe('.hoja-entrada .fuerte'), true);
+  assert.equal(await seVe(boton), false);
+  assert.deepEqual(pagina.errores, []);
+});
+
+test('20. con poca altura las opciones ocupan la pantalla y el pie va al final', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[300, 400], [310, 400], [320, 400]]))], 3);
+  const cajas = async (ancho, alto) => {
+    await medidaDe(pagina, ancho, alto);
+    return pagina.evaluar(`(() => {
+      const panel = document.querySelector('#panel');
+      const campos = document.querySelector('#campos');
+      const bajar = document.querySelector('#descargar');
+      const { top, height } = panel.getBoundingClientRect();
+      return {
+        panel: [Math.round(top), Math.round(height)],
+        deslizaEntero: campos.scrollHeight <= campos.clientHeight,
+        pieALaVista: bajar.getBoundingClientRect().bottom <= innerHeight,
+      };
+    })()`);
+  };
+  await medidaDe(pagina, 720, 450);
+  await clic(pagina, '[data-accion="panel"].b-panel');
+  for (const [ancho, alto] of [[720, 450], [844, 390], [390, 599]]) {
+    const visto = await cajas(ancho, alto);
+    assert.deepEqual(visto, { panel: [0, alto], deslizaEntero: true, pieALaVista: false }, `${ancho}x${alto}`);
+  }
+  const { bytes } = await bajar(() => clic(pagina, '#descargar'));
+  assert.equal(hojasDe(bytes).length, 3);
+  const alto = await cajas(390, 844);
+  assert.deepEqual([alto.panel[0] > 0, alto.pieALaVista], [true, true]);
+});
+
+test('21. un archivo vacío dice que está vacío', async () => {
+  const pagina = await abrir();
+  await meter(pagina, 'Recibo.pdf', []);
+  await pagina.evaluar(hasta(`document.querySelector('.nota.mal')`));
+  assert.deepEqual(
+    await pagina.evaluar(`['h2', 'p'].map((parte) => document.querySelector('.nota ' + parte).textContent)`),
+    ['«Recibo.pdf» está vacío', 'Vuelve a descargarlo de donde lo sacaste o pide otra copia, y agrégalo de nuevo.'],
+  );
+});
+
+// El ancho en pixeles de la imagen que se ve de cerca, junto con el que ocupa en la pantalla.
+const DE_CERCA = `(async () => {
+  const cerca = document.querySelector('#cerca');
+  const imagen = new Image();
+  imagen.src = cerca.querySelector('image').getAttribute('href');
+  await imagen.decode();
+  const [, , puntos] = cerca.getAttribute('viewBox').split(' ').map(Number);
+  const hoja = Number(cerca.querySelector('image').getAttribute('width'));
+  return { hoja, pixeles: imagen.naturalWidth, enPantalla: (hoja * cerca.clientWidth * devicePixelRatio) / puntos };
+})()`;
+
+test('22. de cerca, la hoja se dibuja a su tamaño en pantalla y solo la última pedida', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR });
+  await medidaDe(pagina, 1440, 900, 2);
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas([[500, 700], [510, 700], [520, 700]]))], 3);
+  await pagina.evaluar(MINIATURAS(3));
+  await pagina.evaluar(`window.retener = 'dibujar'`);
+  await clic(pagina, '#con-numero');
+  // Mientras llega, la miniatura.
+  const borrosa = await pagina.evaluar(DE_CERCA);
+  assert.equal(borrosa.hoja, 510);
+  assert.ok(borrosa.pixeles < borrosa.enPantalla * 0.9, JSON.stringify(borrosa));
+  // Se pide otra hoja con la anterior a medias, que no se cancela en el motor pero ya no se usa.
+  await clic(pagina, hoja(3));
+  await clic(pagina, hoja(3));
+  await clic(pagina, hoja(1));
+  await pagina.evaluar(`window.retener = ''; pedidos.length = 0; soltarRetenido()`);
+  const nitida = `(${DE_CERCA}).then(({ hoja, pixeles, enPantalla }) => hoja === 500 && Math.abs(pixeles - enPantalla) < 3)`;
+  await pagina.evaluar(`new Promise((listo) => {
+    const mirar = async () => { if (await ${nitida}) { observador.disconnect(); listo(true); } };
+    const observador = new MutationObserver(mirar);
+    observador.observe(document.querySelector('#cerca .c'), { childList: true });
+    mirar();
+  })`);
+  const dibujadas = await pagina.evaluar(`pedidos.filter(({ accion }) => accion === 'dibujar').length`);
+  assert.equal(dibujadas, 1);
+  // Escribir en los campos no la vuelve a dibujar.
+  await escribir(pagina, '#num-inicio', '12');
+  assert.equal(await pagina.evaluar(`pedidos.filter(({ accion }) => accion === 'dibujar').length`), 1);
+});
+
+test('23. el texto del número dice lo que llevará la primera hoja', async () => {
+  const pagina = await abrir();
+  const medidas = Array.from({ length: 12 }, () => [300, 400]);
+  await elegirArchivos(pagina, [archivo('Doce.pdf', pdfDePaginas(medidas))], 12);
+  await clic(pagina, '#con-numero');
+  const textos = () => pagina.evaluar(`[...document.querySelector('#num-forma').options].map((o) => o.textContent)`);
+  assert.deepEqual(await textos(), ['1', '1 de 12', 'Página 1 de 12']);
+  await escribir(pagina, '#num-inicio', '5');
+  assert.deepEqual(await textos(), ['5', '5 de 16', 'Página 5 de 16']);
+  await clic(pagina, hoja(3));
+  await clic(pagina, '.renglon:has([value="elegidas"])');
+  assert.deepEqual(await textos(), ['5', '5 de 5', 'Página 5 de 5']);
+  await escribir(pagina, '#num-inicio', '-5');
+  for (const texto of await textos()) assert.doesNotMatch(texto, /\d/);
+});
+
+test('24. la resolución se entiende sin saber de imprenta y cabe en su lugar', async () => {
+  const pagina = await abrir();
+  await elegirArchivos(pagina, [archivo('Una.pdf', pdfDePaginas([[300, 400]]))], 1);
+  await clic(pagina, '.opcion:has([value="png"])');
+  for (const [ancho, alto] of [[1440, 900], [1024, 768], [390, 844]]) {
+    await medidaDe(pagina, ancho, alto);
+    if (ancho === 390) await clic(pagina, '.b-panel');
+    const vistas = await pagina.evaluar(`[...document.querySelectorAll('#resolucion .opcion')].map((opcion) => {
+      const lineas = [...opcion.children].filter((parte) => !parte.matches('input'));
+      const alto = parseFloat(getComputedStyle(opcion).lineHeight) || 21;
+      return {
+        texto: lineas.map((parte) => parte.textContent).join(' / '),
+        cabe: opcion.scrollWidth <= opcion.clientWidth && lineas.every((parte) => parte.getBoundingClientRect().height < alto * 1.5),
+      };
+    })`);
+    assert.deepEqual(vistas, [
+      { texto: 'Ligera / 100 ppp', cabe: true },
+      { texto: 'Normal / 150 ppp', cabe: true },
+      { texto: 'Para imprimir / 300 ppp', cabe: true },
+    ], `${ancho}`);
+  }
+});
+
+// Cuántos milisegundos lleva a la vista un texto, muestreado en cada cuadro.
+const SE_VIO = `
+  window.vistos = 0;
+  const mirar = () => {
+    for (const espera of document.querySelectorAll('.espera')) {
+      if (espera.checkVisibility({ visibilityProperty: true })) vistos += 1;
+    }
+    requestAnimationFrame(mirar);
+  };
+  requestAnimationFrame(mirar);`;
+
+test('25. la hoja que tarda en dibujarse dice «Abriendo…» y la rápida no parpadea', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR + SE_VIO });
+  await elegirArchivos(pagina, [archivo('Rápido.pdf', pdfDePaginas([[300, 400], [310, 400]]))], 2);
+  await pagina.evaluar(MINIATURAS(2));
+  assert.equal(await pagina.evaluar('vistos'), 0);
+
+  await pagina.evaluar(`window.retener = 'dibujar'; delete document.documentElement.dataset.pedido`);
+  await elegirArchivos(pagina, [archivo('Lento.pdf', pdfDePaginas([[320, 400]]))], 3);
+  await pagina.evaluar(PIDIO('dibujar'));
+  const esperas = () =>
+    pagina.evaluar(`[...document.querySelectorAll('.hoja')].map((hoja) => {
+      const espera = hoja.querySelector('.espera');
+      return espera?.checkVisibility({ visibilityProperty: true }) ? espera.textContent : '';
+    })`);
+  assert.deepEqual(await esperas(), ['', '', '']);
+  const pasaElRetraso = () => pagina.evaluar('new Promise((listo) => setTimeout(listo, 500))');
+  await pasaElRetraso();
+  assert.deepEqual(await esperas(), ['', '', 'Abriendo…']);
+  // En grande tampoco se queda en blanco.
+  await clic(pagina, '.hoja:nth-child(3) .papel');
+  await clic(pagina, '[data-accion="ver"]');
+  await pasaElRetraso();
+  assert.ok(await pagina.evaluar(`document.querySelector('#d-ver .espera')?.checkVisibility({ visibilityProperty: true })`));
+  await pagina.evaluar(`window.retener = ''; soltarRetenido()`);
+  await pagina.evaluar(hasta(`document.querySelectorAll('.hoja image').length === 3 && document.querySelector('#d-ver image')`));
+  assert.deepEqual(await esperas(), ['', '', '']);
+  assert.equal(await pagina.evaluar(`document.querySelector('#d-ver .espera').checkVisibility()`), false);
+});
+
+test('26. al agregar con el teclado el foco pasa a la primera hoja nueva, si nadie lo movió', async () => {
+  const pagina = await abrir(servidor.direccion, { alCargar: VIGILAR });
+  await pagina.enviar('Page.setInterceptFileChooserDialog', { enabled: true });
+  // Con Entrar sobre el botón enfocado, como con la ventana del sistema.
+  const elegirConTeclado = async (selector, ruta) => {
+    await pagina.evaluar(`document.querySelector('${selector}').focus()`);
+    const abierta = once(chrome.eventos, 'Page.fileChooserOpened');
+    await tecla(pagina, 'Enter');
+    const [{ backendNodeId }] = await abierta;
+    await pagina.enviar('DOM.setFileInputFiles', { backendNodeId, files: [ruta] });
+  };
+  const enfocado = () => pagina.evaluar(`document.activeElement.getAttribute('aria-label') ?? document.activeElement.id`);
+  const ENFOCADA = hasta(`document.activeElement.matches('.hoja')`);
+
+  // Uno que no abre devuelve el foco a donde se eligió.
+  await elegirConTeclado('.hoja-entrada .fuerte', archivo('Roto.pdf', Buffer.from('%PDF-roto')));
+  await pagina.evaluar(hasta(`document.querySelector('.nota.mal') && document.body.classList.contains('sin-hojas')`));
+  assert.ok(await pagina.evaluar(`document.activeElement.matches('.hoja-entrada .fuerte')`));
+
+  await elegirConTeclado('.hoja-entrada .fuerte', archivo('Uno.pdf', pdfDePaginas([[300, 400], [310, 400]])));
+  await pagina.evaluar(CON_HOJAS(2));
+  assert.equal(await enfocado(), 'Hoja 1 de 2, archivo A, hoja 1');
+  await elegirConTeclado('.generales [data-accion="agregar"]', archivo('Dos.pdf', pdfDePaginas([[320, 400], [330, 400]])));
+  await pagina.evaluar(CON_HOJAS(4));
+  assert.equal(await enfocado(), 'Hoja 3 de 4, archivo B, hoja 1');
+
+  await pagina.evaluar(`window.retener = 'abrir'; delete document.documentElement.dataset.pedido`);
+  await elegirConTeclado('.generales [data-accion="agregar"]', archivo('Tres.pdf', pdfDePaginas([[340, 400]])));
+  await pagina.evaluar(PIDIO('abrir'));
+  await clic(pagina, '#rangos');
+  await pagina.evaluar(`window.retener = ''; soltarRetenido()`);
+  await pagina.evaluar(CON_HOJAS(5));
+  assert.equal(await enfocado(), 'Rangos de hojas');
+
+  // Quien no tenía el foco en nada, como al soltar archivos con el ratón, se queda igual.
+  const otra = await abrir();
+  await elegirArchivos(otra, [archivo('Uno.pdf', pdfDePaginas([[300, 400]]))], 1);
+  await otra.evaluar(hasta(`document.querySelector('#dicho').textContent === 'Se agregó 1 hoja.'`));
+  assert.equal(await otra.evaluar('document.activeElement === document.body'), true);
+});
+
 test('8. nada se pidió a otro sitio y no quedan cookies ni almacenamiento', async () => {
   const pagina = await abrir();
   const ajenos = pedidos.filter(

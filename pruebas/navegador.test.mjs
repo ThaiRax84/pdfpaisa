@@ -208,8 +208,8 @@ test('no queda cookie, almacenamiento ni PDF guardado', async () => {
   assert.deepEqual(guardado, ['', 0, 0, 0, [
     '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs', '/letra/OFL.txt', '/letra/asap-latin.woff2',
     '/mesa.css', '/mesa/documento.mjs', '/mesa/entrada.mjs', '/mesa/pedidos.mjs', '/mesa/salida.mjs',
-    '/motor.mjs', '/pantalla/avisos.mjs', '/pantalla/descarga.mjs', '/pantalla/hojas.mjs',
-    '/pantalla/panel.mjs',
+    '/motor.mjs', '/pantalla/avisos.mjs', '/pantalla/campos.mjs', '/pantalla/descarga.mjs',
+    '/pantalla/hojas.mjs', '/pantalla/panel.mjs',
     '/pdf.mjs', '/telefono', '/telefono.mjs',
   ]]);
 });
