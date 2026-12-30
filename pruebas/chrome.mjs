@@ -103,6 +103,9 @@ export async function abrirChrome() {
     return {
       errores,
       trabajadores,
+      sesion: sessionId,
+      // Para pedirle al navegador lo demás: teclas, ratón, tamaño, red y capturas.
+      enviar: (method, params) => enviar(method, params, sessionId),
       // Se llama con la versión nueva ya esperando; la promesa devuelta avisa cuando queda activa.
       // Chrome también cuenta los service workers de sus extensiones, que no son del sitio.
       async vigilarRelevo(sitio) {
@@ -133,5 +136,5 @@ export async function abrirChrome() {
     rmSync(perfil, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 
-  return { abrirPagina, cerrar };
+  return { abrirPagina, cerrar, enviar, eventos };
 }

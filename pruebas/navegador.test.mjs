@@ -206,9 +206,10 @@ test('no queda cookie, almacenamiento ni PDF guardado', async () => {
     return [document.cookie, localStorage.length, sessionStorage.length, bases.length, rutas.sort()];
   })()`);
   assert.deepEqual(guardado, ['', 0, 0, 0, [
-    '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs',
-    '/mesa/documento.mjs', '/mesa/entrada.mjs', '/mesa/pedidos.mjs', '/mesa/salida.mjs',
-    '/motor.mjs',
+    '/', '/app.mjs', '/armar.mjs', '/dibujar.mjs', '/letra/OFL.txt', '/letra/asap-latin.woff2',
+    '/mesa.css', '/mesa/documento.mjs', '/mesa/entrada.mjs', '/mesa/pedidos.mjs', '/mesa/salida.mjs',
+    '/motor.mjs', '/pantalla/avisos.mjs', '/pantalla/descarga.mjs', '/pantalla/hojas.mjs',
+    '/pantalla/panel.mjs',
     '/pdf.mjs', '/telefono', '/telefono.mjs',
   ]]);
 });
@@ -227,10 +228,10 @@ test('si el motor no compila, la página lo dice en palabras claras', async () =
     antesDelWorker: `WebAssembly.compile = async () => { throw new WebAssembly.CompileError('x'); }`,
   });
   await vieja.navegar(direccion);
-  await vieja.evaluar(hasta(`document.querySelector('[role=alert]')`));
+  await vieja.evaluar(hasta(`document.querySelector('.nota')`));
   assert.match(
-    await vieja.evaluar(`document.querySelector('[role=alert]').textContent`),
-    /Tu navegador no puede abrir el motor/,
+    await vieja.evaluar(`document.querySelector('.nota h2').textContent`),
+    /Este navegador no puede abrir PDF Paisa/,
   );
   await vieja.cerrar();
 });
@@ -282,7 +283,7 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
   const [anterior] = await cachés();
   writeFileSync(
     join(carpeta, 'index.html'),
-    readFileSync(join(carpeta, 'index.html'), 'utf8').replace('En construcción.', 'Versión dos.'),
+    readFileSync(join(carpeta, 'index.html'), 'utf8').replace('Puedes elegir varios a la vez.', 'Versión dos.'),
   );
   appendFileSync(join(carpeta, 'app.mjs'), "document.body.dataset.version = 'dos';\n");
   publicar();
@@ -295,7 +296,7 @@ test('una versión nueva espera y no se mezcla con la abierta', async () => {
     return Boolean(registro.waiting);
   })()`);
   assert.equal((await cachés()).length, 2);
-  await todasAbren(/En construcción/, undefined);
+  await todasAbren(/Puedes elegir varios a la vez/, undefined);
 
   // La pestaña nueva se navega hasta que la anterior soltó el service worker.
   const nueva = await chrome.abrirPagina();
