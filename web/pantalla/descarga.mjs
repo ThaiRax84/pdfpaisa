@@ -92,13 +92,16 @@ export function crearDescarga({ pedidos, avisos }) {
     return enZip(lista, base, corte);
   }
 
-  async function enImagenes(hojas, { formato, ppp, base }, corte) {
+  // `clave` es la del PDF ya armado: lleva las hojas en su orden y con su giro puesto.
+  async function imagenesDe(clave, { salidas, formato, ppp, base }, corte) {
+    const hojas = salidas.flat();
     const hechas = [];
-    for (const [i, hoja] of hojas.entries()) {
+    for (const [i, { archivo }] of hojas.entries()) {
       if (corte.aborted) return CANCELADO;
       avance(`Armando las imágenes: hoja ${i + 1} de ${hojas.length}`, i, hojas.length);
+      const hoja = { archivo: clave, pagina: i + 1, giro: 0 };
       const imagen = await hojaAImagen(pedidos, hoja, { ppp, tipo: formato, signal: corte });
-      if (!imagen.ok) return { ...imagen, archivo: hoja.archivo };
+      if (!imagen.ok) return { ...imagen, archivo };
       hechas.push(imagen.datos);
     }
     if (hechas.length === 1) {
@@ -113,24 +116,21 @@ export function crearDescarga({ pedidos, avisos }) {
     return enZip(lista, base, corte);
   }
 
-  // El número y la marca los escribe el motor en un PDF de paso, que no llega a la mesa, y de ahí
-  // salen las imágenes: así salen iguales que en el PDF.
-  async function deSellado(pdf, trabajo, corte) {
+  // El PDF armado es de paso, no llega a la mesa: de ahí salen las imágenes para que se vean igual
+  // que en el PDF y con sus mismos avisos.
+  async function enImagenes({ salidas: [pdf] }, trabajo, corte) {
     const agregado = await pedidos.agregar(pdf, { signal: corte });
     if (!agregado.ok) return agregado;
-    const { clave, paginas } = agregado;
     try {
-      const hojas = Array.from({ length: paginas }, (_, i) => ({ archivo: clave, pagina: i + 1, giro: 0 }));
-      return await enImagenes(hojas, trabajo, corte);
+      return await imagenesDe(agregado.clave, trabajo, corte);
     } finally {
-      await pedidos.soltar(clave);
+      await pedidos.soltar(agregado.clave);
     }
   }
 
   async function armar(trabajo, corte) {
     const { formato, salidas, sellos } = trabajo;
     const esPdf = formato === 'pdf';
-    if (!esPdf && !sellos.numerar && !sellos.marca) return enImagenes(salidas.flat(), trabajo, corte);
     const pedido = paraExportar(esPdf ? salidas : [salidas.flat()]);
     const armado = await pedidos.exportar(pedido, sellos, { signal: corte });
     if (!armado.ok) return armado;
@@ -138,7 +138,7 @@ export function crearDescarga({ pedidos, avisos }) {
     const visto = { ...armado, formularios: esPdf && armado.formularios };
     const hayQuePreguntar = visto.camposSinDibujo > 0 || visto.dudas;
     if (hayQuePreguntar && !(await preguntar(visto, corte))) return CANCELADO;
-    const hecho = await (esPdf ? enPdf(armado, trabajo, corte) : deSellado(armado.salidas[0], trabajo, corte));
+    const hecho = await (esPdf ? enPdf : enImagenes)(armado, trabajo, corte);
     return { ...hecho, formularios: visto.formularios };
   }
 
