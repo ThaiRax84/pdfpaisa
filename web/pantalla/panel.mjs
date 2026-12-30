@@ -287,6 +287,7 @@ export function crearPanel({ leer, hacer, lamina }) {
     const y = opciones.lugar[0] === 'a' ? 0 : medida.alto - CERCA.alto;
     cerca.setAttribute('viewBox', `${x} ${y} ${CERCA.ancho} ${CERCA.alto}`);
     pintarPagina(cerca.querySelector('.c'), dibujo.medida, hoja.giro, dibujo.url);
+    $('.cerca .espera').hidden = !dibujo.abriendo;
     // Igual que en la mesa: sin imagen no lleva número ni marca.
     const puesto = dibujo.url && { orden, total: van.length };
     pintarSellos(cerca.querySelector('.s'), sellos, medida, puesto);

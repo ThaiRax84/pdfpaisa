@@ -104,7 +104,7 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alFallar }) {
           cercanas.add(clave);
         } else {
           cercanas.delete(clave);
-          cortar(clave);
+          if (cortar(clave)) alCambiar(clave);
         }
       }
       repartir();
@@ -114,7 +114,7 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alFallar }) {
 
   function cortar(clave) {
     pendientes.get(clave)?.abort();
-    pendientes.delete(clave);
+    return pendientes.delete(clave);
   }
 
   function soltar(clave) {
@@ -180,23 +180,26 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alFallar }) {
       };
     };
     pendientes.set(clave, control);
+    alCambiar(clave);
     const hecha = await dibujar(hoja, comoMiniatura, control.signal);
     if (control.signal.aborted) return;
     pendientes.delete(clave);
-    if (hecha.ok) {
-      imagenes.set(clave, URL.createObjectURL(hecha.imagen));
-      alCambiar(clave);
-      if (imagenes.size > CONSERVADAS) repartir();
-    } else if (hecha.error !== 'cancelado') {
-      rotas.add(clave);
-      // Una nota por archivo basta, aunque le fallen muchas hojas.
-      if (!avisados.has(archivo)) alFallar(archivo, hecha.error);
-      avisados.add(archivo);
-    }
+    if (hecha.ok) imagenes.set(clave, URL.createObjectURL(hecha.imagen));
+    else if (hecha.error !== 'cancelado') rotas.add(clave);
+    alCambiar(clave);
+    if (imagenes.size > CONSERVADAS) repartir();
+    // Una nota por archivo basta, aunque le fallen muchas hojas.
+    if (!rotas.has(clave) || avisados.has(archivo)) return;
+    avisados.add(archivo);
+    alFallar(archivo, hecha.error);
   }
 
   return {
-    de: (clave) => ({ medida: medidas.get(clave) ?? CARTA, url: imagenes.get(clave) }),
+    de: (clave) => ({
+      medida: medidas.get(clave) ?? CARTA,
+      url: imagenes.get(clave),
+      abriendo: pendientes.has(clave),
+    }),
     dibujar,
     observar: (nodo) => observador.observe(nodo),
     retirar(nodo) {
@@ -240,20 +243,23 @@ function crearNitida({ miniaturas, alCambiar }) {
     const escala = pixeles(miniaturas.de(clave).medida);
     if (actual.clave === clave && actual.escala === escala) return;
     soltar();
-    const este = { clave, escala, control: new AbortController() };
+    const este = { clave, escala, abriendo: true, control: new AbortController() };
     actual = este;
     const comoVa = (medida) => ({ escala: pixeles(medida), aLaVista: true });
     const hecha = await miniaturas.dibujar(hoja, comoVa, este.control.signal);
     if (actual !== este) return;
-    if (!hecha.ok) return console.error(`Sin la hoja ${clave} nítida: ${hecha.error}`);
-    este.url = URL.createObjectURL(hecha.imagen);
+    este.abriendo = false;
+    if (hecha.ok) este.url = URL.createObjectURL(hecha.imagen);
+    else console.error(`Sin la hoja ${clave} nítida: ${hecha.error}`);
     alCambiar();
   }
 
   // Mientras llega se usa su miniatura.
   function de({ clave }) {
-    const { medida, url } = miniaturas.de(clave);
-    return { medida, url: (actual.clave === clave && actual.url) || url };
+    const { medida, url: chica } = miniaturas.de(clave);
+    const suya = actual.clave === clave ? actual : {};
+    const url = suya.url ?? chica;
+    return { medida, url, abriendo: !url && Boolean(suya.abriendo) };
   }
 
   return {
@@ -384,21 +390,21 @@ function crearArrastre({ lista, superficie, leer, hacer, nodoDe }) {
 function crearVisor({ leer, miniaturas, sellar, hacer }) {
   const dialogo = document.querySelector('#d-ver');
   const caja = document.querySelector('#ver-hoja');
+  const svg = caja.querySelector('svg');
   const nitida = crearNitida({ miniaturas, alCambiar: pintar });
   let lugar = 0;
 
   function pintar() {
     const hoja = leer().mesa.hojas[lugar];
-    const { medida, url } = nitida.de(hoja);
+    const { medida, url, abriendo } = nitida.de(hoja);
     const vista = comoSeVe(medida, hoja.giro);
-    const svg = copiaDe('t-ver');
     svg.setAttribute('viewBox', `0 0 ${vista.ancho} ${vista.alto}`);
     const fondo = svg.querySelector('rect');
     fondo.setAttribute('width', vista.ancho);
     fondo.setAttribute('height', vista.alto);
     pintarPagina(svg.querySelector('.c'), medida, hoja.giro, url);
     sellar(svg.querySelector('.s'), hoja, lugar, vista);
-    caja.replaceChildren(svg);
+    caja.querySelector('.espera').hidden = !abriendo;
   }
 
   // Lo que mide cada punto cuando la hoja llena el diálogo.
@@ -431,7 +437,7 @@ function crearVisor({ leer, miniaturas, sellar, hacer }) {
   });
   dialogo.addEventListener('close', () => {
     nitida.soltar();
-    caja.replaceChildren();
+    svg.querySelector('.c').replaceChildren();
     hacer('ver-cerrado', leer().mesa.hojas[lugar]?.clave);
   });
 
@@ -500,6 +506,7 @@ const PONER = {
   origen: (nodo, texto) => (nodo.querySelector('.origen').textContent = texto),
   color: (nodo, clase) => (nodo.querySelector('.pie').className = `pie ${clase}`),
   caja: (nodo, caja) => nodo.querySelector('.papel > svg').setAttribute('viewBox', caja),
+  abriendo: (nodo, abriendo) => (nodo.querySelector('.espera').hidden = !abriendo),
   pagina: (nodo, _, { medida, giro, url }) => pintarPagina(nodo.querySelector('.c'), medida, giro, url),
   sellos: (nodo, _, { sellos, vista, puesto }) => pintarSellos(nodo.querySelector('.s'), sellos, vista, puesto),
 };
@@ -573,7 +580,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
     const suyo = reparto.orden.get(clave);
     const puesto = puestoDe(hoja, i);
     const elegida = mesa.elegidas.has(clave);
-    const { medida, url } = miniaturas.de(clave);
+    const { medida, url, abriendo } = miniaturas.de(clave);
     const vista = comoSeVe(medida, giro);
     const enCual = reparto.cortes && suyo ? `, va en el PDF ${suyo.g + 1}` : '';
     const fuera = puesto ? '' : ', no se descarga';
@@ -595,6 +602,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
         costilla,
         origen: `${letra}, hoja ${pagina}`,
         color: clase,
+        abriendo,
         caja: `0 0 ${vista.ancho} ${vista.alto}`,
         pagina: `${url} ${giro} ${medida.ancho} ${medida.alto}`,
         // Sin imagen la hoja es un hueco en blanco: no lleva número ni marca.

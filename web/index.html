@@ -161,7 +161,7 @@
                 </div>
               </div>
             </div>
-            <figure class="cerca"><svg id="cerca" role="img" aria-label="Número a tamaño real"><g class="c"></g><g class="s"></g></svg><figcaption id="cerca-pie"></figcaption></figure>
+            <figure class="cerca"><svg id="cerca" role="img" aria-label="Número a tamaño real"><g class="c"></g><g class="s"></g></svg><span class="espera" hidden>Abriendo…</span><figcaption id="cerca-pie"></figcaption></figure>
           </div>
         </div>
 
@@ -206,7 +206,10 @@
 <dialog id="d-ver" class="ver" aria-labelledby="ver-titulo">
   <div class="ver-barra"><p id="ver-titulo"></p>
     <button type="button" data-ver="-1">Anterior</button><button type="button" data-ver="1">Siguiente</button><button type="button" data-cierra>Cerrar</button></div>
-  <div class="ver-hoja" id="ver-hoja"></div>
+  <div class="ver-hoja" id="ver-hoja">
+    <svg role="img" aria-labelledby="ver-titulo"><rect fill="#fff"/><g class="c"></g><g class="s"></g></svg>
+    <span class="espera" hidden>Abriendo…</span>
+  </div>
 </dialog>
 
 <dialog id="d-mover" class="chico" aria-labelledby="mover-titulo">
@@ -247,6 +250,7 @@
     <div class="costilla"></div>
     <div class="papel">
       <svg aria-hidden="true"><g class="c"></g><g class="s"></g></svg>
+      <span class="espera" hidden>Abriendo…</span>
       <div class="pie"><span class="casilla"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10.5l4.5 4.5L17 5"/></svg></span><b></b><span class="origen"></span></div>
     </div>
     <span class="tijera" title="Cortar o pegar aquí"><svg viewBox="0 0 20 20" aria-hidden="true"><use href="#i-cortar"/></svg></span>
@@ -272,8 +276,5 @@
   <p class="avance-texto"><strong></strong><span></span></p>
 </template>
 
-<template id="t-ver">
-  <svg role="img" aria-labelledby="ver-titulo"><rect fill="#fff"/><g class="c"></g><g class="s"></g></svg>
-</template>
 </body>
 </html>
