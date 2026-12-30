@@ -91,12 +91,11 @@ test('elegir una alterna, un rango suma en cualquier sentido y se eligen todas',
   assert.equal(elegido.pasado, estado.pasado, 'elegir no se deshace');
 });
 
-test('vaciar deja la mesa sin nada y se puede deshacer', () => {
-  const estado = conArchivos(2);
-  const vacia = mesa.vaciar(estado);
-  assert.deepEqual([vacia.archivos, vacia.hojas], [[], []]);
-  assert.equal(mesa.vaciar(vacia), vacia);
-  assert.deepEqual(claves(mesa.deshacer(vacia)), ['1:1', '1:2']);
+test('vaciar deja la mesa sin nada y sin historial: no se puede deshacer', () => {
+  const vacia = mesa.vaciar(mesa.quitarArchivo(mesa.elegirTodas(conArchivos(2, 1)), 1));
+  assert.deepEqual(vacia, mesa.mesaVacia());
+  assert.equal(mesa.deshacer(vacia), vacia);
+  assert.equal(mesa.archivosEnUso(vacia).size, 0);
 });
 
 test('deshacer y rehacer recorren los pasos; un cambio nuevo borra lo rehecho', () => {
@@ -194,4 +193,16 @@ test('para exportar, cada archivo se nombra por su posición y solo viaja el que
       [{ archivo: 0, pagina: 1, giro: 0 }],
     ],
   });
+});
+
+test('la numeración sigue de un archivo al siguiente y el total cuenta todas las hojas', () => {
+  const salidas = [['a', 'b', 'c'], ['d'], ['e', 'f']];
+  const numeros = (inicio) =>
+    mesa.conNumeros(salidas, inicio).map(({ hojas, inicio: suyo, total }) => [hojas, suyo, total]);
+  assert.deepEqual(numeros(), [
+    [salidas[0], 1, 6],
+    [salidas[1], 4, 6],
+    [salidas[2], 5, 6],
+  ]);
+  assert.deepEqual(numeros(3).map(([, inicio, total]) => [inicio, total]), [[3, 8], [6, 8], [7, 8]]);
 });

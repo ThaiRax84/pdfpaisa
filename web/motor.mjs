@@ -137,8 +137,9 @@ function agregarArchivos(motor, archivos) {
 }
 
 function elegirHojas(motor, salidas, total) {
-  for (const hojas of salidas) {
-    const nuevaSalida = motor.nueva_salida();
+  for (const { hojas, inicio, total: ultimo } of salidas) {
+    const numeros = [inicio, ultimo].every((numero) => numero === 0 || esNatural(numero));
+    const nuevaSalida = numeros ? motor.nueva_salida(inicio, ultimo) : -4;
     if (nuevaSalida < 0) return fallo(nuevaSalida);
     for (const { archivo, pagina, giro } of hojas) {
       // Un número fuera de rango daría la vuelta al pasar al motor y elegiría otra página.
@@ -150,19 +151,19 @@ function elegirHojas(motor, salidas, total) {
   }
 }
 
-function numerar(motor, { vertical, horizontal, formato, inicio, tamano }) {
+function numerar(motor, { vertical, horizontal, formato, tamano }) {
   const orden = [
     VERTICALES.indexOf(vertical),
     HORIZONTALES.indexOf(horizontal),
     FORMATOS.indexOf(formato),
   ];
-  const valido = orden.every((i) => i >= 0) && (inicio === 0 || esNatural(inicio));
-  const codigo = valido ? motor.numerar(...orden, inicio, tamano) : -4;
+  const codigo = orden.every((i) => i >= 0) ? motor.numerar(...orden, tamano) : -4;
   if (codigo < 0) return fallo(codigo);
 }
 
 function marcar(motor, { texto, tamano, opacidad }) {
-  const bytes = new TextEncoder().encode(texto);
+  // Un acento puede llegar suelto, junto a su letra, y el motor solo escribe letras completas.
+  const bytes = new TextEncoder().encode(texto.normalize('NFC'));
   const codigo = motor.marcar(meter(motor, bytes), bytes.length, tamano, opacidad);
   if (codigo < 0) return fallo(codigo);
 }

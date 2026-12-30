@@ -31,6 +31,7 @@ beforeEach(() => {
 
 const PDF = new TextEncoder().encode('%PDF-1.7 de mentira');
 const JPG = Uint8Array.of(0xff, 0xd8, 0xff, 0xe0);
+const DE_JPG = new TextEncoder().encode('%PDF-1.7 hecho de la foto');
 const turno = () => new Promise(setImmediate);
 const ultimo = () => workers.at(-1);
 const enviados = (worker) =>
@@ -48,6 +49,18 @@ async function contestando(promesa, ...respuestas) {
   return promesa;
 }
 
+// Una imagen pasa por dos workers: uno la vuelve PDF y el que dibuja abre ese PDF.
+async function agregarFoto(pedidos) {
+  const agregado = pedidos.agregar(JPG);
+  await turno();
+  const conversion = ultimo();
+  conversion.contestar({ ok: true, salidas: [DE_JPG], formularios: false });
+  await turno();
+  const dibujante = workers.find((worker) => worker.vivo);
+  dibujante.contestar({ ok: true, paginas: 1 });
+  return { conversion, dibujante, agregado: await agregado };
+}
+
 async function conPdf(total = 1) {
   const pedidos = crearPedidos();
   for (let i = 0; i < total; i++) {
@@ -63,7 +76,7 @@ const estado = async (promesa) => {
   return resultado;
 };
 
-test('agregar un PDF lo abre en el worker que dibuja; un JPG no lo necesita', async () => {
+test('agregar un PDF lo abre en el worker que dibuja; lo desconocido no llega a un worker', async () => {
   const pedidos = crearPedidos();
   const agregado = await contestando(pedidos.agregar(PDF), { ok: true, paginas: 3 });
   assert.deepEqual(agregado, { ok: true, clave: 1, tipo: 'pdf', paginas: 3 });
@@ -71,13 +84,87 @@ test('agregar un PDF lo abre en el worker que dibuja; un JPG no lo necesita', as
   assert.deepEqual(ultimo().opciones, { type: 'module' });
   assert.deepEqual(ultimo().recibidos[0].bytes, PDF);
 
-  assert.deepEqual(await pedidos.agregar(JPG), { ok: true, clave: 2, tipo: 'jpg', paginas: 1 });
   assert.deepEqual(await pedidos.agregar(Uint8Array.of(1, 2, 3)), {
     ok: false,
     error: 'tipo-desconocido',
   });
   assert.equal(workers.length, 1);
   assert.equal(ultimo().recibidos.length, 1);
+});
+
+test('una imagen se vuelve PDF al entrar y de ahí en adelante es uno más', async () => {
+  const pedidos = await conPdf();
+  const { conversion, dibujante, agregado } = await agregarFoto(pedidos);
+  assert.deepEqual(agregado, { ok: true, clave: 2, tipo: 'jpg', paginas: 1 });
+  const { id, ...pedido } = conversion.recibidos[0];
+  assert.deepEqual(pedido, {
+    accion: 'exportar',
+    archivos: [{ tipo: 'jpg', bytes: JPG }],
+    salidas: [{ hojas: [{ archivo: 0, pagina: 1, giro: 0 }], inicio: 1, total: 1 }],
+  });
+  assert.equal(conversion.vivo, false);
+  assert.equal(dibujante, workers[0]);
+  assert.deepEqual(dibujante.recibidos.at(-1).bytes, DE_JPG);
+
+  const dibujo = pedidos.dibujar(2, 1, 100);
+  await turno();
+  dibujante.contestar(DIBUJO);
+  assert.deepEqual(await dibujo, DIBUJO);
+  assert.equal(enviados(dibujante).at(-1), 'dibujar 2 1');
+});
+
+test('una imagen que el motor rechaza no entra', async () => {
+  const pedidos = crearPedidos();
+  const rota = contestando(pedidos.agregar(JPG), { ok: false, error: -8, archivo: 0 });
+  assert.deepEqual(await rota, { ok: false, error: -8 });
+  assert.equal(workers.length, 1);
+  assert.equal(ultimo().vivo, false);
+});
+
+test('las imágenes se convierten de a una', async () => {
+  const pedidos = crearPedidos();
+  pedidos.agregar(JPG);
+  pedidos.agregar(JPG);
+  await turno();
+  assert.equal(workers.length, 1);
+  ultimo().contestar({ ok: false, error: -8 });
+  await turno();
+  assert.equal(workers.length, 2);
+
+  const esperando = pedidos.agregar(JPG);
+  await turno();
+  pedidos.vaciar();
+  assert.deepEqual(await esperando, { ok: false, error: 'cancelado' });
+  assert.equal(workers.length, 2);
+});
+
+test('vaciar suelta los bytes, termina los workers y contesta lo pendiente', async () => {
+  const pedidos = await conPdf();
+  const enCurso = pedidos.dibujar(1, 1, 100);
+  const esperando = pedidos.dibujar(1, 2, 100);
+  const exportando = pedidos.exportar({ claves: [1], salidas: UNA_HOJA });
+  const empacando = pedidos.empacar([{ nombre: 'a.pdf', bytes: PDF }]);
+  const entrando = pedidos.agregar(PDF);
+  await turno();
+  assert.equal(workers.filter(({ vivo }) => vivo).length, 3);
+
+  pedidos.vaciar();
+  const cancelado = { ok: false, error: 'cancelado' };
+  for (const pedido of [enCurso, esperando, exportando, empacando, entrando]) {
+    assert.deepEqual(await pedido, cancelado);
+  }
+  assert.deepEqual(await pedidos.dibujar(1, 1, 100), cancelado);
+  assert.deepEqual(await pedidos.exportar({ claves: [1], salidas: UNA_HOJA }), cancelado);
+  assert.equal(workers.length, 3);
+  assert.ok(workers.every(({ vivo }) => !vivo));
+
+  // Los relojes de lo cancelado no tocan a los workers que siguen.
+  const nuevo = await contestando(pedidos.agregar(PDF), { ok: true, paginas: 9 });
+  assert.equal(nuevo.ok, true);
+  mock.timers.tick(5 * 60_000);
+  assert.ok(ultimo().vivo);
+  const dibujo = pedidos.dibujar(nuevo.clave, 1, 100);
+  assert.deepEqual(await contestando(dibujo, DIBUJO), DIBUJO);
 });
 
 test('un PDF que no abre no queda registrado', async () => {
@@ -200,7 +287,7 @@ const UNA_HOJA = [[{ archivo: 0, pagina: 1, giro: 0 }]];
 
 test('cada exportación estrena worker y lo termina; el error dice qué archivo fue', async () => {
   const pedidos = await conPdf();
-  await pedidos.agregar(JPG);
+  await agregarFoto(pedidos);
   const ajustes = {
     numerar: { vertical: 'abajo', horizontal: 'centro', formato: 'total', inicio: 1, tamano: 12 },
     marca: { texto: 'copia', tamano: 40, opacidad: 0.3 },
@@ -209,14 +296,16 @@ test('cada exportación estrena worker y lo termina; el error dice qué archivo 
   const bien = pedidos.exportar({ claves: [2, 1], salidas: UNA_HOJA }, ajustes);
   assert.deepEqual(await contestando(bien, salidas), salidas);
   const { id, ...pedido } = ultimo().recibidos[0];
+  const { inicio, ...estilo } = ajustes.numerar;
   assert.deepEqual(pedido, {
     accion: 'exportar',
     archivos: [
-      { tipo: 'jpg', bytes: JPG },
+      { tipo: 'pdf', bytes: DE_JPG },
       { tipo: 'pdf', bytes: PDF },
     ],
-    salidas: UNA_HOJA,
-    ...ajustes,
+    salidas: [{ hojas: UNA_HOJA[0], inicio, total: 1 }],
+    numerar: estilo,
+    marca: ajustes.marca,
   });
   assert.deepEqual(ultimo().transferidos, [[]], 'los bytes que se conservan no se entregan');
   assert.equal(ultimo().vivo, false);
@@ -227,7 +316,7 @@ test('cada exportación estrena worker y lo termina; el error dice qué archivo 
   assert.deepEqual(fallo, { ok: false, error: -1, archivo: 1 });
   const otro = pedidos.exportar({ claves: [1, 2], salidas: UNA_HOJA });
   assert.equal((await contestando(otro, { ok: false, error: -2, archivo: 1 })).archivo, 2);
-  assert.equal(workers.length, 4);
+  assert.equal(workers.length, 5);
 });
 
 test('exportar tiene 5 minutos; empacar también usa un worker nuevo', async () => {

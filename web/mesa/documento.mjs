@@ -76,9 +76,8 @@ export function mover(estado, claves, posicion) {
   return igual ? estado : cambiar(estado, { hojas });
 }
 
-export function vaciar(estado) {
-  return estado.archivos.length ? cambiar(estado, { archivos: [], hojas: [] }) : estado;
-}
+// Vaciar no se deshace: tampoco queda el historial, que conserva los archivos quitados.
+export const vaciar = mesaVacia;
 
 export function elegir(estado, clave) {
   const elegidas = new Set(estado.elegidas);
@@ -174,4 +173,16 @@ export function paraExportar(salidas) {
       hojas.map(({ archivo, pagina, giro }) => ({ archivo: posicion.get(archivo), pagina, giro })),
     ),
   };
+}
+
+// Los números que lleva cada salida: siguen de un archivo al siguiente. Para que cada uno empiece de
+// nuevo, basta con devolver `salidas.map((hojas) => ({ hojas, inicio, total: inicio + hojas.length - 1 }))`.
+export function conNumeros(salidas, inicio = 1) {
+  const total = inicio + salidas.flat().length - 1;
+  let siguiente = inicio;
+  return salidas.map((hojas) => {
+    const suyo = siguiente;
+    siguiente += hojas.length;
+    return { hojas, inicio: suyo, total };
+  });
 }
