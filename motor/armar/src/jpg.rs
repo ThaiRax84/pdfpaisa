@@ -89,7 +89,9 @@ fn fin_de_comprimido(datos: &[u8]) -> usize {
 /// El mismo JPG, sin recomprimir, con solo lo que hace falta para verlo.
 pub fn jpg_sin_datos(jpg: &[u8]) -> Resultado<Vec<u8>> {
     let leido = leer(jpg).ok_or(NO_ES_IMAGEN)?;
-    let mut limpio = vec![0xFF, INICIO];
+    // Si creciera al ir llenándose, cada foto ocuparía el doble.
+    let mut limpio = Vec::with_capacity(jpg.len());
+    limpio.extend([0xFF, INICIO]);
     for segmento in &leido.segmentos {
         let Some(datos) = lo_que_se_ve(segmento.codigo, segmento.datos) else {
             continue;

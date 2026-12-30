@@ -192,21 +192,23 @@ pub fn buscar(datos: &[u8], buscado: &[u8]) -> Option<usize> {
 }
 
 /// Dónde está, a partir de `desde`, el primer par de bytes seguidos que cumple. Descarta bloques
-/// enteros sin saltos para que el compilador los revise de a varios bytes: hay imágenes de cientos
-/// de MB.
+/// enteros, de largo fijo y sin saltos, para que el compilador los revise de a varios bytes: hay
+/// imágenes de cientos de MB.
 pub fn par(datos: &[u8], desde: usize, cumple: impl Fn(u8, u8) -> bool) -> Option<usize> {
     const BLOQUE: usize = 64;
-    let ultimo = datos.len().checked_sub(1)?;
-    let mut inicio = desde;
-    while inicio < ultimo {
-        let fin = ultimo.min(inicio + BLOQUE);
-        let pares = || datos[inicio..fin].iter().zip(&datos[inicio + 1..=fin]);
-        if pares().fold(false, |hay, (&a, &b)| hay | cumple(a, b)) {
-            return Some(inicio + pares().position(|(&a, &b)| cumple(a, b))?);
-        }
-        inicio = fin;
-    }
-    None
+    let primeros = datos.get(desde..datos.len().checked_sub(1)?)?;
+    let segundos = &datos[desde + 1..];
+    let cumplen = |(&a, &b): (&u8, &u8)| cumple(a, b);
+    let bloques = primeros.as_chunks::<BLOQUE>().0.iter();
+    let sin_nada = bloques
+        .zip(segundos.as_chunks::<BLOQUE>().0)
+        .take_while(|(unos, otros)| {
+            let pares = unos.iter().zip(otros.iter());
+            !pares.fold(false, |hay, par| hay | cumplen(par))
+        });
+    let lejos = BLOQUE * sin_nada.count();
+    let mut resto = primeros[lejos..].iter().zip(&segundos[lejos..]);
+    Some(desde + lejos + resto.position(cumplen)?)
 }
 
 #[cfg(test)]

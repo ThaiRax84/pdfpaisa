@@ -129,10 +129,16 @@ const AGREGAR = {
   },
 };
 
+// El motor ya tiene los suyos; aquí solo ocuparían memoria. Dos archivos pueden ser los mismos bytes.
+function soltar({ bytes: { buffer } }, siguientes) {
+  if (!siguientes.some(({ bytes }) => bytes?.buffer === buffer)) buffer.transfer?.(0);
+}
+
 function agregarArchivos(motor, archivos) {
   for (const [i, archivo] of archivos.entries()) {
     const codigo = archivo.bytes instanceof Uint8Array ? AGREGAR[archivo.tipo](motor, archivo) : -1;
     if (codigo < 0) return { ...fallo(codigo), archivo: i };
+    soltar(archivo, archivos.slice(i + 1));
   }
 }
 
@@ -168,8 +174,6 @@ function marcar(motor, { texto, tamano, opacidad }) {
   if (codigo < 0) return fallo(codigo);
 }
 
-const leerSalida = (motor, i) => copiar(motor, motor.salida(i), motor.largo_salida(i));
-
 function exportar(motor, pedido) {
   const { archivos, salidas } = pedido;
   const error =
@@ -179,16 +183,17 @@ function exportar(motor, pedido) {
     (pedido.marca && marcar(motor, pedido.marca));
   if (error) return error;
   const formularios = motor.formularios() === 1;
-  const total = motor.exportar();
-  if (total < 0) return fallo(total);
-  const hechas = Array.from({ length: total }, (_, i) => leerSalida(motor, i));
-  return {
-    ok: true,
-    salidas: hechas,
-    formularios,
-    dudas: motor.dudas() === 1,
-    camposSinDibujo: motor.campos_sin_dibujo(),
-  };
+  const hechas = [];
+  let dudas = false;
+  let camposSinDibujo = 0;
+  do {
+    const largo = motor.exportar();
+    if (largo < 0) return fallo(largo);
+    hechas.push(copiar(motor, motor.salida(), largo));
+    dudas ||= motor.dudas() === 1;
+    camposSinDibujo += motor.campos_sin_dibujo();
+  } while (hechas.length < salidas.length);
+  return { ok: true, salidas: hechas, formularios, dudas, camposSinDibujo };
 }
 
 function empacar(motor, { archivos }) {
@@ -199,8 +204,8 @@ function empacar(motor, { archivos }) {
     if (codigo >= 0) codigo = motor.contenido(meter(motor, bytes), bytes.length);
     if (codigo < 0) return fallo(codigo);
   }
-  const codigo = motor.empacar();
-  return codigo < 0 ? fallo(codigo) : { ok: true, bytes: leerSalida(motor, 0) };
+  const largo = motor.empacar();
+  return largo < 0 ? fallo(largo) : { ok: true, bytes: copiar(motor, motor.salida(), largo) };
 }
 
 // Exportar y empacar dejan estado en el motor: cada pedido estrena instancia.

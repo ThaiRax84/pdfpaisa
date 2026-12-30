@@ -291,7 +291,12 @@ fn destino_directo(documento: &Document, valor: &Object) -> Option<Object> {
     ))
 }
 
-pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
+/// Suelta los archivos que ya no hacen falta en otra salida: sus contenidos se mueven sin copiarse.
+pub fn armar(
+    fuentes: &mut [Option<Fuente>],
+    elegidas: &[Eleccion],
+    sigue: impl Fn(usize) -> bool,
+) -> Resultado<Armado> {
     validar(fuentes, elegidas)?;
     let mut documento = Document::with_version("1.7");
     let raiz = documento.new_object_id();
@@ -303,7 +308,11 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
     let mut capas = Capas::default();
     let mut faltan_hojas = false;
     let mut por_redibujar = HashSet::new();
-    for (archivo, fuente) in fuentes.iter().enumerate() {
+    let mut faltan_en_el_archivo = false;
+    for (archivo, lugar) in fuentes.iter_mut().enumerate() {
+        let Some(fuente) = lugar else {
+            continue;
+        };
         let suyas: Vec<Hoja> = elegidas
             .iter()
             .zip(&paginas)
@@ -318,34 +327,56 @@ pub fn armar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<Armado> {
             if fuente.pide_redibujar() {
                 por_redibujar.extend(suyas.iter().map(|hoja| hoja.nueva));
             }
-            let mut copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
+            let falta = |hoja: &Hoja| fuente.documento.get_dictionary(hoja.origen).is_err();
+            faltan_en_el_archivo |= suyas.iter().any(falta);
+            let copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
             faltan_hojas |= copia.faltan_hojas();
-            copia.copiar(&suyas, raiz, &mut capas);
+            let flujos = copia.copiar(&suyas, raiz, &mut capas);
+            llevar_contenidos(fuente, &mut documento, flujos, sigue(archivo));
+        }
+        if !sigue(archivo) {
+            *lugar = None;
         }
     }
     cerrar(&mut documento, raiz, &paginas, capas);
-    let falta = |eleccion: &Eleccion| {
-        let fuente = &fuentes[eleccion.archivo];
-        let hoja = fuente.paginas[eleccion.pagina - 1];
-        fuente.documento.get_dictionary(hoja).is_err()
-    };
     Ok(Armado {
         documento,
         paginas,
         faltan_hojas,
-        faltan_en_el_archivo: elegidas.iter().any(falta),
+        faltan_en_el_archivo,
         fuera,
         por_redibujar,
     })
 }
 
-fn validar(fuentes: &[Fuente], elegidas: &[Eleccion]) -> Resultado<()> {
+/// Cada flujo que lista `copiar` se copió una sola vez: su contenido puede cambiar de dueño.
+fn llevar_contenidos(
+    fuente: &mut Fuente,
+    destino: &mut Document,
+    flujos: Vec<(ObjectId, ObjectId)>,
+    sigue: bool,
+) {
+    for (origen, nuevo) in flujos {
+        if let Some(Object::Stream(suyo)) = fuente.documento.objects.get_mut(&origen)
+            && let Some(Object::Stream(copia)) = destino.objects.get_mut(&nuevo)
+        {
+            copia.set_content(if sigue {
+                suyo.content.clone()
+            } else {
+                std::mem::take(&mut suyo.content)
+            });
+        }
+    }
+}
+
+fn validar(fuentes: &[Option<Fuente>], elegidas: &[Eleccion]) -> Resultado<()> {
     if elegidas.is_empty() {
         return Err(SIN_PAGINAS);
     }
     let existe = |eleccion: &Eleccion| {
         fuentes
             .get(eleccion.archivo)
+            .and_then(Option::as_ref)
             .is_some_and(|fuente| (1..=fuente.total()).contains(&eleccion.pagina))
             && matches!(eleccion.giro, 0 | 90 | 180 | 270)
     };
@@ -433,16 +464,30 @@ impl<'a> Copia<'a> {
         paginas.any(|pagina| !self.nuevos.contains_key(pagina))
     }
 
-    fn copiar(&mut self, hojas: &[Hoja], raiz: ObjectId, capas: &mut Capas) {
+    /// Devuelve los flujos que dejó sin contenido, con su número de antes y el nuevo.
+    fn copiar(
+        mut self,
+        hojas: &[Hoja],
+        raiz: ObjectId,
+        capas: &mut Capas,
+    ) -> Vec<(ObjectId, ObjectId)> {
         for hoja in hojas {
             self.copiar_pagina(hoja, raiz);
         }
         self.copiar_capas(capas);
+        let mut flujos = Vec::new();
         while let Some((origen, nuevo)) = self.pendientes.pop() {
-            if let Some(copia) = self.copia_de(origen) {
+            let copia = if let Some(Object::Stream(flujo)) = self.origen.objects.get(&origen) {
+                flujos.push((origen, nuevo));
+                Some(self.flujo(flujo, Vec::new()))
+            } else {
+                self.copia_de(origen)
+            };
+            if let Some(copia) = copia {
                 self.destino.objects.insert(nuevo, copia);
             }
         }
+        flujos
     }
 
     fn copiar_pagina(&mut self, hoja: &Hoja, raiz: ObjectId) {
@@ -547,15 +592,17 @@ impl<'a> Copia<'a> {
             Object::Reference(id) => Object::Reference(self.referencia(*id)),
             Object::Array(lista) => Object::Array(lista.iter().map(|x| self.traducir(x)).collect()),
             Object::Dictionary(diccionario) => Object::Dictionary(self.diccionario(diccionario)),
-            Object::Stream(flujo) => {
-                let mut propiedades = flujo.dict.clone();
-                propiedades.remove(b"Length");
-                let propiedades = self.diccionario(&propiedades);
-                Object::Stream(Stream::new(propiedades, flujo.content.clone()))
-            }
+            Object::Stream(flujo) => self.flujo(flujo, flujo.content.clone()),
             Object::String(bytes, formato) => cadena(bytes, *formato),
             otro => otro.clone(),
         }
+    }
+
+    fn flujo(&mut self, flujo: &Stream, contenido: Vec<u8>) -> Object {
+        let mut propiedades = flujo.dict.clone();
+        propiedades.remove(b"Length");
+        let propiedades = self.diccionario(&propiedades);
+        Object::Stream(Stream::new(propiedades, contenido))
     }
 
     fn diccionario(&mut self, origen: &Dictionary) -> Dictionary {
@@ -769,9 +816,14 @@ pub mod pruebas {
         Fuente::de_documento(documento).unwrap()
     }
 
+    fn armar(fuentes: Vec<Fuente>, elegidas: &[Eleccion]) -> Resultado<Armado> {
+        let mut fuentes: Vec<Option<Fuente>> = fuentes.into_iter().map(Some).collect();
+        super::armar(&mut fuentes, elegidas, |_| false)
+    }
+
     fn armar_uno(documento: Document, paginas: &[usize]) -> Armado {
         let elegidas: Vec<Eleccion> = paginas.iter().map(|&n| eleccion(0, n, 0)).collect();
-        armar(&[fuente(documento)], &elegidas).unwrap()
+        armar(vec![fuente(documento)], &elegidas).unwrap()
     }
 
     fn pagina(armado: &Armado, n: usize) -> &Dictionary {
@@ -857,7 +909,7 @@ pub mod pruebas {
             Some(CON_CONTRASENA)
         );
         let abierto = Fuente::abrir(&bytes(&mut cifrado(""))).unwrap();
-        let armado = armar(&[abierto], &[eleccion(0, 1, 0)]).unwrap();
+        let armado = armar(vec![abierto], &[eleccion(0, 1, 0)]).unwrap();
         assert_eq!(textos(&armado), ["pagina 1"]);
         let salida = Document::load_mem(&guardar(armado).unwrap()).unwrap();
         assert!(!salida.trailer.has(b"Encrypt"));
@@ -994,10 +1046,10 @@ pub mod pruebas {
         let (mut otro, paginas) = base(1);
         let contenido = otro.add_object(flujo("del otro"));
         poner(&mut otro, paginas[0], "Contents", contenido);
-        let fuentes = [fuente(base(3).0), fuente(otro)];
+        let fuentes = vec![fuente(base(3).0), fuente(otro)];
         let elegidas = [(0, 3), (1, 1), (0, 1), (0, 3)].map(|(a, p)| eleccion(a, p, 0));
 
-        let armado = armar(&fuentes, &elegidas).unwrap();
+        let armado = armar(fuentes, &elegidas).unwrap();
 
         assert_eq!(
             textos(&armado),
@@ -1129,11 +1181,31 @@ pub mod pruebas {
     }
 
     #[test]
+    fn un_flujo_que_se_copia_varias_veces_no_se_queda_vacio() {
+        let armado = |sigue: bool| {
+            let (mut documento, paginas) = base(1);
+            let nota = documento.add_object(flujo("la nota"));
+            poner(&mut documento, paginas[0], "Annots", vec![nota.into()]);
+            poner(&mut documento, paginas[0], "Contents", nota);
+            let elegidas = [0, 90, 180].map(|giro| eleccion(0, 1, giro));
+            super::armar(&mut [Some(fuente(documento))], &elegidas, |_| sigue).unwrap()
+        };
+        for sigue in [true, false] {
+            let armado = armado(sigue);
+            assert_eq!(textos(&armado), ["la nota"; 3]);
+            for hoja in 0..3 {
+                let nota = armado.documento.get_object(anotaciones(&armado, hoja)[0]);
+                assert_eq!(nota.unwrap().as_stream().unwrap().content, b"la nota");
+            }
+        }
+    }
+
+    #[test]
     fn el_giro_se_suma_al_que_traia() {
         let girada = |traia: Object, giro: i64| {
             let (mut documento, paginas) = base(1);
             poner(&mut documento, paginas[0], "Rotate", traia);
-            let armado = armar(&[fuente(documento)], &[eleccion(0, 1, giro)]).unwrap();
+            let armado = armar(vec![fuente(documento)], &[eleccion(0, 1, giro)]).unwrap();
             pagina(&armado, 0).get(b"Rotate").unwrap().as_i64().unwrap()
         };
         assert_eq!(girada(270.into(), 180), 90);
@@ -1174,7 +1246,7 @@ pub mod pruebas {
 
     #[test]
     fn las_capas_apagadas_siguen_apagadas() {
-        let fuentes = [
+        let fuentes = vec![
             con_capas(["a", "b"], |capas| {
                 dictionary! { "OFF" => lista(&capas[1..]) }
             }),
@@ -1183,7 +1255,7 @@ pub mod pruebas {
             }),
         ];
 
-        let armado = armar(&fuentes, &[eleccion(0, 1, 0), eleccion(1, 1, 0)]).unwrap();
+        let armado = armar(fuentes, &[eleccion(0, 1, 0), eleccion(1, 1, 0)]).unwrap();
 
         let documento = &armado.documento;
         let catalogo = documento.catalog().unwrap();
@@ -1208,8 +1280,7 @@ pub mod pruebas {
 
     #[test]
     fn lo_que_no_se_puede_armar_da_error() {
-        let fuentes = [fuente(base(3).0)];
-        let falla = |elegidas: &[Eleccion]| armar(&fuentes, elegidas).err();
+        let falla = |elegidas: &[Eleccion]| armar(vec![fuente(base(3).0)], elegidas).err();
         assert_eq!(falla(&[]), Some(SIN_PAGINAS));
         for mala in [(0, 0, 0), (0, 4, 0), (1, 1, 0), (0, 1, 45), (0, 1, 360)] {
             let elegidas = [eleccion(0, 1, 0), eleccion(mala.0, mala.1, mala.2)];
@@ -1307,9 +1378,9 @@ pub mod pruebas {
             println!("{nombre}: entrada de {} bytes", entrada.len());
             for _ in 0..7 {
                 let inicio = Instant::now();
-                let abierto = [Fuente::abrir(&entrada).unwrap()];
+                let abierto = vec![Fuente::abrir(&entrada).unwrap()];
                 let abrir = inicio.elapsed();
-                let armado = armar(&abierto, &elegidas).unwrap();
+                let armado = armar(abierto, &elegidas).unwrap();
                 let armar = inicio.elapsed() - abrir;
                 let salida = guardar(armado).unwrap();
                 let guardar = inicio.elapsed() - abrir - armar;

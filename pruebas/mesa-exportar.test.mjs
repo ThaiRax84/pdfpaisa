@@ -18,7 +18,8 @@ let ultimo = 0;
 const pedir = (pedido) =>
   new Promise((listo) => {
     esperas.set(++ultimo, listo);
-    oyente({ data: { id: ultimo, ...pedido } });
+    // Como `postMessage`: el worker se queda con una copia suya, y puede soltarla.
+    oyente({ data: structuredClone({ id: ultimo, ...pedido }) });
   });
 
 const latin = (bytes) => Buffer.from(bytes).toString('latin1');
@@ -75,6 +76,35 @@ test('arma cada salida con sus hojas y la numeración que trae', async () => {
 
   const otra = await exportar(archivos, salidas);
   assert.deepEqual(otra.salidas.map(sellosDe), [[], []], 'nada queda de la anterior');
+});
+
+test('el mismo archivo en varias salidas sale en cada una como si fuera la única', async () => {
+  const salidas = [
+    salida([hoja(0, 1), hoja(1, 2), hoja(0, 1, 90)]),
+    salida([hoja(1, 1)]),
+    salida([hoja(0, 2), hoja(0, 1), hoja(0, 1)]),
+  ];
+  const archivos = [pdf(documentoConSecretos()), pdf(DOS)];
+  const juntas = await exportar(archivos, salidas);
+  assert.equal(juntas.salidas.length, 3);
+  for (const [i, una] of salidas.entries()) {
+    const sola = await exportar(archivos, [una]);
+    assert.deepEqual(juntas.salidas[i], sola.salidas[0], `salida ${i}`);
+  }
+});
+
+test('si una salida falla no se entrega ninguna', async () => {
+  const salidas = [salida([hoja(0, 1)]), salida([hoja(0, 3)]), salida([hoja(0, 2)])];
+  assert.deepEqual(await exportar([pdf(DOS)], salidas), { ok: false, error: -3 });
+});
+
+test('lo que recibe el worker se suelta en cuanto lo tiene el motor', async () => {
+  const bytes = DOS.slice();
+  const archivos = [pdf(bytes), pdf(bytes)];
+  const hecho = new Promise((listo) => esperas.set(++ultimo, listo));
+  oyente({ data: { id: ultimo, accion: 'exportar', archivos, salidas: [salida([hoja(1, 2)])] } });
+  assert.equal((await hecho).ok, true);
+  assert.equal(bytes.buffer.byteLength, 0);
 });
 
 test('un acento suelto se escribe igual que la letra completa', async () => {

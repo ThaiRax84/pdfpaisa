@@ -41,7 +41,7 @@ async function atender() {
     new Promise((listo) => {
       const id = esperas.size;
       esperas.set(id, listo);
-      oyente({ data: { id, ...pedido } });
+      oyente({ data: structuredClone({ id, ...pedido }) });
     });
 
   async function exportar(bytes, paginas) {

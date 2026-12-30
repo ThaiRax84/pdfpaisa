@@ -26,26 +26,18 @@ fn pedir(inicio: u32, total: u32, hojas: Hojas) {
     }
 }
 
-fn recoger() -> Result<Vec<Document>, i32> {
-    let total = crate::exportar();
-    if total < 0 {
-        return Err(total);
-    }
-    let salidas = 0..total as usize;
-    Ok(salidas
-        .map(|indice| {
-            let largo = crate::largo_salida(indice) as usize;
-            // SAFETY: `salida` y `largo_salida` describen un mismo vector guardado en el estado.
-            let bytes = unsafe { std::slice::from_raw_parts(crate::salida(indice), largo) };
-            Document::load_mem(bytes).unwrap()
-        })
-        .collect())
+fn siguiente() -> Result<Document, i32> {
+    let largo = crate::exportar();
+    let largo = usize::try_from(largo).map_err(|_| largo)?;
+    // SAFETY: `largo` es lo que mide el vector que entrega `salida`.
+    let bytes = unsafe { std::slice::from_raw_parts(crate::salida(), largo) };
+    Ok(Document::load_mem(bytes).unwrap())
 }
 
 fn exportar(pdf: &[u8], hojas: Hojas) -> Result<Document, i32> {
     abrir(pdf);
     pedir(1, hojas.len() as u32, hojas);
-    recoger().map(|mut salidas| salidas.remove(0))
+    siguiente()
 }
 
 /// Todo lo que dice un documento, también dentro de sus flujos.
@@ -109,7 +101,7 @@ fn la_misma_hoja_dos_veces_sale_con_dos_objetos_y_dos_numeros() {
     pedir(3, 3, &[(0, 1, 0)]);
     assert_eq!(crate::numerar(1, 1, 1, 12.0), 0);
 
-    let salidas = recoger().unwrap();
+    let salidas = [siguiente().unwrap(), siguiente().unwrap()];
 
     let hojas: Vec<ObjectId> = salidas[0].page_iter().collect();
     assert_eq!(hojas.len(), 2);
@@ -136,6 +128,84 @@ fn la_misma_hoja_dos_veces_sale_con_dos_objetos_y_dos_numeros() {
     assert_eq!(sellos(&salidas[0], hojas[1]), [false, true, false]);
     let sola = salidas[1].page_iter().next().unwrap();
     assert_eq!(sellos(&salidas[1], sola), [false, false, true]);
+}
+
+/// Dos hojas con la misma foto; la primera, con una nota que trae su dibujo.
+fn con_foto_compartida() -> Vec<u8> {
+    let mut d = Document::with_version("1.7");
+    let foto = flujo(&mut d, dictionary! { "Subtype" => "Image" }, "FOTO");
+    let sello = forma(&mut d, "SELLO");
+    let nota = dictionary! {
+        "Subtype" => "Stamp", "Rect" => caja(), "AP" => dictionary! { "N" => sello },
+    };
+    let nota = d.add_object(nota);
+    let mut hoja = |texto: &str, notas: Vec<Object>| {
+        dictionary! {
+            "Contents" => flujo(&mut d, Dictionary::new(), &format!("/Im Do % {texto}")),
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im" => foto } },
+            "Annots" => notas,
+        }
+    };
+    let hojas = vec![hoja("PRIMERA", vec![nota.into()]), hoja("SEGUNDA", vec![])];
+    pdf(d, hojas, Dictionary::new())
+}
+
+#[test]
+fn llevarse_los_contenidos_no_deja_nada_vacio() {
+    let bytes = con_foto_compartida();
+    let salidas: [Hojas; 4] = [
+        &[(0, 1, 0), (0, 1, 90), (0, 2, 0), (0, 1, 0)],
+        &[(0, 2, 0)],
+        &[(0, 1, 0), (0, 1, 180)],
+        &[(0, 2, 0), (0, 1, 0), (0, 1, 0)],
+    ];
+    let solas = salidas.map(|hojas| todo(&exportar(&bytes, hojas).unwrap()));
+    for dicho in &solas {
+        assert!(
+            dicho.contains("FOTO") && !dicho.contains("\"Length\": 0"),
+            "{dicho}"
+        );
+    }
+    assert!(solas[0].contains("SELLO"));
+    abrir(&bytes);
+    for hojas in salidas {
+        pedir(1, 1, hojas);
+    }
+    for sola in &solas {
+        assert_eq!(&todo(&siguiente().unwrap()), sola);
+    }
+    crate::ESTADO.with_borrow(|estado| assert!(estado.fuentes.iter().all(Option::is_none)));
+}
+
+#[test]
+fn cada_archivo_se_suelta_con_la_ultima_salida_que_lo_usa() {
+    let bytes = con_foto_compartida();
+    abrir(&bytes);
+    for _ in 0..2 {
+        let (puntero, largo) = meter(&bytes);
+        assert_eq!(crate::agregar_pdf(puntero, largo), 2);
+        assert!(crate::comun::recibida(puntero, largo).is_none());
+    }
+    pedir(1, 1, &[(0, 1, 0), (1, 1, 0)]);
+    pedir(1, 1, &[(0, 2, 0)]);
+    let vivas = || -> Vec<bool> {
+        crate::ESTADO.with_borrow(|estado| estado.fuentes.iter().map(Option::is_some).collect())
+    };
+    assert_eq!(vivas(), [true; 3]);
+    siguiente().unwrap();
+    assert_eq!(vivas(), [true, false, false]);
+    siguiente().unwrap();
+    assert_eq!(vivas(), [false; 3]);
+}
+
+#[test]
+fn si_una_salida_falla_no_queda_nada_que_recoger() {
+    abrir(&con_foto_compartida());
+    pedir(1, 1, &[(0, 1, 0)]);
+    pedir(1, 1, &[(0, 3, 0)]);
+    assert!(siguiente().is_ok());
+    assert_eq!(siguiente().err(), Some(crate::errores::SIN_ESA_PAGINA));
+    crate::ESTADO.with_borrow(|estado| assert!(estado.lista.is_empty()));
 }
 
 #[test]
@@ -301,10 +371,10 @@ fn solo_se_compara_el_dibujo_de_los_archivos_que_piden_redibujar() {
     let (puntero, largo) = meter(&con_campo(dictionary! { "NeedAppearances" => false }));
     assert_eq!(crate::agregar_pdf(puntero, largo), 1);
     pedir(1, 1, &[(1, 1, 0)]);
-    assert!(recoger().is_ok());
-    assert_eq!(crate::campos_sin_dibujo(), 0);
     pedir(1, 3, &[(0, 1, 0), (1, 1, 0), (0, 1, 90)]);
-    assert!(recoger().is_ok());
+    assert!(siguiente().is_ok());
+    assert_eq!(crate::campos_sin_dibujo(), 0);
+    assert!(siguiente().is_ok());
     assert_eq!(crate::campos_sin_dibujo(), 2);
 }
 
@@ -357,7 +427,7 @@ fn los_sellos_quedan_encima_de_los_campos_pintados() {
     pedir(1, 1, &[(0, 1, 0)]);
     let (puntero, largo) = meter(b"COPIA");
     assert_eq!(crate::marcar(puntero, largo, 40.0, 0.2), 0);
-    let salida = recoger().unwrap().remove(0);
+    let salida = siguiente().unwrap();
 
     let hoja = salida.page_iter().next().unwrap();
     let contenido = String::from_utf8(salida.get_page_content(hoja)).unwrap();
@@ -475,14 +545,17 @@ fn lo_que_no_sale_a_proposito_no_da_dudas_y_los_avisos_se_reinician() {
     };
     let segunda = dictionary! { "Contents" => (99, 0) };
     abrir(&pdf(d, vec![primera, segunda], Dictionary::new()));
-    let avisos = |hojas: Hojas| {
-        crate::ESTADO.with_borrow_mut(|estado| estado.salidas.clear());
+    let casos: [(Hojas, _); 4] = [
+        (&[(0, 1, 0)], (0, 1)),
+        (&[(0, 2, 0)], (1, 0)),
+        (&[(0, 1, 0), (0, 2, 0)], (1, 1)),
+        (&[(0, 1, 0)], (0, 1)),
+    ];
+    for (hojas, _) in casos {
         pedir(1, 1, hojas);
-        recoger().unwrap();
-        (crate::dudas(), crate::campos_sin_dibujo())
-    };
-    assert_eq!(avisos(&[(0, 1, 0)]), (0, 1));
-    assert_eq!(avisos(&[(0, 2, 0)]), (1, 0));
-    assert_eq!(avisos(&[(0, 1, 0), (0, 2, 0)]), (1, 1));
-    assert_eq!(avisos(&[(0, 1, 0)]), (0, 1));
+    }
+    for (_, avisos) in casos {
+        siguiente().unwrap();
+        assert_eq!((crate::dudas(), crate::campos_sin_dibujo()), avisos);
+    }
 }

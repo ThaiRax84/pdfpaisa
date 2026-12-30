@@ -16,14 +16,11 @@ mod valor;
 mod zip;
 
 use documento::{Eleccion, Fuente};
-use errores::{
-    DEMASIADO_GRANDE, NO_ES_PDF, QUEDO_ALGO, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS,
-    TEXTO_IMPOSIBLE,
-};
+use errores::{DEMASIADO_GRANDE, NO_ES_PDF, QUEDO_ALGO, Resultado, SIN_PAGINAS, TEXTO_IMPOSIBLE};
 use limpieza::Limpieza;
 use sellos::{Formato, Horizontal, Marca, Numeracion, Vertical};
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::HashMap;
 
 // Los dos motores comparten `comun`: sus códigos no pueden separarse de los de `errores`.
 const _: () = assert!(
@@ -39,16 +36,19 @@ struct Salida {
 
 #[derive(Default)]
 struct Estado {
-    fuentes: Vec<Fuente>,
+    /// `None` si ninguna salida que falte la usa.
+    fuentes: Vec<Option<Fuente>>,
     salidas: Vec<Salida>,
+    /// La última salida que usa cada archivo.
+    ultimas: HashMap<usize, usize>,
+    hechas: usize,
     numeracion: Option<Numeracion>,
     marca: Option<Marca>,
     nombre: Option<String>,
-    archivos: Vec<(String, Arc<Vec<u8>>)>,
-    exportadas: Vec<Vec<u8>>,
-    /// Lo que hay que avisar de la última exportación.
-    dudas: bool,
-    campos_sin_dibujo: usize,
+    archivos: Vec<(String, Vec<u8>)>,
+    lista: Vec<u8>,
+    /// Lo que hay que avisar de la última salida.
+    avisos: Limpieza,
 }
 
 thread_local! {
@@ -78,12 +78,12 @@ fn con_estado(accion: impl FnOnce(&mut Estado) -> Resultado<usize>) -> i32 {
     ESTADO.with_borrow_mut(|estado| numero(accion(estado)))
 }
 
-fn entrada(puntero: *const u8, largo: usize) -> Resultado<Arc<Vec<u8>>> {
+fn entrada(puntero: *const u8, largo: usize) -> Resultado<Vec<u8>> {
     comun::recibida(puntero, largo).ok_or(NO_ES_PDF)
 }
 
 fn texto(puntero: *const u8, largo: usize) -> Resultado<String> {
-    String::from_utf8(entrada(puntero, largo)?.to_vec()).map_err(|_| TEXTO_IMPOSIBLE)
+    String::from_utf8(entrada(puntero, largo)?).map_err(|_| TEXTO_IMPOSIBLE)
 }
 
 #[unsafe(no_mangle)]
@@ -103,7 +103,7 @@ fn agregar(fuente: Resultado<Fuente>) -> i32 {
     con_estado(|estado| {
         let fuente = fuente?;
         let total = fuente.total();
-        estado.fuentes.push(fuente);
+        estado.fuentes.push(Some(fuente));
         Ok(total)
     })
 }
@@ -135,7 +135,11 @@ pub extern "C" fn agregar_pixeles(puntero: *const u8, largo: usize, ancho: u32, 
 pub extern "C" fn formularios() -> i32 {
     con_estado(|estado| {
         Ok(usize::from(
-            estado.fuentes.iter().any(Fuente::tiene_formulario),
+            estado
+                .fuentes
+                .iter()
+                .flatten()
+                .any(Fuente::tiene_formulario),
         ))
     })
 }
@@ -155,7 +159,9 @@ pub extern "C" fn nueva_salida(inicio: u32, total: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pagina(archivo: usize, pagina: usize, giro: i32) -> i32 {
     con_estado(|estado| {
-        let hojas = &mut estado.salidas.last_mut().ok_or(SIN_PAGINAS)?.hojas;
+        let ultima = estado.salidas.len().checked_sub(1).ok_or(SIN_PAGINAS)?;
+        estado.ultimas.insert(archivo, ultima);
+        let hojas = &mut estado.salidas[ultima].hojas;
         hojas.push(Eleccion {
             archivo,
             pagina,
@@ -209,40 +215,33 @@ pub extern "C" fn marcar(puntero: *const u8, largo: usize, tamano: f32, opacidad
     })
 }
 
+/// Arma la salida que sigue y devuelve lo que pesa. La anterior se suelta: ya se recogió.
 #[unsafe(no_mangle)]
 pub extern "C" fn exportar() -> i32 {
     con_estado(|estado| {
-        estado.exportadas.clear();
-        if estado.salidas.is_empty() {
-            return Err(SIN_PAGINAS);
-        }
-        (estado.dudas, estado.campos_sin_dibujo) = (false, 0);
-        let mut exportadas = Vec::with_capacity(estado.salidas.len());
-        for salida in &estado.salidas {
-            let (bytes, avisos) = una_salida(estado, salida)?;
-            exportadas.push(bytes);
-            estado.dudas |= avisos.dudas;
-            estado.campos_sin_dibujo += avisos.campos_sin_dibujo;
-        }
-        estado.exportadas = exportadas;
-        Ok(estado.exportadas.len())
+        estado.lista = Vec::new();
+        (estado.lista, estado.avisos) = una_salida(estado, estado.hechas)?;
+        estado.hechas += 1;
+        Ok(estado.lista.len())
     })
 }
 
-/// Si en lo exportado queda algo que no se pudo leer o que se cita y no existe.
+/// Si en la última salida queda algo que no se pudo leer o que se cita y no existe.
 #[unsafe(no_mangle)]
 pub extern "C" fn dudas() -> i32 {
-    con_estado(|estado| Ok(usize::from(estado.dudas)))
+    con_estado(|estado| Ok(usize::from(estado.avisos.dudas)))
 }
 
-/// Cuántos campos de lo exportado decían algo que su dibujo no muestra.
+/// Cuántos campos de la última salida decían algo que su dibujo no muestra.
 #[unsafe(no_mangle)]
 pub extern "C" fn campos_sin_dibujo() -> i32 {
-    con_estado(|estado| Ok(estado.campos_sin_dibujo))
+    con_estado(|estado| Ok(estado.avisos.campos_sin_dibujo))
 }
 
-fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<(Vec<u8>, Limpieza)> {
-    let mut armado = documento::armar(&estado.fuentes, &salida.hojas)?;
+fn una_salida(estado: &mut Estado, esta: usize) -> Resultado<(Vec<u8>, Limpieza)> {
+    let salida = estado.salidas.get(esta).ok_or(SIN_PAGINAS)?;
+    let sigue = |archivo| estado.ultimas.get(&archivo) > Some(&esta);
+    let mut armado = documento::armar(&mut estado.fuentes, &salida.hojas, sigue)?;
     let (documento, paginas) = (&mut armado.documento, &armado.paginas);
     let mut avisos = limpieza::limpiar(documento, paginas, &armado.por_redibujar)?;
     avisos.dudas |=
@@ -264,25 +263,10 @@ fn una_salida(estado: &Estado, salida: &Salida) -> Resultado<(Vec<u8>, Limpieza)
     Ok((bytes, avisos))
 }
 
+/// Lo último que se exportó o empacó.
 #[unsafe(no_mangle)]
-pub extern "C" fn salida(indice: usize) -> *const u8 {
-    ESTADO.with_borrow(|estado| {
-        estado
-            .exportadas
-            .get(indice)
-            .map_or(std::ptr::null(), |bytes| bytes.as_ptr())
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn largo_salida(indice: usize) -> i32 {
-    con_estado(|estado| {
-        estado
-            .exportadas
-            .get(indice)
-            .map(Vec::len)
-            .ok_or(SIN_ESA_PAGINA)
-    })
+pub extern "C" fn salida() -> *const u8 {
+    ESTADO.with_borrow(|estado| estado.lista.as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -306,14 +290,14 @@ pub extern "C" fn contenido(puntero: *const u8, largo: usize) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn empacar() -> i32 {
     con_estado(|estado| {
-        estado.exportadas.clear();
+        estado.lista = Vec::new();
         let archivos = std::mem::take(&mut estado.archivos);
         let entradas: Vec<zip::Entrada> = archivos
             .iter()
             .map(|(nombre, bytes)| zip::Entrada { nombre, bytes })
             .collect();
-        estado.exportadas.push(zip::empacar(&entradas)?);
-        Ok(estado.exportadas.len())
+        estado.lista = zip::empacar(&entradas)?;
+        Ok(estado.lista.len())
     })
 }
 
@@ -323,7 +307,7 @@ mod recorrido;
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::errores::{CON_CONTRASENA, NO_ES_PDF};
+    use crate::errores::{CON_CONTRASENA, NO_ES_PDF, SIN_ESA_PAGINA};
     use documento::pruebas::{base, bytes};
     use lopdf::{Document, dictionary};
 
@@ -348,10 +332,10 @@ mod pruebas {
         ESTADO.take();
     }
 
-    fn leer_salida(indice: usize) -> Vec<u8> {
-        let largo = usize::try_from(largo_salida(indice)).unwrap();
-        // SAFETY: `salida` y `largo_salida` describen un mismo vector guardado en el estado.
-        unsafe { std::slice::from_raw_parts(salida(indice), largo) }.to_vec()
+    fn leer_salida(largo: i32) -> Vec<u8> {
+        let largo = usize::try_from(largo).unwrap();
+        // SAFETY: `largo` es lo que mide el vector que entrega `salida`.
+        unsafe { std::slice::from_raw_parts(salida(), largo) }.to_vec()
     }
 
     #[test]
@@ -398,8 +382,7 @@ mod pruebas {
         assert_eq!(exportar(), SIN_PAGINAS);
         assert_eq!(pagina(0, 3, 0), 1);
         assert_eq!(exportar(), SIN_ESA_PAGINA);
-        assert!(salida(0).is_null());
-        assert_eq!(largo_salida(0), SIN_ESA_PAGINA);
+        ESTADO.with_borrow(|estado| assert!(estado.lista.is_empty()));
     }
 
     #[test]
@@ -438,9 +421,8 @@ mod pruebas {
         let (puntero, largo) = meter(b"Borrador");
         assert_eq!(marcar(puntero, largo, 48.0, 0.3), 0);
 
-        assert_eq!(exportar(), 2);
-
-        let salidas = [leer_salida(0), leer_salida(1)];
+        let salidas = [leer_salida(exportar()), leer_salida(exportar())];
+        assert_eq!(exportar(), SIN_PAGINAS);
         for (salida, total) in salidas.iter().zip([3, 1]) {
             assert_eq!(
                 Document::load_mem(salida).unwrap().page_iter().count(),
@@ -451,7 +433,6 @@ mod pruebas {
             assert_eq!(con(nombre, format!("{indice}.pdf").as_bytes()), 0);
             assert!(con(contenido, salida) > 0);
         }
-        assert_eq!(empacar(), 1);
-        assert!(leer_salida(0).starts_with(b"PK"));
+        assert!(leer_salida(empacar()).starts_with(b"PK"));
     }
 }
