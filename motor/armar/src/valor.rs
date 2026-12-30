@@ -1,4 +1,5 @@
 use crate::lectura::{completo, heredado, lista, nombre, resolver};
+use crate::tablas::{CIFRAS, CON_ACENTO};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, Stream, decode_text_string};
 use std::slice;
@@ -6,16 +7,6 @@ use std::slice;
 const CONTRASENA: i64 = 1 << 13;
 const DE_APRETAR: i64 = 1 << 16;
 const DESPLEGABLE: i64 = 1 << 17;
-const CIFRAS: &str = "zero one two three four five six seven eight nine";
-// Cómo nombra una fuente las letras de `À` a `ÿ`, en el orden de Unicode.
-const CON_ACENTO: &str = "Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla \
-    Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis \
-    Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply \
-    Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls \
-    agrave aacute acircumflex atilde adieresis aring ae ccedilla \
-    egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis \
-    eth ntilde ograve oacute ocircumflex otilde odieresis divide \
-    oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis";
 
 /// La letra de cada código de una fuente; `None` si no se sabe cuál es.
 type Codigos = [Option<char>; 256];
@@ -104,7 +95,7 @@ fn es_de_otra(documento: &Document, campo: &Dictionary, valor: &[u8]) -> bool {
     })
 }
 
-fn textos(operacion: &Operation) -> impl Iterator<Item = &[u8]> {
+pub fn textos(operacion: &Operation) -> impl Iterator<Item = &[u8]> {
     operacion
         .operands
         .iter()

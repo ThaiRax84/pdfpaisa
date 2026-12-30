@@ -1,5 +1,6 @@
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
+use crate::lectura::nombre;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -605,6 +606,13 @@ impl<'a> Copia<'a> {
         match objeto {
             Object::Reference(id) => Object::Reference(self.referencia(*id)),
             Object::Array(lista) => Object::Array(lista.iter().map(|x| self.traducir(x)).collect()),
+            // Aparte, porque a una letra Type3 se le quitan los glifos que nadie escribe.
+            Object::Dictionary(letra)
+                if nombre(self.origen, letra, b"Subtype") == Some(b"Type3") =>
+            {
+                let letra = self.diccionario(letra);
+                self.destino.add_object(letra).into()
+            }
             Object::Dictionary(diccionario) => Object::Dictionary(self.diccionario(diccionario)),
             Object::Stream(flujo) => self.flujo(flujo, flujo.content.clone()),
             Object::String(bytes, formato) => cadena(bytes, *formato),

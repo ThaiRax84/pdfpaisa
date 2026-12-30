@@ -83,6 +83,13 @@ pub fn es_regular(byte: u8) -> bool {
     !ESPACIOS.contains(&byte) && !DELIMITADORES.contains(&byte)
 }
 
+/// Si un trozo de un contenido es una operación y no algo que se le da.
+pub fn es_operador(trozo: &[u8]) -> bool {
+    let empieza =
+        |&byte: &u8| es_regular(byte) && !matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.');
+    trozo.first().is_some_and(empieza) && !matches!(trozo, b"true" | b"false" | b"null")
+}
+
 fn desde_el(datos: &[u8], es: impl Fn(u8) -> bool) -> &[u8] {
     let fin = datos.iter().position(|&byte| es(byte));
     &datos[fin.unwrap_or(datos.len())..]

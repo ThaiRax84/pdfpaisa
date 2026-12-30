@@ -18,6 +18,22 @@ pub fn lista<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> &
         .map_or(&[], Vec::as_slice)
 }
 
+pub fn diccionario(objeto: &Object) -> Option<&Dictionary> {
+    match objeto {
+        Object::Dictionary(diccionario) => Some(diccionario),
+        Object::Stream(flujo) => Some(&flujo.dict),
+        _ => None,
+    }
+}
+
+pub fn hijo<'a>(
+    documento: &'a Document,
+    de: &'a Dictionary,
+    clave: &[u8],
+) -> Option<&'a Dictionary> {
+    diccionario(resolver(documento, de.get(clave).ok()?))
+}
+
 pub fn nombre<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> Option<&'a [u8]> {
     resolver(documento, de.get(clave).ok()?).as_name().ok()
 }

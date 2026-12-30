@@ -9,9 +9,11 @@ mod imagenes;
 mod jp2;
 mod jpg;
 mod lectura;
+mod letras;
 mod limpieza;
 mod palabras;
 mod sellos;
+mod tablas;
 mod valor;
 mod zip;
 

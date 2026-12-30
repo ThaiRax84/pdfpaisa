@@ -250,7 +250,7 @@ fn con_ilegible(usar: impl FnOnce(&mut Document, ObjectId, ObjectId) -> Dictiona
 #[test]
 fn un_contenido_ilegible_no_arrastra_lo_de_una_hoja_que_no_sale() {
     let que_nombra = |d: &mut Document, clase: &str, objeto: Object| {
-        let contenido = flujo(d, Dictionary::new(), "/Uno Do /Uno 9 Tf /Uno scn");
+        let contenido = flujo(d, Dictionary::new(), "/Uno Do /Uno 9 Tf (a) Tj /Uno scn");
         let recursos = dictionary! { clase => dictionary! { "Uno" => objeto } };
         dictionary! { "Contents" => contenido, "Resources" => recursos }
     };
@@ -617,5 +617,46 @@ fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
             assert!(dicho.contains(dentro), "{dicho}");
             assert_eq!(crate::dudas(), 0, "{flujo}");
         }
+    }
+}
+
+#[test]
+fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
+    for aparte in [true, false] {
+        let mut d = Document::with_version("1.7");
+        let foto = flujo(&mut d, dictionary! { "Subtype" => "Image" }, "SECRETO-FOTO");
+        let suyos = dictionary! { "XObject" => dictionary! { "Im" => foto } };
+        let visible = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f % VISIBLE");
+        let secreto = flujo(&mut d, Dictionary::new(), "/Im Do % SECRETO");
+        let codigos = vec![65.into(), "visible".into(), "SECRETO-NOMBRE".into()];
+        let letra = dictionary! {
+            "Type" => "Font", "Subtype" => "Type3", "Resources" => suyos,
+            "CharProcs" => dictionary! { "visible" => visible, "SECRETO-NOMBRE" => secreto },
+            "Encoding" => dictionary! { "Differences" => codigos },
+        };
+        let letra = if aparte {
+            d.add_object(letra).into()
+        } else {
+            Object::from(letra)
+        };
+        let recursos = d.add_object(dictionary! { "Font" => dictionary! { "F" => letra } });
+        let mut hoja = |texto: &str| {
+            let contenido = flujo(&mut d, Dictionary::new(), &format!("/F 9 Tf ({texto}) Tj"));
+            dictionary! { "Contents" => contenido, "Resources" => recursos }
+        };
+        let hojas = vec![hoja("A"), hoja("B")];
+        let pdf = pdf(d, hojas, Dictionary::new());
+
+        let dicho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+        assert_eq!(crate::dudas(), 0);
+        assert!(
+            dicho.contains("VISIBLE") && !dicho.contains("SECRETO"),
+            "{dicho}"
+        );
+        let dicho = todo(&exportar(&pdf, &[(0, 2, 0)]).unwrap());
+        assert!(
+            dicho.contains("SECRETO-FOTO") && !dicho.contains("VISIBLE"),
+            "{dicho}"
+        );
     }
 }

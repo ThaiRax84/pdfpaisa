@@ -4,8 +4,10 @@ use crate::hoja::Agregador;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
-    completo, decodificar, filtros, heredado, lista, nombre, par, parametros, recorrer, resolver,
+    completo, decodificar, diccionario, filtros, heredado, hijo, lista, nombre, par, parametros,
+    recorrer, resolver,
 };
+use crate::letras;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -113,6 +115,10 @@ pub fn limpiar(
             por_redibujar.contains(&pagina),
         )?;
         limpiar_anotaciones(documento, pagina, &conservadas);
+    }
+    // Antes que los recursos: los de un glifo que se va también sobran.
+    let letras_completas = letras::recortar(documento, paginas);
+    for &pagina in paginas {
         recorte.de_pagina(documento, pagina);
     }
     recorte.de_los_demas(documento);
@@ -127,7 +133,7 @@ pub fn limpiar(
     let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
-        dudas: recorte.lecturas.iter().any(sin_leer),
+        dudas: letras_completas || recorte.lecturas.iter().any(sin_leer),
         campos_sin_dibujo,
     })
 }
@@ -206,24 +212,12 @@ pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
     }
 }
 
-fn diccionario(objeto: &Object) -> Option<&Dictionary> {
-    match objeto {
-        Object::Dictionary(diccionario) => Some(diccionario),
-        Object::Stream(flujo) => Some(&flujo.dict),
-        _ => None,
-    }
-}
-
 fn diccionario_mut(objeto: &mut Object) -> Option<&mut Dictionary> {
     match objeto {
         Object::Dictionary(diccionario) => Some(diccionario),
         Object::Stream(flujo) => Some(&mut flujo.dict),
         _ => None,
     }
-}
-
-fn hijo<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> Option<&'a Dictionary> {
-    diccionario(resolver(documento, de.get(clave).ok()?))
 }
 
 fn quitar(diccionario: &mut Dictionary, claves: &[&[u8]]) {
@@ -386,7 +380,8 @@ struct Recorte {
 impl Recorte {
     fn de_pagina(&mut self, documento: &mut Document, pagina: ObjectId) {
         let mut contenidos = documento.get_page_contents(pagina);
-        contenidos.extend(apariencias_sin_recursos(documento, pagina));
+        let apariencias = apariencias(documento, pagina).into_iter();
+        contenidos.extend(apariencias.filter(|&flujo| sin_recursos(documento, flujo)));
         self.recortar(documento, pagina, contenidos);
     }
 
@@ -522,14 +517,11 @@ fn citados(documento: &Document, entrada: &Object) -> Vec<Vec<u8>> {
 /// Flujos que una entrada pinta con los recursos de quien la usa, por no traer los suyos.
 fn pintados(documento: &Document, entrada: &Object) -> Vec<ObjectId> {
     match documento.dereference(entrada) {
-        Ok((Some(id), Object::Stream(flujo))) => {
-            let dibuja = flujo.dict.has(b"PatternType")
-                || nombre(documento, &flujo.dict, b"Subtype") == Some(b"Form");
-            (dibuja && sin_recursos(documento, id))
-                .then_some(id)
-                .into_iter()
-                .collect()
-        }
+        Ok((Some(id), Object::Stream(flujo))) => (se_dibuja(documento, flujo)
+            && sin_recursos(documento, id))
+        .then_some(id)
+        .into_iter()
+        .collect(),
         // Una letra Type3, o un estado gráfico o trama que llega a una letra o a una máscara.
         Ok((_, Object::Dictionary(de))) => {
             let fuente = lista(documento, de, b"Font")
@@ -552,6 +544,11 @@ fn pintados(documento: &Document, entrada: &Object) -> Vec<ObjectId> {
     }
 }
 
+/// Si es una forma o una trama: su contenido se lee como el de una hoja.
+pub fn se_dibuja(documento: &Document, flujo: &Stream) -> bool {
+    flujo.dict.has(b"PatternType") || nombre(documento, &flujo.dict, b"Subtype") == Some(b"Form")
+}
+
 fn glifos(documento: &Document, fuente: &Dictionary) -> Vec<ObjectId> {
     hijo(documento, fuente, b"CharProcs")
         .into_iter()
@@ -565,7 +562,8 @@ fn sin_recursos(documento: &Document, id: ObjectId) -> bool {
     matches!(documento.objects.get(&id), Some(Object::Stream(flujo)) if !flujo.dict.has(b"Resources"))
 }
 
-fn apariencias_sin_recursos(documento: &Document, pagina: ObjectId) -> Vec<ObjectId> {
+/// Los dibujos de las anotaciones de una hoja, en todos sus estados.
+pub fn apariencias(documento: &Document, pagina: ObjectId) -> Vec<ObjectId> {
     let Ok(hoja) = documento.get_dictionary(pagina) else {
         return Vec::new();
     };
@@ -585,7 +583,6 @@ fn apariencias_sin_recursos(documento: &Document, pagina: ObjectId) -> Vec<Objec
             _ => {}
         }
     }
-    flujos.retain(|&flujo| sin_recursos(documento, flujo));
     flujos
 }
 
