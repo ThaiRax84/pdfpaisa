@@ -52,7 +52,7 @@ const DE_TODO_FLUJO: [&[u8]; 11] = [
     b"StructParent",
     b"StructParents",
 ];
-const CATEGORIAS: [&[u8]; 7] = [
+pub const CATEGORIAS: [&[u8]; 7] = [
     b"ColorSpace",
     b"ExtGState",
     b"Font",
@@ -138,8 +138,8 @@ pub fn limpiar(
     })
 }
 
-/// Si el contenido o los recursos de una hoja llevan a un objeto que no existe, sin contar `fuera`, o
-/// si donde va un contenido o una forma hay un diccionario: así deja lopdf un flujo mal escrito.
+/// Si lo que se dibuja en una hoja lleva a un objeto que no existe, o si donde va un contenido o una
+/// forma hay un diccionario: así deja lopdf un flujo mal escrito.
 pub fn falta_algo(documento: &Document, paginas: &[ObjectId], fuera: ObjectId) -> bool {
     let sin_dibujo = |objeto: &Object| resolver(documento, objeto).as_dict().is_ok();
     let mut vistos: HashSet<ObjectId> = paginas.iter().copied().chain([fuera]).collect();
@@ -153,11 +153,15 @@ pub fn falta_algo(documento: &Document, paginas: &[ObjectId], fuera: ObjectId) -
         if partes.into_iter().any(sin_dibujo) {
             return true;
         }
+        let apariencias = lista(documento, hoja, b"Annots")
+            .iter()
+            .filter_map(|nota| diccionario(resolver(documento, nota))?.get(b"AP").ok());
         pendientes.extend(contenido.into_iter().chain(hoja.get(b"Resources").ok()));
+        pendientes.extend(apariencias);
     }
     while !pendientes.is_empty() {
         let mut citados = Vec::new();
-        let mut falta = false;
+        let mut falta = lleva_fuera(&pendientes, fuera);
         recorrer(pendientes, |objeto| {
             citados.extend(objeto.as_reference().ok().filter(|&id| vistos.insert(id)));
             let formas = diccionario(objeto).and_then(|de| hijo(documento, de, b"XObject"));
@@ -175,6 +179,22 @@ pub fn falta_algo(documento: &Document, paginas: &[ObjectId], fuera: ObjectId) -
             .collect();
     }
     false
+}
+
+/// Si algo de `objetos` apunta a `fuera`, que es a donde lleva lo que no salió. Las propiedades de un
+/// contenido no cuentan: no se dibujan.
+fn lleva_fuera(objetos: &[&Object], fuera: ObjectId) -> bool {
+    let es_fuera = |objeto: &Object| objeto.as_reference().is_ok_and(|id| id == fuera);
+    let (mut todas, mut de_propiedades) = (0, 0);
+    recorrer(objetos.iter().copied(), |objeto| {
+        todas += usize::from(es_fuera(objeto));
+        let propiedades = diccionario(objeto)
+            .and_then(|de| de.get(b"Properties").ok())
+            .and_then(diccionario);
+        let suyas = propiedades.into_iter().flat_map(Dictionary::iter);
+        de_propiedades += suyas.filter(|(_, una)| es_fuera(una)).count();
+    });
+    todas > de_propiedades
 }
 
 pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
@@ -482,6 +502,12 @@ fn elegir(
     }
     for categoria in CATEGORIAS {
         let Some(todos) = hijo(documento, recursos, categoria) else {
+            // Si no lleva a ningún objeto se deja así, para que se note que falta.
+            if let Ok(&Object::Reference(suelta)) = recursos.get(categoria)
+                && !documento.objects.contains_key(&suelta)
+            {
+                elegidos.set(categoria, suelta);
+            }
             continue;
         };
         let suyos: Dictionary = match usados {

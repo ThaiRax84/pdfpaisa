@@ -660,3 +660,67 @@ fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
         );
     }
 }
+
+/// Dos hojas; la primera dibuja una foto y la segunda, otra. `nodo` va en el nodo de las hojas,
+/// `primera` en la primera y `suelto` es el objeto 9. El 10 está entre las notas de la segunda.
+fn con_dos_fotos(nodo: &str, primera: &str, suelto: &str) -> Vec<u8> {
+    let foto = |numero, dice: &str| {
+        let largo = dice.len();
+        format!(
+            "{numero} 0 obj\n<< /Subtype /Image /Length {largo} >>\nstream\n{dice}\nendstream\nendobj\n"
+        )
+    };
+    let dibuja = |numero, nombre| {
+        format!("{numero} 0 obj\n<< /Length 6 >>\nstream\n/{nombre} Do\nendstream\nendobj\n")
+    };
+    let partes = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into(),
+        format!("2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 99 99] {nodo} >>\nendobj\n"),
+        format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R {primera} >>\nendobj\n"),
+        dibuja(4, "Una"),
+        "5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources 2 0 R /Annots [10 0 R] >>\nendobj\n".into(),
+        dibuja(6, "Dos"),
+        foto(7, "FOTO"),
+        foto(8, "SECRETO"),
+        format!("9 0 obj\n{suelto}\nendobj\n"),
+        foto(10, "NOTA"),
+    ];
+    escribir(&partes.each_ref().map(String::as_str)).into_bytes()
+}
+
+const LAS_DOS_FOTOS: &str = "/XObject << /Una 7 0 R /Dos 8 0 R /Resources 2 0 R >>";
+
+#[test]
+fn unos_recursos_escritos_en_el_arbol_de_paginas_salen_con_su_hoja() {
+    let en_la_hoja = format!("/Resources 3 0 R {LAS_DOS_FOTOS}");
+    let forma = "<< /Subtype /Form /BBox [0 0 9 9] /Resources 2 0 R /Length 6 >>\nstream\n/Una Do\nendstream";
+    let de_una_forma = "/Resources << /XObject << /Una 9 0 R >> >>";
+    for (nodo, primera, suelto) in [
+        (LAS_DOS_FOTOS, "/Resources 2 0 R", "null"),
+        ("", en_la_hoja.as_str(), "null"),
+        (LAS_DOS_FOTOS, de_una_forma, forma),
+    ] {
+        let hecho = exportar(&con_dos_fotos(nodo, primera, suelto), &[(0, 1, 0)]).unwrap();
+        let dicho = todo(&hecho);
+        assert!(dicho.contains("FOTO"), "{primera}\n{dicho}");
+        assert!(!dicho.contains("SECRETO"), "{primera}\n{dicho}");
+        assert_eq!(crate::dudas(), 0, "{primera}");
+    }
+}
+
+#[test]
+fn lo_que_se_queda_sin_su_objeto_da_dudas() {
+    let foto = "<< /Type /Page /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream";
+    let sello = "/Annots [<< /Subtype /Stamp /Rect [0 0 9 9] /AP << /N 10 0 R >> >>]";
+    for (primera, suelto) in [
+        ("/Resources << /XObject 2 0 R >>", "null"),
+        ("/Una 7 0 R /Resources << /XObject 3 0 R >>", "null"),
+        ("/Resources << /XObject << /Una 9 0 R >> >>", foto),
+        ("/Resources << /XObject << /Una 10 0 R >> >>", "null"),
+        (sello, "null"),
+    ] {
+        let pdf = con_dos_fotos("/Una 7 0 R /Dos 8 0 R", primera, suelto);
+        assert!(!todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap()).contains("SECRETO"));
+        assert_eq!(crate::dudas(), 1, "{primera} {suelto}");
+    }
+}

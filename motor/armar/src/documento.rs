@@ -1,6 +1,7 @@
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
 use crate::lectura::nombre;
+use crate::limpieza::CATEGORIAS;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -439,6 +440,8 @@ struct Copia<'a> {
     nuevos: HashMap<ObjectId, ObjectId>,
     // Anotaciones de la página repetida que se está copiando: mandan sobre `nuevos`.
     propios: HashMap<ObjectId, ObjectId>,
+    // Los objetos del árbol de páginas que además son los recursos de algo.
+    recursos: HashMap<ObjectId, ObjectId>,
     pendientes: Vec<(ObjectId, ObjectId)>,
     // Las anotaciones de las hojas elegidas; las demás del archivo no salen.
     salen: HashSet<ObjectId>,
@@ -464,6 +467,7 @@ impl<'a> Copia<'a> {
             destino,
             nuevos,
             propios: HashMap::new(),
+            recursos: HashMap::new(),
             pendientes: Vec::new(),
             salen: anotaciones_de(&fuente.documento, &elegidas)
                 .into_iter()
@@ -592,7 +596,11 @@ impl<'a> Copia<'a> {
             // Un campo trae en `Kids` sus demás casillas, que pueden estar en páginas que no
             // salen. Nada más de lo que alcanza una página usa esa clave.
             Object::Dictionary(diccionario) => {
-                let mut diccionario = diccionario.clone();
+                let mut diccionario = if self.recursos.contains_key(&origen) {
+                    solo_recursos(diccionario)
+                } else {
+                    diccionario.clone()
+                };
                 diccionario.remove(b"Kids");
                 Some(self.diccionario(&diccionario).into())
             }
@@ -630,8 +638,29 @@ impl<'a> Copia<'a> {
     fn diccionario(&mut self, origen: &Dictionary) -> Dictionary {
         origen
             .iter()
-            .map(|(clave, valor)| (clave.clone(), self.traducir(valor)))
+            .map(|(clave, valor)| (clave.clone(), self.valor(clave, valor)))
             .collect()
+    }
+
+    // Lo que hace falta para dibujar no puede llevar al árbol de páginas, aunque la hoja salga: ahí
+    // se limpia como hoja. De unos recursos se copia aparte lo suyo; de lo demás se avisa.
+    fn valor(&mut self, clave: &[u8], valor: &Object) -> Object {
+        let en_el_arbol = match self.origen.dereference(valor) {
+            Ok((id, objeto)) if es_del_arbol(objeto) => id,
+            _ => None,
+        };
+        match en_el_arbol {
+            Some(id) if clave == b"Resources" => {
+                let nuevo = *self.recursos.entry(id).or_insert_with(|| {
+                    let nuevo = self.destino.new_object_id();
+                    self.pendientes.push((id, nuevo));
+                    nuevo
+                });
+                nuevo.into()
+            }
+            Some(_) if CATEGORIAS.contains(&clave) => self.fuera.into(),
+            _ => self.traducir(valor),
+        }
     }
 
     fn copiar_capas(&mut self, capas: &mut Capas) {
@@ -695,6 +724,14 @@ fn anotaciones_de(documento: &Document, paginas: &[ObjectId]) -> Vec<ObjectId> {
         .filter_map(|(_, lista)| lista.as_array().ok())
         .flatten()
         .filter_map(|x| x.as_reference().ok())
+        .collect()
+}
+
+fn solo_recursos(de: &Dictionary) -> Dictionary {
+    let es_suya = |clave: &[u8]| clave == b"ProcSet" || CATEGORIAS.contains(&clave);
+    de.iter()
+        .filter(|(clave, _)| es_suya(clave))
+        .map(|(clave, valor)| (clave.clone(), valor.clone()))
         .collect()
 }
 
