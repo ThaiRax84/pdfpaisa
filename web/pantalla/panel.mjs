@@ -23,6 +23,9 @@ const ROTULOS = {
   pagina: (numero, total) => `Página ${numero} de ${total}`,
 };
 
+// Lo que dice cada texto cuando no se sabe qué número sigue.
+const SIN_NUMERO = { numero: 'Número', total: 'Número y total', pagina: 'Página, número y total' };
+
 // Donde puede haber un error: cada uno tiene su lugar junto al campo.
 const CON_ERROR = ['elegidas', 'cada', 'rangos', 'num-inicio', 'num-tam', 'marca-texto'];
 // Por identificador del campo, el menor y el mayor que admite.
@@ -260,6 +263,16 @@ export function crearPanel({ leer, hacer, lamina }) {
     $('#ayuda-rangos').textContent = ocupada ? '' : (falta ?? ayudaDe(opciones));
   }
 
+  // Cada texto se muestra como lo llevará la primera hoja.
+  function pintarFormas({ inicio }, { salidas, error }) {
+    const ultimo = inicio + salidas.flat().length - 1;
+    for (const opcion of $('#num-forma').options) {
+      const formato = FORMATOS[opcion.value];
+      opcion.textContent =
+        error || Number.isNaN(inicio) ? SIN_NUMERO[formato] : ROTULOS[formato](inicio, ultimo);
+    }
+  }
+
   function pintarCerca(opciones, mesa, { salidas, sellos }) {
     const van = salidas.flat();
     const cerca = $('#cerca');
@@ -290,6 +303,7 @@ export function crearPanel({ leer, hacer, lamina }) {
     $('#marcar').checked = opciones.marcar;
     $('#o-tam').textContent = `${opciones.marcaTam} pt`;
     $('#o-opa').textContent = `${opciones.marcaOpa} %`;
+    pintarFormas(opciones, plan);
     if (opciones.numerar) pintarCerca(opciones, mesa, plan);
     const faltan = porAbrir > 0 || Boolean(abriendo);
     bajar.disabled = faltan || !plan.vale;
