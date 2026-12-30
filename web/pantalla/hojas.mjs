@@ -88,14 +88,13 @@ function repartoDe({ salidas, error }, { formato, modo }) {
 }
 
 // Las imágenes de las hojas: se piden al acercarse a la vista y se conservan las más cercanas.
-function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alMostrarFijada, alFallar }) {
+function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alFallar }) {
   const medidas = new Map(); // de cada página, en puntos y sin el giro de la mesa
   const imagenes = new Map();
   const pendientes = new Map();
   const cercanas = new Set();
   const rotas = new Set();
   const avisados = new Set();
-  let fijada;
 
   const observador = new IntersectionObserver(
     (entradas) => {
@@ -129,14 +128,9 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alMostrarFijada, al
     const lugares = new Map(leer().mesa.hojas.map((hoja, i) => [hoja.clave, { hoja, i }]));
     const vistas = [...cercanas].filter((clave) => lugares.has(clave));
     const centro = vistas.reduce((suma, clave) => suma + lugares.get(clave).i, 0) / (vistas.length || 1);
-    const lejania = (clave) => {
-      if (clave === fijada) return -1;
-      return lugares.has(clave) ? Math.abs(lugares.get(clave).i - centro) : Number.MAX_SAFE_INTEGER;
-    };
-    const queridas = [...new Set([...vistas, fijada])]
-      .filter((clave) => lugares.has(clave))
-      .sort((a, b) => lejania(a) - lejania(b))
-      .slice(0, CONSERVADAS);
+    const lejania = (clave) =>
+      lugares.has(clave) ? Math.abs(lugares.get(clave).i - centro) : Number.MAX_SAFE_INTEGER;
+    const queridas = vistas.sort((a, b) => lejania(a) - lejania(b)).slice(0, CONSERVADAS);
     for (const clave of queridas) {
       if (!imagenes.has(clave) && !pendientes.has(clave) && !rotas.has(clave)) cargar(lugares.get(clave).hoja);
     }
@@ -156,35 +150,42 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alMostrarFijada, al
     return { ok: true, medida: medidas.get(clave) };
   }
 
-  async function dibujar(hoja, signal) {
+  // `comoVa` recibe la medida ya sabida y dice cuántos pixeles lleva cada punto y si urge.
+  async function dibujar(hoja, comoVa, signal) {
     const medido = await medir(hoja);
     if (signal.aborted) return CANCELADO;
     if (!medido.ok) return medido;
-    const { medida } = medido;
-    const nodo = nodoDe(hoja.clave);
-    const { top, bottom } = nodo.getBoundingClientRect();
-    const pixeles = nodo.clientWidth * Math.min(devicePixelRatio, 2);
-    const ancho = anchoAPpp(medida, (pixeles * 72) / medida.ancho);
-    const aLaVista = bottom > 0 && top < innerHeight;
+    const { escala, aLaVista } = comoVa(medido.medida);
+    const ancho = anchoAPpp(medido.medida, 72 * escala);
     const dibujo = await pedidos.dibujar(hoja.archivo, hoja.pagina, ancho, { aLaVista, signal });
+    if (signal.aborted) return CANCELADO;
     if (!dibujo.ok) return dibujo;
-    return { ok: true, imagen: await aImagen(dibujo, 'png') };
+    try {
+      return { ok: true, imagen: await aImagen(dibujo, 'png') };
+    } catch (error) {
+      console.error(error);
+      return { ok: false, error: 'sin-imagen' };
+    }
   }
 
   async function cargar(hoja) {
     const { clave, archivo } = hoja;
     const control = new AbortController();
+    const comoMiniatura = (medida) => {
+      const nodo = nodoDe(clave);
+      const { top, bottom } = nodo.getBoundingClientRect();
+      return {
+        escala: (nodo.clientWidth * Math.min(devicePixelRatio, 2)) / medida.ancho,
+        aLaVista: bottom > 0 && top < innerHeight,
+      };
+    };
     pendientes.set(clave, control);
-    const hecha = await dibujar(hoja, control.signal).catch((error) => {
-      console.error(error);
-      return { ok: false, error: 'sin-imagen' };
-    });
+    const hecha = await dibujar(hoja, comoMiniatura, control.signal);
     if (control.signal.aborted) return;
     pendientes.delete(clave);
     if (hecha.ok) {
       imagenes.set(clave, URL.createObjectURL(hecha.imagen));
       alCambiar(clave);
-      if (clave === fijada) alMostrarFijada();
       if (imagenes.size > CONSERVADAS) repartir();
     } else if (hecha.error !== 'cancelado') {
       rotas.add(clave);
@@ -194,25 +195,15 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alMostrarFijada, al
     }
   }
 
-  const de = (clave) => ({ medida: medidas.get(clave) ?? CARTA, url: imagenes.get(clave) });
-
   return {
-    de,
-    medir,
+    de: (clave) => ({ medida: medidas.get(clave) ?? CARTA, url: imagenes.get(clave) }),
+    dibujar,
     observar: (nodo) => observador.observe(nodo),
     retirar(nodo) {
       const { clave } = nodo.dataset;
       observador.unobserve(nodo);
       cercanas.delete(clave);
       cortar(clave);
-    },
-    // Una hoja que se muestra fuera de la mesa no se suelta aunque quede lejos.
-    fijar({ clave }) {
-      if (fijada !== clave) {
-        fijada = clave;
-        repartir();
-      }
-      return imagenes.has(clave) ? de(clave) : undefined;
     },
     olvidar(archivo) {
       const suyas = (claves) => [...claves].filter((clave) => clave.startsWith(`${archivo}:`));
@@ -226,8 +217,51 @@ function crearMiniaturas({ pedidos, leer, nodoDe, alCambiar, alMostrarFijada, al
       for (const clave of [...pendientes.keys()]) cortar(clave);
       for (const url of imagenes.values()) URL.revokeObjectURL(url);
       for (const guardado of [medidas, imagenes, cercanas, rotas, avisados]) guardado.clear();
-      fijada = undefined;
     },
+  };
+}
+
+// Una hoja dibujada a su tamaño en la pantalla, no ampliada de su miniatura. De a una: al pedir otra,
+// la anterior se cancela y se suelta.
+function crearNitida({ miniaturas, alCambiar }) {
+  let actual = {};
+
+  function soltar() {
+    actual.control?.abort();
+    URL.revokeObjectURL(actual.url);
+    actual = {};
+  }
+
+  // `escalaPara` recibe la medida de la hoja y dice cuánto mide en la pantalla cada uno de sus puntos.
+  // Si es la misma y al mismo tamaño, se queda la que hay.
+  async function pedir(hoja, escalaPara) {
+    const { clave } = hoja;
+    const pixeles = (medida) => escalaPara(medida) * devicePixelRatio;
+    const escala = pixeles(miniaturas.de(clave).medida);
+    if (actual.clave === clave && actual.escala === escala) return;
+    soltar();
+    const este = { clave, escala, control: new AbortController() };
+    actual = este;
+    const comoVa = (medida) => ({ escala: pixeles(medida), aLaVista: true });
+    const hecha = await miniaturas.dibujar(hoja, comoVa, este.control.signal);
+    if (actual !== este) return;
+    if (!hecha.ok) return console.error(`Sin la hoja ${clave} nítida: ${hecha.error}`);
+    este.url = URL.createObjectURL(hecha.imagen);
+    alCambiar();
+  }
+
+  // Mientras llega se usa su miniatura.
+  function de({ clave }) {
+    const { medida, url } = miniaturas.de(clave);
+    return { medida, url: (actual.clave === clave && actual.url) || url };
+  }
+
+  return {
+    pedir,
+    de,
+    soltar,
+    // Cambió la miniatura de una hoja.
+    cambio: (clave) => actual.clave === clave && alCambiar(),
   };
 }
 
@@ -347,20 +381,15 @@ function crearArrastre({ lista, superficie, leer, hacer, nodoDe }) {
   return { acabaDeArrastrar: () => acabaDeArrastrar };
 }
 
-function crearVisor({ pedidos, leer, miniaturas, sellar, hacer }) {
+function crearVisor({ leer, miniaturas, sellar, hacer }) {
   const dialogo = document.querySelector('#d-ver');
   const caja = document.querySelector('#ver-hoja');
+  const nitida = crearNitida({ miniaturas, alCambiar: pintar });
   let lugar = 0;
-  let nitida;
-  let control = new AbortController();
 
-  function soltar() {
-    control.abort();
-    URL.revokeObjectURL(nitida);
-  }
-
-  function pintar(hoja, url) {
-    const { medida } = miniaturas.de(hoja.clave);
+  function pintar() {
+    const hoja = leer().mesa.hojas[lugar];
+    const { medida, url } = nitida.de(hoja);
     const vista = comoSeVe(medida, hoja.giro);
     const svg = copiaDe('t-ver');
     svg.setAttribute('viewBox', `0 0 ${vista.ancho} ${vista.alto}`);
@@ -372,20 +401,11 @@ function crearVisor({ pedidos, leer, miniaturas, sellar, hacer }) {
     caja.replaceChildren(svg);
   }
 
-  // Primero la miniatura y, en cuanto está, la hoja dibujada al tamaño del diálogo.
-  async function afinar(hoja, signal) {
-    const medido = await miniaturas.medir(hoja);
-    if (!medido.ok || signal.aborted) return;
-    const vista = comoSeVe(medido.medida, hoja.giro);
-    const escala = Math.min(caja.clientWidth / vista.ancho, caja.clientHeight / vista.alto);
-    const ancho = anchoAPpp(medido.medida, 72 * escala * devicePixelRatio);
-    const dibujo = await pedidos.dibujar(hoja.archivo, hoja.pagina, ancho, { aLaVista: true, signal });
-    if (!dibujo.ok) return;
-    const imagen = await aImagen(dibujo, 'png');
-    if (signal.aborted) return;
-    nitida = URL.createObjectURL(imagen);
-    pintar(hoja, nitida);
-  }
+  // Lo que mide cada punto cuando la hoja llena el diálogo.
+  const escalaCon = (giro) => (medida) => {
+    const vista = comoSeVe(medida, giro);
+    return Math.min(caja.clientWidth / vista.ancho, caja.clientHeight / vista.alto);
+  };
 
   function ver(cual) {
     const { mesa, archivos } = leer();
@@ -393,14 +413,12 @@ function crearVisor({ pedidos, leer, miniaturas, sellar, hacer }) {
     if (!total) return;
     lugar = (cual + total) % total;
     const hoja = mesa.hojas[lugar];
-    soltar();
-    control = new AbortController();
     const { nombre } = archivos.get(hoja.archivo);
     document.querySelector('#ver-titulo').textContent =
       `Hoja ${lugar + 1} de ${total}. ${nombre}, hoja ${hoja.pagina}`;
-    pintar(hoja, miniaturas.de(hoja.clave).url);
     if (!dialogo.open) dialogo.showModal();
-    afinar(hoja, control.signal);
+    nitida.pedir(hoja, escalaCon(hoja.giro));
+    pintar();
   }
 
   dialogo.addEventListener('click', ({ target }) => {
@@ -412,12 +430,14 @@ function crearVisor({ pedidos, leer, miniaturas, sellar, hacer }) {
     if (key === 'ArrowRight') ver(lugar + 1);
   });
   dialogo.addEventListener('close', () => {
-    soltar();
+    nitida.soltar();
     caja.replaceChildren();
     hacer('ver-cerrado', leer().mesa.hojas[lugar]?.clave);
   });
 
-  return { ver, cerrar: () => dialogo.close() };
+  addEventListener('resize', () => dialogo.open && ver(lugar));
+
+  return { ver, cerrar: () => dialogo.close(), cambio: nitida.cambio };
 }
 
 // La sucesión más larga de nodos que ya van en orden: esos no se mueven.
@@ -522,12 +542,16 @@ export function crearHojas({ pedidos, leer, hacer }) {
     pedidos,
     leer,
     nodoDe,
-    alCambiar: repintar,
-    alMostrarFijada: () => hacer('lamina'),
+    alCambiar(clave) {
+      repintar(clave);
+      visor.cambio(clave);
+      deCerca.cambio(clave);
+    },
     alFallar: (archivo, error) => hacer('fallo-de-dibujo', { archivo, error }),
   });
   const arrastre = crearArrastre({ lista, superficie, leer, hacer, nodoDe });
-  const visor = crearVisor({ pedidos, leer, miniaturas, sellar, hacer });
+  const visor = crearVisor({ leer, miniaturas, sellar, hacer });
+  const deCerca = crearNitida({ miniaturas, alCambiar: () => hacer('lamina') });
 
   // El lugar con el que la hoja se numera; sin reparto válido, el que tiene en la mesa.
   function puestoDe({ clave }, i) {
@@ -676,14 +700,21 @@ export function crearHojas({ pedidos, leer, hacer }) {
     pintar,
     repintar,
     ver: (clave) => visor.ver(lugares.get(clave) ?? 0),
-    // Imagen y medida de una hoja para mostrarla en otro lado; nada mientras no estén.
-    lamina: (hoja) => miniaturas.fijar(hoja),
+    // Medida e imagen de una hoja para verla en otro lado, donde cada punto suyo mide `escala`.
+    lamina(hoja, escala) {
+      deCerca.pedir(hoja, () => escala);
+      return deCerca.de(hoja);
+    },
     enfocar: (clave) => nodos.get(clave)?.focus({ preventScroll: true }),
     asomar: (clave) => nodos.get(clave)?.scrollIntoView({ block: 'nearest' }),
     tieneFoco: () => lista.contains(document.activeElement),
-    olvidar: miniaturas.olvidar,
+    olvidar(archivo) {
+      miniaturas.olvidar(archivo);
+      deCerca.soltar();
+    },
     vaciar() {
       visor.cerrar();
+      deCerca.soltar();
       for (const clave of [...nodos.keys()]) retirar(clave);
       miniaturas.vaciar();
     },

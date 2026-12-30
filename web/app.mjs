@@ -525,7 +525,10 @@ const ACCIONES = {
   'quitar-doc': quitarDocumento,
   'elegir-doc': elegirDocumento,
   teclas: () => $('#d-teclas').showModal(),
-  panel: () => panel.abrir(!panel.abierto()),
+  panel() {
+    panel.abrir(!panel.abierto());
+    panel.pintar(planActual());
+  },
   opciones: cambiarOpciones,
   descargar: bajar,
   'otra-vez': bajar,

@@ -223,7 +223,7 @@ const rotuloDeBajar = ({ formato }, salidas) => {
   return total === 1 ? `Descargar 1 ${tipo}` : `Descargar ${total} ${tipo} en un ZIP`;
 };
 
-// `lamina` entrega la imagen y la medida de una hoja, o nada mientras las consigue.
+// `lamina` entrega la medida y la imagen de una hoja dibujada a esa escala, y avisa si llega otra mejor.
 export function crearPanel({ leer, hacer, lamina }) {
   const $ = (selector) => document.querySelector(selector);
   const formulario = $('#opciones');
@@ -262,19 +262,21 @@ export function crearPanel({ leer, hacer, lamina }) {
 
   function pintarCerca(opciones, mesa, { salidas, sellos }) {
     const van = salidas.flat();
-    if (!van.length) return;
+    const cerca = $('#cerca');
+    // Con el panel cerrado no mide nada.
+    if (!van.length || !cerca.clientWidth) return;
     const elegida = van.findIndex(({ clave }) => mesa.elegidas.has(clave));
     const orden = elegida >= 0 ? elegida : Math.min(1, van.length - 1);
     const hoja = van[orden];
-    const dibujo = lamina(hoja);
-    if (!dibujo) return;
+    const dibujo = lamina(hoja, cerca.clientWidth / CERCA.ancho);
     const medida = comoSeVe(dibujo.medida, hoja.giro);
     const x = { i: 0, c: medida.ancho / 2 - CERCA.ancho / 2, d: medida.ancho - CERCA.ancho }[opciones.lugar[1]];
     const y = opciones.lugar[0] === 'a' ? 0 : medida.alto - CERCA.alto;
-    const cerca = $('#cerca');
     cerca.setAttribute('viewBox', `${x} ${y} ${CERCA.ancho} ${CERCA.alto}`);
     pintarPagina(cerca.querySelector('.c'), dibujo.medida, hoja.giro, dibujo.url);
-    pintarSellos(cerca.querySelector('.s'), sellos, medida, { orden, total: van.length });
+    // Igual que en la mesa: sin imagen no lleva número ni marca.
+    const puesto = dibujo.url && { orden, total: van.length };
+    pintarSellos(cerca.querySelector('.s'), sellos, medida, puesto);
     $('#cerca-pie').textContent = `Hoja ${mesa.hojas.indexOf(hoja) + 1} de cerca`;
   }
 
@@ -325,6 +327,9 @@ export function crearPanel({ leer, hacer, lamina }) {
     evento.preventDefault();
     if (!bajar.disabled) hacer('descargar');
   });
+
+  // Con otro tamaño de pantalla o de zoom, la hoja de cerca se vuelve a dibujar.
+  addEventListener('resize', () => hacer('lamina'));
 
   return {
     pintar,
