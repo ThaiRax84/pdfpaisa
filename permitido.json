@@ -5,7 +5,7 @@
     { "pieza": "armar", "nombre": "lopdf", "version": "=0.48.0", "porOmision": false, "funciones": [] },
     { "pieza": "dibujar", "nombre": "hayro", "version": "=0.10.0", "porOmision": true, "funciones": [] }
   ],
-  "ligas": ["github.com"],
+  "ligas": ["github.com", "scripts.sil.org"],
   "encabezados": [
     "/*",
     "  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src blob: data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
