@@ -257,11 +257,11 @@ async function casoUno(pagina) {
   await arrastrar(pagina, hoja(5), hoja(1));
   const quedan = await pagina.evaluar(HOJAS);
   assert.deepEqual(quedan.map((nombre) => nombre.replace(/^Hoja \d de 5, /, '')), [
-    'archivo C, hoja 1',
-    'archivo A, hoja 1',
-    'archivo A, hoja 3',
-    'archivo B, hoja 1, girada a la derecha',
-    'archivo B, hoja 2',
+    'hoja 1 de Foto.png',
+    'hoja 1 de Uno.pdf',
+    'hoja 3 de Uno.pdf',
+    'hoja 1 de Dos.pdf, girada a la derecha',
+    'hoja 2 de Dos.pdf',
   ]);
   const { nombre, bytes } = await bajar(() => clic(pagina, '#descargar'));
   assert.equal(nombre, 'PDF unido.pdf');
@@ -1000,10 +1000,10 @@ test('26. al agregar con el teclado el foco pasa a la primera hoja nueva, si nad
 
   await elegirConTeclado('.hoja-entrada .fuerte', archivo('Uno.pdf', pdfDePaginas([[300, 400], [310, 400]])));
   await pagina.evaluar(CON_HOJAS(2));
-  assert.equal(await enfocado(), 'Hoja 1 de 2, archivo A, hoja 1');
+  assert.equal(await enfocado(), 'Hoja 1 de 2, hoja 1 de Uno.pdf');
   await elegirConTeclado('.generales [data-accion="agregar"]', archivo('Dos.pdf', pdfDePaginas([[320, 400], [330, 400]])));
   await pagina.evaluar(CON_HOJAS(4));
-  assert.equal(await enfocado(), 'Hoja 3 de 4, archivo B, hoja 1');
+  assert.equal(await enfocado(), 'Hoja 3 de 4, hoja 1 de Dos.pdf');
 
   await pagina.evaluar(`window.retener = 'abrir'; delete document.documentElement.dataset.pedido`);
   await elegirConTeclado('.generales [data-accion="agregar"]', archivo('Tres.pdf', pdfDePaginas([[340, 400]])));
@@ -1018,6 +1018,23 @@ test('26. al agregar con el teclado el foco pasa a la primera hoja nueva, si nad
   await elegirArchivos(otra, [archivo('Uno.pdf', pdfDePaginas([[300, 400]]))], 1);
   await otra.evaluar(hasta(`document.querySelector('#dicho').textContent === 'Se agregó 1 hoja.'`));
   assert.equal(await otra.evaluar('document.activeElement === document.body'), true);
+});
+
+test('27. la hoja dice el nombre completo de su archivo, su giro, su corte y si no se descarga', async () => {
+  const pagina = await abrir();
+  const nombre = `<b>${'m'.repeat(300)}</b>\r\npartida.pdf`;
+  await meter(pagina, nombre, pdfDePaginas([[300, 400], [310, 400], [320, 400], [330, 400]]));
+  await pagina.evaluar(CON_HOJAS(4));
+  await clic(pagina, hoja(2));
+  await clic(pagina, '[data-accion="girar-der"]');
+  await escribir(pagina, '#rangos', '1-2, 3');
+  assert.deepEqual(await pagina.evaluar(HOJAS), [
+    `Hoja 1 de 4, hoja 1 de ${nombre}, va en el PDF 1`,
+    `Hoja 2 de 4, hoja 2 de ${nombre}, girada a la derecha, va en el PDF 1`,
+    `Hoja 3 de 4, hoja 3 de ${nombre}, va en el PDF 2`,
+    `Hoja 4 de 4, hoja 4 de ${nombre}, no se descarga`,
+  ]);
+  assert.equal(await pagina.evaluar(`document.querySelectorAll('.hoja b').length`), 4);
 });
 
 test('8. nada se pidió a otro sitio y no quedan cookies ni almacenamiento', async () => {

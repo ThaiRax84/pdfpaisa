@@ -575,7 +575,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
   function datosDe(hoja, i) {
     const { mesa, foco, archivos } = leer();
     const { clave, pagina, giro } = hoja;
-    const { letra, clase } = archivos.get(hoja.archivo);
+    const { nombre, letra, clase } = archivos.get(hoja.archivo);
     const n = mesa.hojas.length;
     const suyo = reparto.orden.get(clave);
     const puesto = puestoDe(hoja, i);
@@ -595,7 +595,7 @@ export function crearHojas({ pedidos, leer, hacer }) {
         cuantas: n,
         elegida,
         conFoco: clave === foco,
-        nombre: `Hoja ${i + 1} de ${n}, archivo ${letra}, hoja ${pagina}${GIRADA[giro]}${enCual}${fuera}`,
+        nombre: `Hoja ${i + 1} de ${n}, hoja ${pagina} de ${nombre}${GIRADA[giro]}${enCual}${fuera}`,
         noVa: !puesto && !(reparto.modo === 'elegidas' && !mesa.elegidas.size),
         sigue: Boolean(suyo) && !suyo.ultima,
         corte: reparto.conCortes && Boolean(suyo?.ultima) && i < n - 1,
