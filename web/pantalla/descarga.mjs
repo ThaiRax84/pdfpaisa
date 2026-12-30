@@ -49,6 +49,12 @@ export function crearDescarga({ pedidos, avisos }) {
     document.body.classList.toggle('hecho', cual === 'hecho' || cual === 'revisa');
   }
 
+  // El botón que se acaba de usar se esconde: el foco pasa a «Cancelar».
+  function mostrarArmando() {
+    mostrar('armando');
+    $('[data-accion="cancelar-armado"]').focus();
+  }
+
   // Sin total, la barra no promete cuánto falta.
   function avance(texto, hechas, total) {
     $('#armando-texto').textContent = texto;
@@ -70,7 +76,7 @@ export function crearDescarga({ pedidos, avisos }) {
     $('[data-accion="descargar-ya"]').focus();
     return new Promise((listo) => {
       aceptar = () => {
-        mostrar('armando');
+        mostrarArmando();
         listo(true);
       };
       corte.addEventListener('abort', () => listo(false), { once: true });
@@ -172,9 +178,8 @@ export function crearDescarga({ pedidos, avisos }) {
     actual.abort();
     actual = new AbortController();
     const corte = actual.signal;
-    mostrar('armando');
+    mostrarArmando();
     avance(queArma(trabajo));
-    $('[data-accion="cancelar-armado"]').focus();
     const hecho = await intentar(trabajo, corte);
     if (corte.aborted) return;
     if (hecho.ok) return entregar(hecho);
