@@ -1,5 +1,5 @@
-// La mesa en un Chrome de verdad: dibujo, imágenes, exportar y empacar. Pide dist/ ya construido.
-// `armar.wasm` todavía no tiene exportar ni empacar: en los workers se cambia por uno de mentira.
+// La mesa en un Chrome de verdad con el motor real: dibujo, imágenes, exportar y empacar. Pide dist/
+// ya construido.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -10,107 +10,8 @@ import { createInterface } from 'node:readline';
 import { after, before, test } from 'node:test';
 import { RAIZ } from '../herramientas/comun.mjs';
 import { abrirChrome } from './chrome.mjs';
-import { pdfDePaginas } from './telefono/pdf.mjs';
-
-// Sigue la tabla de la parte `unir`. Cada salida es un JSON de lo que recibió.
-// Viaja como texto a cada worker: no puede usar nada de fuera.
-function armarDeMentira() {
-  const Real = WebAssembly.Instance;
-  const falso = () => {
-    const memory = new WebAssembly.Memory({ initial: 1 });
-    const archivos = [];
-    const salidas = [];
-    const hechas = [];
-    const zip = [];
-    let libre = 16;
-    let numerado = null;
-    let marcado = null;
-    let siguiente;
-    // Crecer separa el ArrayBuffer anterior, igual que en el motor de verdad.
-    const reservar = (largo) => {
-      const puntero = libre;
-      libre += largo;
-      const falta = libre - memory.buffer.byteLength;
-      if (falta > 0) memory.grow(Math.ceil(falta / 65536));
-      return puntero;
-    };
-    const leer = (puntero, largo) => new Uint8Array(memory.buffer, puntero, largo).slice();
-    const texto = (puntero, largo) => new TextDecoder().decode(leer(puntero, largo));
-    const dejar = (valor) => {
-      const bytes = new TextEncoder().encode(JSON.stringify(valor));
-      const puntero = reservar(bytes.length);
-      new Uint8Array(memory.buffer, puntero, bytes.length).set(bytes);
-      hechas.push([puntero, bytes.length]);
-    };
-    const agregar = (archivo, paginas) => {
-      archivos.push({ ...archivo, paginas });
-      return paginas;
-    };
-    return {
-      memory,
-      reservar,
-      contar: () => -1,
-      agregar_pdf(puntero, largo) {
-        const escrito = texto(puntero, largo);
-        const error = escrito.match(/error=(-\d)/)?.[1];
-        if (error) return Number(error);
-        const formulario = escrito.includes('formulario');
-        return agregar({ tipo: 'pdf', formulario }, Number(escrito.match(/paginas=(\d+)/)[1]));
-      },
-      agregar_jpg(puntero, largo) {
-        return agregar({ tipo: 'jpg', bytes: [...leer(puntero, largo)] }, 1);
-      },
-      agregar_pixeles(puntero, largo, ancho, alto) {
-        if (largo !== ancho * alto * 4) return -8;
-        const primero = [...leer(puntero, 4)];
-        return agregar({ tipo: 'pixeles', ancho, alto, primero }, 1);
-      },
-      formularios: () => Number(archivos.some((archivo) => archivo.formulario)),
-      nueva_salida: () => salidas.push([]) - 1,
-      pagina(archivo, pagina, giro) {
-        if (pagina > archivos[archivo].paginas) return -3;
-        salidas.at(-1).push([archivo, pagina, giro]);
-        return 0;
-      },
-      numerar(...valores) {
-        if (!(valores[4] >= 6 && valores[4] <= 72)) return -4;
-        numerado = valores;
-        return 0;
-      },
-      marcar(puntero, largo, tamano, opacidad) {
-        const escrito = texto(puntero, largo);
-        if (!escrito || escrito.includes('\n')) return -6;
-        marcado = [escrito, tamano, opacidad];
-        return 0;
-      },
-      exportar() {
-        if (!salidas.length || salidas.some((hojas) => !hojas.length)) return -7;
-        for (const hojas of salidas) dejar({ archivos, hojas, numerado, marcado });
-        return salidas.length;
-      },
-      salida: (i) => hechas[i][0],
-      largo_salida: (i) => hechas[i][1],
-      nombre(puntero, largo) {
-        siguiente = texto(puntero, largo);
-        return 0;
-      },
-      contenido(puntero, largo) {
-        zip.push([siguiente, [...leer(puntero, largo)]]);
-        return 0;
-      },
-      empacar() {
-        dejar(zip);
-        return 0;
-      },
-    };
-  };
-  WebAssembly.Instance = class {
-    constructor(modulo) {
-      const deArmar = WebAssembly.Module.exports(modulo).some(({ name }) => name === 'contar');
-      this.exports = deArmar ? falso() : new Real(modulo).exports;
-    }
-  };
-}
+import { dentroDelZip, sellosDe } from './leer.mjs';
+import { armarPdf, flujo, pdfDePaginas } from './telefono/pdf.mjs';
 
 const carpeta = mkdtempSync(join(tmpdir(), 'pdfpaisa-mesa-'));
 let servidor;
@@ -160,7 +61,7 @@ before(async () => {
   const [direccion] = await once(lineas, 'line');
   lineas.on('line', () => {});
   chrome = await abrirChrome();
-  pestana = await chrome.abrirPagina({ antesDelWorker: `(${armarDeMentira})()` });
+  pestana = await chrome.abrirPagina();
   await pestana.navegar(direccion);
   await pestana.evaluar(EN_LA_PAGINA);
 });
@@ -172,9 +73,16 @@ after(async () => {
 });
 
 const bytes = (datos) => `new Uint8Array([${datos}])`;
-// Una línea suelta al final, que los lectores de PDF pasan por alto y el motor de mentira lee.
-const marcado = (pdf, nota) => Uint8Array.from([...pdf, ...new TextEncoder().encode(`%${nota}\n`)]);
-const HOJAS = marcado(pdfDePaginas([[612, 792], [200, 100]]), 'paginas=2 formulario');
+// Dos hojas, cada una con negro el cuarto de abajo a la izquierda, y un campo sin nada que mostrar.
+const HOJAS = armarPdf([
+  '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>',
+  '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [7 0 R] >>',
+  flujo('0 g 0 0 306 396 re f'),
+  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 6 0 R >>',
+  flujo('0 g 0 0 100 50 re f'),
+  '<< /Type /Annot /Subtype /Widget /FT /Tx /T (campo) /Rect [0 0 9 9] >>',
+]);
 
 test('el motor de dibujo abre, dibuja, mide y contesta los errores', async () => {
   const visto = await pestana.evaluar(`(async () => {
@@ -286,18 +194,47 @@ test('PNG y WebP pasan a pixeles; lo que no se puede abrir lo dice', async () =>
   });
 });
 
-const JPG = [0xff, 0xd8, 0xff, 0xd9];
 const NUMERAR = `{
   vertical: 'abajo', horizontal: 'derecha', formato: 'pagina', inicio: 3, tamano: 12,
 }`;
 
-test('exportar manda cada archivo, las hojas y los sellos, y recibe las salidas', async () => {
+// El motor de dibujo lo abre; el que arma no puede agregarle la letra de un sello.
+const RECURSOS_ROTOS = armarPdf([
+  '<< /Type /Catalog /Pages 2 0 R >>',
+  '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 7 >>',
+]);
+
+test('una imagen entra como PDF: tiene miniatura, medida y también sale como imagen', async () => {
+  const visto = await pestana.evaluar(`(async () => {
+    const vistas = [];
+    for (const [tipo, ancho, alto] of [['image/png', 40, 20], ['image/jpeg', 40, 20], ['image/webp', 20, 40]]) {
+      const { clave, tipo: suyo, paginas } = await pedidos.agregar(await imagen(tipo, ancho, alto));
+      const { ancho: puntos, alto: altura } = await pedidos.medir(clave, 1);
+      const dibujo = await pedidos.dibujar(clave, 1, 100);
+      const pixel = (x) => [...dibujo.imagen.slice(4 * x, 4 * x + 3)].map((c) => Math.round(c / 255));
+      const hoja = { archivo: clave, pagina: 1, giro: 0 };
+      const { datos } = await mesa.hojaAImagen(pedidos, hoja, { ppp: 100, tipo: 'png' });
+      const { ancho: enPng } = await mirar(datos);
+      vistas.push([suyo, paginas, puntos, altura, pixel(10), pixel(90), enPng]);
+    }
+    return vistas;
+  })()`);
+  const [rojo, azul] = [[1, 0, 0], [0, 0, 1]];
+  assert.deepEqual(visto, [
+    ['png', 1, 792, 396, rojo, azul, 1100],
+    ['jpg', 1, 792, 396, rojo, azul, 1100],
+    ['webp', 1, 396, 792, rojo, azul, 550],
+  ]);
+});
+
+test('exportar arma las hojas pedidas, con la numeración seguida y la marca', async () => {
   const visto = await pestana.evaluar(`(async () => {
     let estado = mesa.mesaVacia();
     const archivos = [
       ['uno.pdf', ${bytes(HOJAS)}],
       ['foto.png', await imagen('image/png', 40, 20)],
-      ['foto.jpg', ${bytes(JPG)}],
+      ['foto.jpg', await imagen('image/jpeg', 20, 40)],
     ];
     for (const [nombre, datos] of archivos) {
       const { clave, tipo, paginas } = await pedidos.agregar(datos);
@@ -309,26 +246,34 @@ test('exportar manda cada archivo, las hojas y los sellos, y recibe las salidas'
     const marca = { texto: 'Borrador ñ', tamano: 40, opacidad: 0.5 };
     const sellos = { numerar: ${NUMERAR}, marca };
     const { ok, salidas, formularios } = await pedidos.exportar(pedido, sellos);
-    const leer = (salida) => JSON.parse(new TextDecoder().decode(salida));
+    const medidas = [];
+    for (const salida of salidas) {
+      const { clave, paginas } = await pedidos.agregar(salida);
+      const suyas = [];
+      for (let pagina = 1; pagina <= paginas; pagina++) {
+        const { ancho, alto } = await pedidos.medir(clave, pagina);
+        suyas.push([ancho, alto]);
+      }
+      medidas.push(suyas);
+    }
     const otra = await pedidos.exportar(pedido);
-    return { ok, formularios, leidas: salidas.map(leer), sinSellos: leer(otra.salidas[0]) };
+    const enLista = ({ salidas }) => salidas.map((salida) => [...salida]);
+    return { ok, formularios, medidas, con: enLista({ salidas }), sin: enLista(otra) };
   })()`);
-  const archivos = [
-    { tipo: 'pixeles', ancho: 40, alto: 20, primero: [255, 0, 0, 255], paginas: 1 },
-    { tipo: 'pdf', formulario: true, paginas: 2 },
-    { tipo: 'jpg', bytes: JPG, paginas: 1 },
-  ];
-  const sellos = { numerado: [1, 2, 2, 3, 12], marcado: ['Borrador ñ', 40, 0.5] };
-  assert.deepEqual(visto, {
-    ok: true,
-    formularios: true,
-    leidas: [
-      { archivos, hojas: [[0, 1, 0], [1, 2, 90]], ...sellos },
-      { archivos, hojas: [[2, 1, 0], [1, 1, 0]], ...sellos },
-    ],
-    // Cada exportación estrena motor: nada queda de la anterior.
-    sinSellos: { archivos, hojas: [[0, 1, 0], [1, 2, 90]], numerado: null, marcado: null },
-  });
+  const sellos = (salidas) => salidas.map((salida) => sellosDe(Uint8Array.from(salida)).sort());
+  assert.equal(visto.ok, true);
+  assert.equal(visto.formularios, true);
+  assert.deepEqual(visto.medidas, [
+    [[792, 396], [100, 200]],
+    [[396, 792], [612, 792]],
+  ]);
+  const marcas = ['Borrador ñ', 'Borrador ñ'];
+  assert.deepEqual(sellos(visto.con), [
+    [...marcas, 'Página 3 de 6', 'Página 4 de 6'],
+    [...marcas, 'Página 5 de 6', 'Página 6 de 6'],
+  ]);
+  // Cada exportación estrena motor: nada queda de la anterior.
+  assert.deepEqual(sellos(visto.sin), [[], []]);
 });
 
 test('exportar: cada error llega con su código y el archivo que fue', async () => {
@@ -337,12 +282,10 @@ test('exportar: cada error llega con su código y el archivo que fue', async () 
     const exportar = (hojas, sellos) => pedidos.exportar(mesa.paraExportar([hojas]), sellos);
     const marca = (texto) => ({ marca: { texto, tamano: 40, opacidad: 0.5 } });
     const numerar = (cambio) => ({ numerar: { ...${NUMERAR}, ...cambio } });
-    const cerrado = await pedidos.agregar(
-      ${bytes(marcado(pdfDePaginas(), 'error=-2'))});
+    const recursosRotos = await pedidos.agregar(${bytes(RECURSOS_ROTOS)});
     return {
       clave: pdf.archivo,
-      cerrado: await exportar([pdf, { ...pdf, archivo: cerrado.clave }]),
-      suClave: cerrado.clave,
+      rota: await exportar([{ ...pdf, archivo: recursosRotos.clave }], marca('x')),
       pagina: await exportar([{ ...pdf, pagina: 5 }]),
       cero: await exportar([{ ...pdf, pagina: 0 }]),
       giro: await exportar([{ ...pdf, giro: 45 }]),
@@ -351,15 +294,15 @@ test('exportar: cada error llega con su código y el archivo que fue', async () 
       tamano: await exportar([pdf], numerar({ tamano: 100 })),
       texto: await exportar([pdf], marca('')),
       sinHojas: await exportar([]),
+      ajeno: await exportar([{ ...pdf, archivo: 999 }]),
     };
   })()`);
-  const { clave, suClave } = visto;
+  const { clave } = visto;
   const fallo = (error, archivo) => ({ ok: false, error, ...(archivo && { archivo }) });
   assert.deepEqual(visto, {
     clave,
-    suClave,
-    cerrado: fallo(-2, suClave),
-    pagina: fallo(-3, clave),
+    rota: fallo(-1),
+    pagina: fallo(-3),
     cero: fallo(-3, clave),
     giro: fallo(-3, clave),
     vertical: fallo(-4),
@@ -367,18 +310,39 @@ test('exportar: cada error llega con su código y el archivo que fue', async () 
     tamano: fallo(-4),
     texto: fallo(-6),
     sinHojas: fallo(-7),
+    ajeno: fallo('cancelado'),
   });
 });
 
-test('empacar manda cada nombre y su contenido', async () => {
-  const zip = await pestana.evaluar(`(async () => {
+test('empacar guarda cada nombre y su contenido', async () => {
+  const [ok, zip, largo] = await pestana.evaluar(`(async () => {
     const lista = [{ nombre: 'año.pdf', bytes: ${bytes([1, 2, 3])} },
       { nombre: 'b.jpg', bytes: ${bytes([])} }];
     const respuesta = await pedidos.empacar(lista);
-    const dentro = JSON.parse(new TextDecoder().decode(respuesta.bytes));
-    return [respuesta.ok, dentro, lista[0].bytes.length];
+    return [respuesta.ok, [...respuesta.bytes], lista[0].bytes.length];
   })()`);
-  assert.deepEqual(zip, [true, [['año.pdf', [1, 2, 3]], ['b.jpg', []]], 3]);
+  assert.deepEqual([ok, largo], [true, 3]);
+  assert.deepEqual(dentroDelZip(Uint8Array.from(zip)), [['año.pdf', [1, 2, 3]], ['b.jpg', []]]);
+});
+
+test('vaciar corta lo que está en curso y la mesa sigue sirviendo', async () => {
+  const visto = await pestana.evaluar(`(async () => {
+    const [pdf] = estado.hojas;
+    const enCurso = [
+      pedidos.dibujar(pdf.archivo, 1, 3000),
+      pedidos.exportar(mesa.paraExportar([[pdf]])),
+      imagen('image/png', 900, 900).then((datos) => pedidos.agregar(datos)),
+    ];
+    await new Promise((listo) => setTimeout(listo));
+    pedidos.vaciar();
+    const cortados = await Promise.all(enCurso.slice(0, 2));
+    await enCurso[2];
+    const { clave } = await pedidos.agregar(${bytes(pdfDePaginas())});
+    const dibujo = await pedidos.dibujar(clave, 1, 100);
+    return [...cortados, (await pedidos.dibujar(pdf.archivo, 1, 100)).error, dibujo.ok];
+  })()`);
+  const cancelado = { ok: false, error: 'cancelado' };
+  assert.deepEqual(visto, [cancelado, cancelado, 'cancelado', true]);
 });
 
 test('descargar arma la liga de un archivo blob: bajo la política del sitio', async () => {
