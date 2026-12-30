@@ -404,6 +404,14 @@ dialog .par { margin-top: 20px; }
   .ver-barra p { flex: 1 0 100%; padding: 6px 0; }
 }
 
+/* Con poca altura (zoom de 200 %, celular acostado) las opciones se llevan la pantalla y se deslizan
+   con todo y pie: fijo, no les deja lugar. */
+@media (max-width: 900px) and (max-height: 599.98px) {
+  .panel { top: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .panel form { height: auto; min-height: 100%; }
+  .campos { flex: none; overflow: visible; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
