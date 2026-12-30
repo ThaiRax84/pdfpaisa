@@ -131,16 +131,17 @@ pub extern "C" fn agregar_pixeles(puntero: *const u8, largo: usize, ancho: u32, 
     })
 }
 
+/// Si alguna de las hojas elegidas trae un campo que se podía llenar. Se pregunta antes de exportar,
+/// que suelta los archivos.
 #[unsafe(no_mangle)]
 pub extern "C" fn formularios() -> i32 {
     con_estado(|estado| {
-        Ok(usize::from(
-            estado
-                .fuentes
-                .iter()
-                .flatten()
-                .any(Fuente::tiene_formulario),
-        ))
+        let mut hojas = estado.salidas.iter().flat_map(|salida| &salida.hojas);
+        let se_podia_llenar = hojas.any(|hoja| {
+            let fuente = estado.fuentes.get(hoja.archivo).and_then(Option::as_ref);
+            fuente.is_some_and(|fuente| fuente.se_podia_llenar(hoja.pagina))
+        });
+        Ok(usize::from(se_podia_llenar))
     })
 }
 
@@ -356,18 +357,11 @@ mod pruebas {
     }
 
     #[test]
-    fn agregar_pdf_devuelve_sus_paginas_y_avisa_de_formularios() {
+    fn agregar_pdf_devuelve_sus_paginas() {
         reiniciar();
         assert_eq!(con(agregar_pdf, &pdf(3)), 3);
         assert_eq!(con(agregar_pdf, &pdf(0)), SIN_PAGINAS);
         assert_eq!(con(agregar_pdf, b"hola"), NO_ES_PDF);
-        assert_eq!(formularios(), 0);
-
-        let (mut documento, _) = base(1);
-        let catalogo = documento.catalog_mut().unwrap();
-        catalogo.set("AcroForm", dictionary! { "Fields" => vec![(90, 0).into()] });
-        assert_eq!(con(agregar_pdf, &bytes(&mut documento)), 1);
-        assert_eq!(formularios(), 1);
     }
 
     #[test]

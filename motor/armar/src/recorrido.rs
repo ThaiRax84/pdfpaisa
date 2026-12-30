@@ -724,3 +724,54 @@ fn lo_que_se_queda_sin_su_objeto_da_dudas() {
         assert_eq!(crate::dudas(), 1, "{primera} {suelto}");
     }
 }
+
+#[test]
+fn avisa_de_un_formulario_solo_si_sale_un_campo_que_se_podia_llenar() {
+    let mut d = Document::with_version("1.7");
+    let campo = |de: Dictionary| {
+        let mut campo = dictionary! { "Subtype" => "Widget", "Rect" => caja() };
+        de.into_iter()
+            .for_each(|(clave, valor)| campo.set(clave, valor));
+        Object::from(campo)
+    };
+    let padre = d.add_object(dictionary! { "FT" => "Tx", "V" => Object::string_literal("algo") });
+    let que_se_llenan = [
+        dictionary! { "FT" => "Tx" },
+        dictionary! { "FT" => "Ch", "V" => Object::string_literal("lleno") },
+        dictionary! { "FT" => "Btn" },
+        dictionary! { "FT" => "Btn", "Ff" => 1 << 15 },
+        dictionary! { "FT" => "Sig" },
+        dictionary! { "Parent" => padre },
+    ]
+    .map(campo);
+    let que_no = [
+        dictionary! { "FT" => "Tx", "Ff" => 1 },
+        dictionary! { "FT" => "Tx", "F" => 2 },
+        dictionary! { "FT" => "Tx", "Rect" => vec![0.into(); 4] },
+        dictionary! { "FT" => "Btn", "Ff" => 1 << 16 },
+        dictionary! { "FT" => "Sig", "V" => Dictionary::new() },
+        dictionary! { "FT" => "Tx", "Subtype" => "Square" },
+        Dictionary::new(),
+    ]
+    .map(campo);
+    let con = |notas: &[Object]| dictionary! { "Annots" => notas.to_vec() };
+    let solas = que_se_llenan
+        .iter()
+        .map(|uno| con(std::slice::from_ref(uno)));
+    let hojas: Vec<Dictionary> = [Dictionary::new(), con(&que_no)]
+        .into_iter()
+        .chain(solas)
+        .collect();
+    let formulario = dictionary! { "AcroForm" => dictionary! { "Fields" => vec![padre.into()] } };
+    let bytes = pdf(d, hojas, formulario);
+    let avisa = |hojas: Hojas| {
+        abrir(&bytes);
+        pedir(1, 1, hojas);
+        crate::formularios()
+    };
+    assert_eq!(avisa(&[(0, 1, 0)]), 0);
+    assert_eq!(avisa(&[(0, 1, 0), (0, 2, 0)]), 0);
+    for pagina in 3..=8 {
+        assert_eq!(avisa(&[(0, 1, 0), (0, pagina, 0)]), 1, "hoja {pagina}");
+    }
+}

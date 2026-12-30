@@ -1,3 +1,4 @@
+use crate::campos;
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
 use crate::lectura::nombre;
@@ -76,28 +77,24 @@ impl Fuente {
         self.paginas.len()
     }
 
-    pub fn tiene_formulario(&self) -> bool {
-        self.en_el_formulario(b"Fields")
-            .and_then(|campos| campos.as_array().ok())
-            .is_some_and(|campos| !campos.is_empty())
+    pub fn se_podia_llenar(&self, pagina: usize) -> bool {
+        pagina
+            .checked_sub(1)
+            .and_then(|lugar| {
+                self.documento
+                    .get_dictionary(*self.paginas.get(lugar)?)
+                    .ok()
+            })
+            .is_some_and(|hoja| campos::se_podia_llenar(&self.documento, hoja))
     }
 
     fn pide_redibujar(&self) -> bool {
-        self.en_el_formulario(b"NeedAppearances")
-            .is_some_and(|pide| matches!(pide, Object::Boolean(true)))
-    }
-
-    fn en_el_formulario(&self, clave: &[u8]) -> Option<&Object> {
-        let catalogo = self.documento.catalog().ok()?;
-        let formulario = self
-            .documento
-            .get_dict_in_dict(catalogo, b"AcroForm")
-            .ok()?;
-        let (_, valor) = self
-            .documento
-            .dereference(formulario.get(clave).ok()?)
-            .ok()?;
-        Some(valor)
+        let documento = &self.documento;
+        let pide = documento
+            .catalog()
+            .and_then(|catalogo| documento.get_dict_in_dict(catalogo, b"AcroForm"))
+            .and_then(|formulario| documento.dereference(formulario.get(b"NeedAppearances")?));
+        matches!(pide, Ok((_, Object::Boolean(true))))
     }
 }
 
@@ -1084,20 +1081,6 @@ pub mod pruebas {
         assert!(!de(2).has(b"Dest"));
         assert!(!accion(3).has(b"D"));
         assert_eq!(destino(&abierto.documento, ligas[4]), paginas[1]);
-    }
-
-    #[test]
-    fn avisa_si_hay_formulario_con_campos() {
-        let con_campos = |campos: Vec<Object>| {
-            let (mut documento, _) = base(1);
-            let catalogo = catalogo_de(&documento);
-            let formulario = dictionary! { "Fields" => campos };
-            poner(&mut documento, catalogo, "AcroForm", formulario);
-            fuente(documento).tiene_formulario()
-        };
-        assert!(con_campos(vec![(90, 0).into()]));
-        assert!(!con_campos(vec![]));
-        assert!(!fuente(base(1).0).tiene_formulario());
     }
 
     #[test]

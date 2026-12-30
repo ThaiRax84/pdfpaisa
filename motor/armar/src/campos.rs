@@ -2,7 +2,7 @@ use crate::errores::{NO_ES_PDF, Resultado};
 use crate::hoja::{Agregador, agregar_recursos, copia_de};
 use crate::lectura::{caja, con_area, lista, nombre, numero, resolver};
 use crate::limpieza::se_queda;
-use crate::valor::se_pierde;
+use crate::valor::{se_llena, se_pierde};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::HashSet;
@@ -54,6 +54,19 @@ pub fn pintar(
     Ok(sin_dibujo)
 }
 
+/// Si en una hoja había a la vista un campo que se podía llenar.
+pub fn se_podia_llenar(documento: &Document, hoja: &Dictionary) -> bool {
+    lista(documento, hoja, b"Annots")
+        .iter()
+        .filter_map(|entrada| campo_de(documento, entrada))
+        .any(|campo| a_la_vista(documento, campo) && se_llena(documento, campo))
+}
+
+fn campo_de<'a>(documento: &'a Document, anotacion: &'a Object) -> Option<&'a Dictionary> {
+    let anotacion = resolver(documento, anotacion).as_dict().ok()?;
+    (nombre(documento, anotacion, b"Subtype") == Some(b"Widget")).then_some(anotacion)
+}
+
 /// Lo que se pinta, de abajo arriba; las anotaciones que quedan, si alguna se va, y cuántos campos
 /// a la vista dicen algo que su dibujo no muestra.
 fn separar(
@@ -67,10 +80,7 @@ fn separar(
     let mut quedan = Vec::new();
     let mut sin_dibujo = 0;
     for entrada in anotaciones.iter().rev() {
-        let anotacion = resolver(documento, entrada).as_dict().ok();
-        let campo =
-            anotacion.filter(|de| nombre(documento, de, b"Subtype") == Some(b"Widget".as_slice()));
-        if let Some(campo) = campo {
+        if let Some(campo) = campo_de(documento, entrada) {
             let pintura = pintura(documento, campo);
             let dibujo = pintura
                 .as_ref()
@@ -82,8 +92,9 @@ fn separar(
             continue;
         }
         // Lo que estaba debajo de algo que se pinta quedaría encima si siguiera como anotación.
-        let debajo = anotacion
-            .filter(|_| !pinturas.is_empty())
+        let debajo = (!pinturas.is_empty())
+            .then_some(resolver(documento, entrada))
+            .and_then(|anotacion| anotacion.as_dict().ok())
             .filter(|de| se_queda(documento, de, conservadas))
             .and_then(|de| pintura(documento, de))
             .filter(|una| pinturas.iter().any(|otra| se_cruzan(una.caja, otra.caja)));
