@@ -1,6 +1,6 @@
 use crate::lectura::par;
 use crate::limpieza::FlujoLimpio;
-use crate::palabras::{Trozos, en_blanco, es_operador, es_regular};
+use crate::palabras::{en_blanco, es_regular};
 use crate::sobras::{donde_acaban, largo_de_suma};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Object, Stream};
@@ -17,88 +17,6 @@ const PARAMETROS: [&[u8]; 2] = [b"DP", b"DecodeParms"];
 const LARGO: [&[u8]; 2] = [b"L", b"Length"];
 // Lo que se mira después de un `EI` para saber si ahí sigue texto o todavía es imagen.
 const TRAS_LA_IMAGEN: usize = 10;
-
-/// Si un contenido puede traer imágenes, o parte de una.
-pub fn puede_traer(contenido: &[u8]) -> bool {
-    let entre_otras = |lugar: usize| {
-        let antes = lugar.checked_sub(1).map(|antes| contenido[antes]);
-        let pegadas = [antes, contenido.get(lugar + 2).copied()];
-        !pegadas.into_iter().flatten().any(es_regular)
-    };
-    let abre = |a, b| ((a == b'B') & (b == b'I')) | ((a == b'I') & (b == b'D'));
-    let mut desde = 0;
-    while let Some(lugar) = par(contenido, desde, abre) {
-        if entre_otras(lugar) {
-            return true;
-        }
-        desde = lugar + 1;
-    }
-    false
-}
-
-/// Un contenido que ya se miró.
-pub struct Limpio {
-    /// Falta si no hubo nada que cambiarle.
-    pub nuevo: Option<Vec<u8>>,
-    pub dudas: bool,
-}
-
-/// El contenido con cada imagen que trae dentro pasada por `limpiar`, como cualquier otra. `None` si
-/// no se sabe qué es imagen y qué no: entonces no se puede tocar nada.
-pub fn limpio(
-    contenido: &[u8],
-    mut limpiar: impl FnMut(&Stream) -> Option<Option<FlujoLimpio>>,
-) -> Option<Limpio> {
-    let mut limpio = Vec::new();
-    let mut copiado = 0;
-    let mut dudas = false;
-    let mut abierta = None;
-    let mut trozos = Trozos::de(contenido);
-    while let Some(trozo) = trozos.next() {
-        match &contenido[trozo.clone()] {
-            b"BI" => {
-                abierta.is_none().then_some(())?;
-                abierta = Some(trozo.start);
-            }
-            b"ID" => {
-                let inicio = abierta.take()?;
-                let cierre = trozos.cierre.take()?;
-                (cierre.certeza != Certeza::Ninguna).then_some(())?;
-                dudas |= cierre.certeza == Certeza::SegunSusDatos;
-                let datos = &contenido[cierre.datos.clone()];
-                let imagen = Imagen::leer(&contenido[inicio + 2..trozo.start]);
-                let nueva = match imagen.and_then(|imagen| imagen.limpia(datos, &mut limpiar)) {
-                    Some(Some(nueva)) => nueva,
-                    // Lo que hay entre sus datos y el `EI`.
-                    otra if !en_blanco(&contenido[cierre.datos.end..cierre.sigue - 2]) => {
-                        dudas |= otra.is_none();
-                        [&contenido[inicio..cierre.datos.end], b"\nEI"].concat()
-                    }
-                    otra => {
-                        dudas |= otra.is_none();
-                        continue;
-                    }
-                };
-                limpio.extend_from_slice(&contenido[copiado..inicio]);
-                limpio.extend(nueva);
-                copiado = cierre.sigue;
-            }
-            // El de una imagen que se cerró antes.
-            palabra if es_operador(palabra) && palabra.ends_with(b"EI") => return None,
-            _ => {}
-        }
-    }
-    // Puede seguir en otro contenido de la misma hoja.
-    (abierta.is_none() && !trozos.a_medias).then_some(())?;
-    let cambio = copiado > 0;
-    if cambio {
-        limpio.extend_from_slice(&contenido[copiado..]);
-    }
-    Some(Limpio {
-        nuevo: cambio.then_some(limpio),
-        dudas,
-    })
-}
 
 /// Dónde acaba una imagen que va dentro de un contenido.
 #[derive(Debug, PartialEq)]
@@ -120,18 +38,17 @@ pub enum Certeza {
     Ninguna,
 }
 
-/// Dónde acaba la imagen que empieza en `contenido[desde..]`, justo después de su `ID`. Lo dicen sus
+/// Dónde acaba `imagen`, que empieza en `contenido[desde..]`, justo después de su `ID`. Lo dicen sus
 /// datos y no el texto que sigue: pueden traer un `EI` puesto a propósito. `por_mirar` baja con lo que
 /// se busca en vano, para que muchas imágenes sin final no cuesten el contenido entero cada una.
 pub fn cierre(
-    descripcion: Option<&[u8]>,
+    imagen: Option<&Imagen>,
     contenido: &[u8],
     desde: usize,
     por_mirar: &mut usize,
 ) -> Option<Cierre> {
     let cola = &contenido[desde..];
-    let imagen = descripcion.and_then(Imagen::leer);
-    let filtro = imagen.as_ref().and_then(Imagen::filtro);
+    let filtro = imagen.and_then(Imagen::filtro);
     // Un salto de dos bytes separa como uno solo; hay visores que toman el segundo como dato.
     let inicios: &[usize] = match cola {
         [b'\r', b'\n', ..] => &[2, 1],
@@ -155,7 +72,7 @@ pub fn cierre(
 
     let mut segun_sus_datos = None;
     for &inicio in inicios {
-        let Some(imagen) = &imagen else { break };
+        let Some(imagen) = imagen else { break };
         let datos = &cola[inicio.min(cola.len())..];
         let Some(fin) = imagen.fin(datos, por_mirar) else {
             continue;
@@ -257,12 +174,12 @@ fn abre_otra(entre: &[u8]) -> bool {
 }
 
 /// Lo que dice de sí misma una imagen que va dentro de un contenido.
-struct Imagen {
+pub struct Imagen {
     de: Dictionary,
 }
 
 impl Imagen {
-    fn leer(descripcion: &[u8]) -> Option<Self> {
+    pub fn leer(descripcion: &[u8]) -> Option<Self> {
         let suelta = [b"<<", descripcion, b"\n>> x"].concat();
         let mut operaciones = Content::decode_strict(&suelta).ok()?.operations;
         let [Operation { operands, .. }] = operaciones.as_mut_slice() else {
@@ -361,7 +278,7 @@ impl Imagen {
     }
 
     /// Escrita de nuevo con sus `datos` limpios: `Some(None)` si no cambió y `None` si no se entiende.
-    fn limpia(
+    pub fn limpia(
         mut self,
         datos: &[u8],
         limpiar: impl FnOnce(&Stream) -> Option<Option<FlujoLimpio>>,
@@ -418,7 +335,12 @@ mod pruebas {
     /// Los datos de la imagen que empieza en `resto`, lo que sigue a su `EI` y qué tan seguro es.
     fn cerrar<'a>(de: &str, resto: &'a [u8]) -> Option<(&'a [u8], &'a [u8], Certeza)> {
         let mut por_mirar = 16 * resto.len();
-        let cierre = cierre(Some(de.as_bytes()), resto, 0, &mut por_mirar)?;
+        let cierre = cierre(
+            Imagen::leer(de.as_bytes()).as_ref(),
+            resto,
+            0,
+            &mut por_mirar,
+        )?;
         Some((&resto[cierre.datos], &resto[cierre.sigue..], cierre.certeza))
     }
 
@@ -545,24 +467,5 @@ mod pruebas {
             let certeza = cerrar(de, resto).map(|(.., certeza)| certeza);
             assert_eq!(certeza, Some(Ninguna), "{de}");
         }
-    }
-
-    #[test]
-    fn muchas_imagenes_sin_final_no_cuestan_cada_una_el_contenido_entero() {
-        let contenido = b"BI /F /RL /W 1 /H 1 ID \x01xx EI\n".repeat(20_000);
-        let inicio = std::time::Instant::now();
-        assert!(limpio(&contenido, |_| Some(None)).is_none());
-        assert!(inicio.elapsed().as_secs() < 5);
-    }
-
-    #[test]
-    fn un_ei_suelto_delata_a_la_imagen_que_se_cerro_antes() {
-        let mirar = |contenido: &[u8]| limpio(contenido, |_| Some(None)).map(|limpio| limpio.dudas);
-        let falsa = b"BI /CS /Cs1 ID x EI BI /W 1 /H 1 /IM true ID x EI Q y\nEI Q";
-        assert_eq!(mirar(falsa), None);
-        assert_eq!(
-            mirar(b"BI /CS /Cs1 ID x EI Q (EI) Tj [/EI] TJ"),
-            Some(false)
-        );
     }
 }

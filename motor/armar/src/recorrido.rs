@@ -143,7 +143,7 @@ fn con_foto_compartida() -> Vec<u8> {
     let nota = d.add_object(nota);
     let mut hoja = |texto: &str, notas: Vec<Object>| {
         dictionary! {
-            "Contents" => flujo(&mut d, Dictionary::new(), &format!("/Im Do % {texto}")),
+            "Contents" => flujo(&mut d, Dictionary::new(), &format!("/Im Do ({texto}) Tj")),
             "Resources" => dictionary! { "XObject" => dictionary! { "Im" => foto } },
             "Annots" => notas,
         }
@@ -604,7 +604,7 @@ fn un_flujo_sin_final_no_se_lleva_el_de_la_hoja_que_no_sale() {
 
 #[test]
 fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
-    let dentro = "(uno)Tj % endobj\n7 0 obj << >> stream\nendstream endobj\n(dos)Tj";
+    let dentro = "(uno)Tj (\nendobj\n7 0 obj << >> stream\nendstream endobj\n)Tj (dos)Tj";
     let largo = dentro.len();
     let casos = [
         format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dentro}\nendstream\nendobj\n"),
@@ -645,7 +645,7 @@ fn lo_que_sigue_al_final_de_los_datos_de_un_flujo_no_sale() {
         "DecodeParms" => dictionary! { "JBIG2Globals" => compartido },
     };
     let otra = d.add_object(Stream::new(de, segmento(48, b"VISIBLE-OTRA")));
-    let contenido = d.add_object(con_cola("/Una Do /Otra Do % VISIBLE-CONTENIDO\n"));
+    let contenido = d.add_object(con_cola("/Una Do /Otra Do (VISIBLE-CONTENIDO) Tj\n"));
     let recursos = dictionary! { "XObject" => dictionary! { "Una" => foto, "Otra" => otra } };
     let hoja = dictionary! { "Contents" => contenido, "Resources" => recursos };
 
@@ -670,8 +670,8 @@ fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
         let mut d = Document::with_version("1.7");
         let foto = flujo(&mut d, dictionary! { "Subtype" => "Image" }, "SECRETO-FOTO");
         let suyos = dictionary! { "XObject" => dictionary! { "Im" => foto } };
-        let visible = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f % VISIBLE");
-        let secreto = flujo(&mut d, Dictionary::new(), "/Im Do % SECRETO");
+        let visible = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f (VISIBLE) x");
+        let secreto = flujo(&mut d, Dictionary::new(), "/Im Do (SECRETO) x");
         let codigos = vec![65.into(), "visible".into(), "SECRETO-NOMBRE".into()];
         let letra = dictionary! {
             "Type" => "Font", "Subtype" => "Type3", "Resources" => suyos,
@@ -849,6 +849,63 @@ fn las_imagenes_que_van_dentro_de_un_contenido_salen_sin_datos() {
             assert_eq!(sigue_el_jpg, filtro.contains("/D"), "{filtro}");
         }
         assert_eq!(crate::dudas(), 0, "{filtro}");
+    }
+}
+
+#[test]
+fn los_comentarios_de_un_contenido_no_salen() {
+    let contenido = b"q%SECRETO\n(100 % VISIBLE)Tj % SECRETO\nQ";
+    let hecho = exportar(&en_todos_lados(contenido), &[(0, 1, 0)]).unwrap();
+    let flujos = hecho
+        .objects
+        .values()
+        .filter_map(|uno| uno.as_stream().ok());
+    let limpios = flujos
+        .map(|flujo| lectura::completo(&hecho, flujo).unwrap())
+        .filter(|contenido| contenido.ends_with(b"q\n(100 % VISIBLE)Tj \nQ"));
+    assert_eq!((limpios.count(), crate::dudas()), (6, 0));
+    assert!(!todo(&hecho).contains("SECRETO"));
+}
+
+#[test]
+fn una_imagen_con_comentarios_en_su_descripcion_se_escribe_una_vez() {
+    let contenido = incrustada("% SECRETO\n/F /DCT", &jpg_con_secretos());
+    let hecho = exportar(&en_todos_lados(&contenido), &[(0, 1, 0)]).unwrap();
+    for contenido in con_imagenes(&hecho) {
+        assert!(contenido.ends_with(&[b" ID ", JPG_LIMPIO, b"\nEI Q"].concat()));
+        assert!(!lectura::contiene(&contenido, b"SECRET"));
+    }
+    assert_eq!((con_imagenes(&hecho).len(), crate::dudas()), (6, 0));
+}
+
+#[test]
+fn de_una_hoja_con_su_contenido_partido_no_se_quita_nada_y_hay_dudas() {
+    let hacer = |partes: &[&str]| {
+        let mut d = Document::with_version("1.7");
+        let partes = partes
+            .iter()
+            .map(|parte| flujo(&mut d, Dictionary::new(), parte).into());
+        let contenidos: Vec<Object> = partes.collect();
+        let hoja = dictionary! { "Contents" => contenidos };
+        let hecho = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+        (todo(&hecho).contains("% X"), crate::dudas())
+    };
+    for sigue in [
+        &["(uno", "dos % X\n) Tj"][..],
+        &["<41", "% X\n> Tj"],
+        &["BI /W 9 /H 1 /BPC 8 /CS /G ID", " % X\n7890 EI"],
+        // El principio del otro también se lee como comentario, y si se quita se vería.
+        &["q % X", "(OCULTO) Tj\nQ"],
+        &["q % X", "", "(OCULTO) Tj\nQ"],
+    ] {
+        assert_eq!(hacer(sigue), (true, 1), "{sigue:?}");
+    }
+    for aparte in [
+        &["(uno) % X\n", "Tj"][..],
+        &["q % X", "\n(VISIBLE) Tj Q"],
+        &["[(a) % X\n", "9 (b)] TJ % X"],
+    ] {
+        assert_eq!(hacer(aparte), (false, 0), "{aparte:?}");
     }
 }
 

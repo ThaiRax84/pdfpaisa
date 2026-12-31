@@ -1,7 +1,7 @@
 use crate::campos;
+use crate::contenido::{Limpio, limpio, por_limpiar};
 use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::hoja::Agregador;
-use crate::incrustadas;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
@@ -9,7 +9,7 @@ use crate::lectura::{
     recorrer, resolver,
 };
 use crate::letras;
-use crate::palabras::sin_escapes;
+use crate::palabras::{Fin, Trozos, es_salto, sin_escapes};
 use crate::sobras::sin_sobras;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -86,8 +86,8 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
 struct Lectura {
     /// Los nombres que usa.
     nombres: BTreeSet<Vec<u8>>,
-    /// Si puede traer imágenes dentro.
-    con_imagenes: bool,
+    /// Si puede haber algo que limpiarle dentro.
+    por_limpiar: bool,
 }
 
 /// Lo que dice cada flujo de contenido; `None` si no se pudo leer.
@@ -154,7 +154,7 @@ pub fn limpiar(
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
-    let incrustadas_sin_entender = limpiar_incrustadas(documento, &recorte.lecturas);
+    let contenidos_sin_entender = limpiar_contenidos(documento, paginas, &recorte.lecturas);
     let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
     let sin_leer = |(contenido, lectura): (_, &Option<_>)| lectura.is_none() && vive(contenido);
@@ -163,7 +163,7 @@ pub fn limpiar(
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
         dudas: letras_completas
-            || incrustadas_sin_entender
+            || contenidos_sin_entender
             || flujos_sin_entender
             || sin_recurso
             || recorte.lecturas.iter().any(sin_leer),
@@ -688,7 +688,7 @@ fn leer(documento: &Document, id: ObjectId) -> Option<Lectura> {
     let contenido = completo(documento, flujo)?;
     Some(Lectura {
         nombres: nombres_en(&contenido),
-        con_imagenes: incrustadas::puede_traer(&contenido),
+        por_limpiar: por_limpiar(&contenido),
     })
 }
 
@@ -810,38 +810,89 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-/// Limpia las imágenes que van dentro de un contenido como las demás; dice si alguna no se entendió.
-fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
+/// Limpia lo que cada contenido trae dentro: sus comentarios y sus imágenes. Dice si hubo algo que no
+/// se entendió.
+fn limpiar_contenidos(documento: &mut Document, paginas: &[ObjectId], lecturas: &Lecturas) -> bool {
     let leidos = lecturas
         .iter()
-        .filter(|(_, lectura)| lectura.as_ref().is_some_and(|una| una.con_imagenes))
+        .filter(|(_, lectura)| lectura.as_ref().is_some_and(|una| una.por_limpiar))
         .map(|(&id, _)| id);
     // Una forma puede quedarse sin que ningún contenido la nombre.
     let sin_leer = documento.objects.iter().filter(|(id, objeto)| {
         let forma = objeto.as_stream().ok();
         !lecturas.contains_key(id)
             && forma.is_some_and(|forma| se_dibuja(documento, forma))
-            && leer(documento, **id).is_none_or(|una| una.con_imagenes)
+            && leer(documento, **id).is_none_or(|una| una.por_limpiar)
     });
     let ids: Vec<ObjectId> = leidos.chain(sin_leer.map(|(&id, _)| id)).collect();
     let mut sin_entender = false;
+    let mut nuevos = HashMap::new();
+    let mut finales = HashMap::new();
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
         let limpio = completo(documento, flujo).and_then(|contenido| {
-            incrustadas::limpio(&contenido, |imagen| flujo_limpio(documento, imagen, false))
+            limpio(&contenido, |imagen| flujo_limpio(documento, imagen, false))
         });
-        sin_entender |= limpio.as_ref().is_none_or(|limpio| limpio.dudas);
-        if let Some(contenido) = limpio.and_then(|limpio| limpio.nuevo)
-            && let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id)
-        {
-            flujo.set_plain_content(contenido);
+        let Some(Limpio { nuevo, dudas, fin }) = limpio else {
+            sin_entender = true;
+            finales.insert(id, Fin::AMedias);
+            continue;
+        };
+        sin_entender |= dudas;
+        finales.insert(id, fin);
+        if let Some(contenido) = nuevo {
+            let mut nuevo = Stream::new(flujo.dict.clone(), Vec::new());
+            nuevo.set_plain_content(contenido);
             // Si no se deja comprimir queda como está, que también se lee.
-            let _ = flujo.compress();
+            let _ = nuevo.compress();
+            nuevos.insert(id, nuevo);
         }
     }
+    for contenidos in paginas
+        .iter()
+        .map(|&pagina| documento.get_page_contents(pagina))
+    {
+        let por_cambiar = contenidos.iter().any(|id| nuevos.contains_key(id));
+        if por_cambiar && van_partidos(documento, &contenidos, &mut finales) {
+            sin_entender = true;
+            for contenido in contenidos {
+                nuevos.remove(&contenido);
+            }
+        }
+    }
+    for (id, nuevo) in nuevos {
+        documento.objects.insert(id, nuevo.into());
+    }
     sin_entender
+}
+
+/// Si alguno de los contenidos de una hoja sigue en el que va después: solo, cada uno se leería mal.
+fn van_partidos(
+    documento: &Document,
+    contenidos: &[ObjectId],
+    finales: &mut HashMap<ObjectId, Fin>,
+) -> bool {
+    let leido = |id| completo(documento, documento.get_object(id).ok()?.as_stream().ok()?);
+    contenidos.windows(2).any(|juntos| {
+        let fin = *finales.entry(juntos[0]).or_insert_with(|| {
+            leido(juntos[0]).map_or(Fin::AMedias, |contenido| {
+                let mut trozos = Trozos::de(&contenido);
+                trozos.by_ref().for_each(drop);
+                trozos.fin()
+            })
+        });
+        let en_otro_renglon = || {
+            let sigue = leido(juntos[1]);
+            sigue.is_some_and(|sigue| sigue.first().is_some_and(|&byte| es_salto(byte)))
+        };
+        match fin {
+            Fin::Cerrado => false,
+            Fin::EnComentario => !en_otro_renglon(),
+            Fin::AMedias => true,
+        }
+    })
 }
 
 /// Quita los datos de las fotos y los bytes que siguen al final de cada flujo; dice si alguno no se

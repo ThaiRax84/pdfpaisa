@@ -338,7 +338,7 @@ mod pruebas {
         let dibujos: Dictionary = glifos
             .iter()
             .map(|&(_, nombre)| {
-                let dibujo = flujo(documento, Dictionary::new(), &format!("% [{nombre}]"));
+                let dibujo = flujo(documento, Dictionary::new(), &format!("[({nombre})] x"));
                 (nombre.as_bytes().to_vec(), dibujo.into())
             })
             .collect();
@@ -369,8 +369,8 @@ mod pruebas {
             if let Ok(flujo) = objeto.as_stream() {
                 let escrito = String::from_utf8_lossy(&flujo.content);
                 let nombre = escrito
-                    .strip_prefix("% [")
-                    .and_then(|x| x.strip_suffix("]"));
+                    .strip_prefix("[(")
+                    .and_then(|x| x.strip_suffix(")] x"));
                 nombres.extend(nombre.map(str::to_string));
             } else if let Ok(letra) = objeto.as_dict()
                 && let Some(codigos) = hijo(&documento, letra, b"Encoding")
