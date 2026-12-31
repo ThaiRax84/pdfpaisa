@@ -394,12 +394,7 @@ test('6. solo con el teclado: elegir, mover, girar, cortar, quitar y deshacer', 
 
 test('en el celular, la hoja con el foco no queda debajo de las barras', async () => {
   const pagina = await abrir();
-  await pagina.enviar('Emulation.setDeviceMetricsOverride', {
-    width: 390,
-    height: 844,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
+  await medidaDe(pagina, 390, 844);
   const medidas = Array.from({ length: 12 }, () => [612, 792]);
   await elegirArchivos(pagina, [archivo('Doce.pdf', pdfDePaginas(medidas))], 12);
   for (let i = 0; i < 40 && !(await pagina.evaluar(`document.activeElement.matches('.hoja')`)); i++) {
@@ -411,9 +406,13 @@ test('en el celular, la hoja con el foco no queda debajo de las barras', async (
       const { top, bottom } = document.activeElement.getBoundingClientRect();
       return top >= caja('.cabecera').bottom && bottom <= caja('.herramientas').top;
     })()`);
-  for (const flecha of [...Array(11).fill('ArrowRight'), ...Array(11).fill('ArrowLeft')]) {
-    await tecla(pagina, flecha);
-    assert.ok(await libre(), await pagina.evaluar(`document.activeElement.getAttribute('aria-label')`));
+  for (const [ancho, alto] of [[390, 844], [195, 422]]) {
+    await medidaDe(pagina, ancho, alto);
+    for (const flecha of [...Array(11).fill('ArrowRight'), ...Array(11).fill('ArrowLeft')]) {
+      await tecla(pagina, flecha);
+      const cual = await pagina.evaluar(`document.activeElement.getAttribute('aria-label')`);
+      assert.ok(await libre(), `${ancho}: ${cual}`);
+    }
   }
 });
 
@@ -1377,6 +1376,120 @@ test('34. mientras se arma la descarga, las herramientas que cambian sus opcione
   assert.deepEqual(await apagadas(), ['Dividir', 'Extraer hojas', 'PDF a imagen', 'Numerar', 'Marca de agua']);
   await clic(pagina, '[data-accion="cancelar-armado"]');
   assert.deepEqual(await apagadas(), []);
+});
+
+// Los nombres que se salen de su botón o se enciman con otro.
+const MAL_PUESTOS = `(() => {
+  const cajas = [...document.querySelectorAll('.nombre, .noes li, .github, .utiles span, .herramientas span')]
+    .filter((nodo) => nodo.checkVisibility() && nodo.offsetWidth > 1)
+    .map((nodo) => {
+      const texto = document.createRange();
+      texto.selectNodeContents(nodo);
+      return { nombre: nodo.textContent, suya: texto.getBoundingClientRect(), dentro: (nodo.closest('button, a') ?? document.body).getBoundingClientRect() };
+    });
+  const pisa = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+  const deLaBarra = new Set([...document.querySelectorAll('.herramientas span')].map((nodo) => nodo.textContent));
+  return cajas.filter(({ nombre, suya, dentro }, i) =>
+    suya.left < dentro.left || suya.right > dentro.right || suya.top < dentro.top || suya.bottom > dentro.bottom ||
+    cajas.some((otra, j) => i !== j && deLaBarra.has(nombre) === deLaBarra.has(otra.nombre) && pisa(suya, otra.suya)),
+  ).map(({ nombre }) => nombre);
+})()`;
+
+// Pulsa de verdad el centro de cada botón visible y prendido; devuelve los que no recibieron su clic. El
+// clic se queda ahí: ninguno hace lo suyo.
+async function sinSuClic(pagina) {
+  const cuantos = await pagina.evaluar(`(() => {
+    window.botones = [...document.querySelectorAll('button, .github')].filter((boton) => boton.checkVisibility() && !boton.disabled);
+    window.oir = (evento) => {
+      evento.preventDefault();
+      evento.stopImmediatePropagation();
+      window.tocado = evento.target.closest('button, .github');
+    };
+    addEventListener('click', oir, true);
+    return botones.length;
+  })()`);
+  const fallan = [];
+  for (let i = 0; i < cuantos; i++) {
+    const { x, y } = await pagina.evaluar(`(() => {
+      window.tocado = null;
+      botones[${i}].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const { left, top, width, height } = botones[${i}].getBoundingClientRect();
+      return { x: left + width / 2, y: top + height / 2 };
+    })()`);
+    await raton(pagina, 'mousePressed', x, y);
+    await raton(pagina, 'mouseReleased', x, y);
+    const falla = `tocado === botones[${i}] ? '' : botones[${i}].ariaLabel ?? botones[${i}].textContent`;
+    fallan.push(await pagina.evaluar(falla));
+  }
+  await pagina.evaluar(`removeEventListener('click', oir, true)`);
+  return fallan.filter(Boolean);
+}
+
+// Lo que se ve de cada ceja, en pixeles, y si su letra está completa.
+const CEJAS = `(() => {
+  const franja = document.querySelector('#cejas').getBoundingClientRect();
+  return [...document.querySelectorAll('.ceja')].map((ceja) => {
+    const { left, right, top, bottom } = ceja.getBoundingClientRect();
+    const letra = ceja.querySelector('b').getBoundingClientRect();
+    return {
+      entera: left >= franja.left - 1 && right <= franja.right + 1 && top >= 0 && bottom <= innerHeight,
+      asoma: Math.min(right, franja.right) - Math.max(left, franja.left) >= 8,
+      letra: letra.left >= franja.left && letra.right <= franja.right,
+    };
+  });
+})()`;
+
+test('35. angosto y con zoom de 200 %: nada se encima ni se sale, y cada botón recibe su clic', async () => {
+  const nombres = ['Contrato de arrendamiento del departamento', 'Acta de nacimiento certificada', 'Estado de cuenta'];
+  const rutas = nombres.map((nombre) => archivo(`${nombre}.pdf`, pdfDePaginas(TRES_HOJAS)));
+  const deLado = `document.documentElement.scrollWidth - document.documentElement.clientWidth`;
+  for (const [ancho, alto, densidad] of [[195, 422, 2], [195, 844, 2], [256, 554, 1], [320, 693, 1], [360, 740, 1], [390, 844, 1]]) {
+    const pagina = await abrir();
+    await medidaDe(pagina, ancho, alto, densidad);
+    const revisar = async (como) => {
+      assert.equal(await pagina.evaluar(deLado), 0, `${ancho}x${alto}, ${como}`);
+      assert.deepEqual(await pagina.evaluar(MAL_PUESTOS), [], `${ancho}x${alto}, ${como}`);
+      assert.deepEqual(await sinSuClic(pagina), [], `${ancho}x${alto}, ${como}`);
+    };
+    await revisar('vacía');
+    await elegirArchivos(pagina, rutas, 9);
+    await pagina.evaluar(SE_DIJO);
+    const [primera, segunda] = await pagina.evaluar(CEJAS);
+    assert.deepEqual([primera.entera, segunda.asoma, segunda.letra], [true, true, true], `${ancho}x${alto}`);
+    await revisar('con tres PDF');
+
+    await clic(pagina, '.ceja:nth-child(2) .nombre-archivo');
+    assert.deepEqual((await pagina.evaluar(CEJAS)).map(({ entera, asoma }) => [entera, asoma]), [
+      [false, true],
+      [true, true],
+      [false, true],
+    ], `${ancho}x${alto}`);
+    await revisar('con hojas elegidas');
+
+    // Lo que se vuelve a pintar no mueve la franja, y la que se agrega queda a la vista.
+    await clic(pagina, '.ceja:nth-child(3) .nombre-archivo');
+    await clic(pagina, hoja(9));
+    assert.equal((await pagina.evaluar(CEJAS))[2].entera, true, `${ancho}x${alto}`);
+    await pagina.evaluar(`document.querySelector('.ceja').scrollIntoView()`);
+    await elegirArchivos(pagina, [archivo('Recibo de luz.pdf', pdfDePaginas([[300, 400]]))], 10);
+    await pagina.evaluar(hasta(`document.querySelector('#dicho').textContent === 'Se agregó 1 hoja.'`));
+    assert.equal((await pagina.evaluar(CEJAS))[3].entera, true, `${ancho}x${alto}`);
+    assert.deepEqual(pagina.errores, []);
+    await pagina.cerrar();
+  }
+});
+
+test('36. con zoom de 200 %, el teclado enseña los botones que se habían deslizado', async () => {
+  const pagina = await abrir();
+  await medidaDe(pagina, 195, 422, 2);
+  await elegirArchivos(pagina, [archivo('Tres.pdf', pdfDePaginas(TRES_HOJAS))], 3);
+  await pagina.evaluar(`document.querySelector('.hoja:last-child').scrollIntoView()`);
+  const agregar = `document.querySelector('.generales [data-accion="agregar"]')`;
+  assert.equal(await pagina.evaluar(`(${A_LA_VISTA})(${agregar})`), false);
+  await pagina.evaluar(`document.querySelector('.ceja .fuera').focus({ preventScroll: true })`);
+  await tecla(pagina, 'Tab');
+  assert.equal(await pagina.evaluar(`document.activeElement === ${agregar}`), true);
+  assert.equal(await pagina.evaluar(`(${A_LA_VISTA})(${agregar})`), true);
 });
 
 test('8. nada se pidió a otro sitio y no quedan cookies ni almacenamiento', async () => {
