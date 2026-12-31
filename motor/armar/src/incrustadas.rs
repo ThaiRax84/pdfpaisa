@@ -110,14 +110,14 @@ pub fn cierre(
     let hasta = cola.len().min(fin.saturating_add(*por_mirar));
     let suyo = ei_suelto(&cola[..hasta], fin);
     *por_mirar -= suyo.unwrap_or(hasta) - fin;
+    let suyo = suyo.filter(|&suyo| !abre_otra(&cola[fin.min(ei)..suyo]));
+    let separado = suyo.is_some_and(|suyo| en_blanco(&cola[suyo - 1..suyo]));
     let certeza = match suyo {
-        Some(suyo) if suyo == ei => Certeza::Toda,
+        Some(suyo) if suyo == ei && separado => Certeza::Toda,
+        // Pegado a lo que sobra, para otros visores es parte de esa palabra.
+        Some(suyo) if suyo == ei => Certeza::SegunSusDatos,
         // Quien cierra en el de adentro se queda con este `EI` suelto.
-        Some(suyo)
-            if ei < fin && en_blanco(&cola[suyo - 1..suyo]) && !abre_otra(&cola[ei + 2..suyo]) =>
-        {
-            Certeza::SegunSusDatos
-        }
+        Some(_) if ei < fin && separado => Certeza::SegunSusDatos,
         _ => return hecho(inicio..ei, ei, Certeza::Ninguna),
     };
     let ei = suyo?;
@@ -213,6 +213,20 @@ impl Imagen {
         filtro.as_name().ok()
     }
 
+    /// Si a su primer filtro le estorba un salto antes de los datos.
+    pub fn empieza_justo(&self) -> bool {
+        let lo_saltan: [&[u8]; 6] = [
+            b"DCT",
+            b"DCTDecode",
+            b"AHx",
+            b"ASCIIHexDecode",
+            b"A85",
+            b"ASCII85Decode",
+        ];
+        self.filtro()
+            .is_some_and(|filtro| !lo_saltan.contains(&filtro))
+    }
+
     /// Los de su primer filtro.
     fn parametros(&self) -> Option<&Dictionary> {
         let suyos = match self.valor(PARAMETROS)? {
@@ -241,7 +255,8 @@ impl Imagen {
     /// Si unos datos sin filtro pueden medir `largo`: aunque no se sepa su color, llevan por lo menos
     /// un valor por punto.
     fn caben_en(&self, largo: usize) -> bool {
-        let bits = self.entero(BITS).filter(|_| self.sin_filtro());
+        let bits = self.bits().or_else(|| self.entero(BITS));
+        let bits = bits.filter(|_| self.sin_filtro());
         let minimo = bits.and_then(|bits| self.renglones(bits));
         minimo.is_none_or(|minimo| minimo <= largo)
     }
@@ -424,6 +439,8 @@ mod pruebas {
         let sigue = &b" Q"[..];
         let sobra = gris(5, b" datosSECRETO\nEI Q");
         assert_eq!(sobra, Some((&b"datos"[..], sigue, Toda)));
+        let pegado = gris(5, b" datosSECRETOEI Q");
+        assert_eq!(pegado, Some((&b"datos"[..], sigue, SegunSusDatos)));
         let con_falso = [b" ", FALSO, b"SECRETO\nEI Q"].concat();
         let sobra = gris(FALSO.len(), &con_falso);
         assert_eq!(sobra, Some((FALSO, sigue, SegunSusDatos)));
@@ -456,7 +473,9 @@ mod pruebas {
                 "/W 5 /H 1 /BPC 8 /CS /G",
                 b" datosSECRETO EI(VISIBLE)Tj BI ID x EI Q",
             ),
-            // Cortada: el final al que llega es de otra imagen, o está dentro de un texto.
+            // Cortada: no llega, o el final al que llega es de otra imagen o está dentro de un texto.
+            ("/W 3 /H 1 /BPC 8 /CS /RGB", b" datos EI"),
+            ("/W 9 /H 1 /BPC 8 /CS /G", b" datos EI% S\nq BI ID x EI Q"),
             (
                 "/W 9 /H 1 /BPC 8 /CS /G",
                 b" datos EI (VISIBLE) Tj BI ID x EI Q",

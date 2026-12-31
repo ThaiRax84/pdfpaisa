@@ -909,13 +909,36 @@ fn de_una_hoja_con_su_contenido_partido_no_se_quita_nada_y_hay_dudas() {
     }
 }
 
+fn con_flate(datos: &[u8]) -> Vec<u8> {
+    let mut escritor = ZlibEncoder::new(Vec::new(), Compression::none());
+    escritor.write_all(datos).unwrap();
+    escritor.finish().unwrap()
+}
+
+#[test]
+fn si_un_salto_de_dos_bytes_antes_de_los_datos_cambia_hay_dudas() {
+    let datos = con_flate(b"datos");
+    for (filtro, datos, separa, sobra, dudas) in [
+        ("Fl", &datos[..], " ", "x", 0),
+        ("Fl", &datos, "\r\n", "", 0),
+        ("Fl", &datos, "\r\n", "x", 1),
+        ("DCT", JPG_LIMPIO, "\r\n", "x", 0),
+        ("AHx", b"6461746F73>", "\r\n", "x", 0),
+    ] {
+        let antes = format!("BI /W 5 /H 1 /BPC 8 /CS /G /F /{filtro} ID{separa}");
+        let contenido = [antes.as_bytes(), datos, sobra.as_bytes(), b"\nEI"].concat();
+        let hecho = exportar(&en_todos_lados(&contenido), &[(0, 1, 0)]).unwrap();
+        assert_eq!(crate::dudas(), dudas, "{filtro} {separa:?} {sobra}");
+        for limpio in con_imagenes(&hecho) {
+            assert!(limpio.ends_with(&[datos, b"\nEI"].concat()));
+        }
+    }
+}
+
 #[test]
 fn una_imagen_con_un_ei_adentro_no_se_cierra_ahi() {
     const FALSO: &[u8] = b"EI (PUNTOS) Tj ";
-    let mut flate = Vec::new();
-    let mut escritor = ZlibEncoder::new(&mut flate, Compression::none());
-    escritor.write_all(FALSO).unwrap();
-    escritor.finish().unwrap();
+    let flate = con_flate(FALSO);
     let (inicio, resto) = JPG_LIMPIO.split_at(2);
     let jpg = [inicio, b"\xFF\xFE\0\x11", FALSO, resto].concat();
     for (de, datos, limpios) in [

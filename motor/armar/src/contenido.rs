@@ -1,4 +1,4 @@
-use crate::incrustadas::Certeza;
+use crate::incrustadas::{Certeza, Imagen};
 use crate::lectura::par;
 use crate::limpieza::FlujoLimpio;
 use crate::palabras::{Fin, Trozos, comentarios, en_blanco, es_operador, es_regular};
@@ -73,9 +73,13 @@ pub fn limpio(
                 (cierre.certeza != Certeza::Ninguna).then_some(())?;
                 let datos = &contenido[cierre.datos.clone()];
                 let imagen = trozos.imagen.take();
+                // Quien toma como dato el segundo byte de un salto verá distinta la que se escriba.
+                let con_otro_dato = cierre.datos.start - trozo.end > 1
+                    && imagen.as_ref().is_some_and(Imagen::empieza_justo);
                 let limpia = imagen.and_then(|imagen| imagen.limpia(datos, &mut limpiar));
                 dudas |= cierre.certeza == Certeza::SegunSusDatos || limpia.is_none();
                 if let Some(Some(nueva)) = limpia {
+                    dudas |= con_otro_dato;
                     // La descripción se escribe de nuevo, ya sin comentarios.
                     while cambios.pop_if(|(donde, _)| donde.start > inicio).is_some() {}
                     cambios.push((inicio..cierre.sigue, nueva));
