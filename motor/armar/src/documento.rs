@@ -2,7 +2,8 @@ use crate::campos;
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
 use crate::lectura::{diccionario, nombre};
-use crate::limpieza::{Antes, CATEGORIAS, Nombrados, nombrados};
+use crate::limpieza::Antes;
+use crate::visores::{CATEGORIAS, Habia, Nombrados, nombrados};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -503,7 +504,7 @@ impl<'a> Copia<'a> {
         hojas: &[Hoja],
         raiz: ObjectId,
         capas: &mut Capas,
-        habia: &mut HashMap<ObjectId, Vec<Rc<Nombrados>>>,
+        habia: &mut Habia,
     ) -> Vec<(ObjectId, ObjectId)> {
         for hoja in hojas {
             self.copiar_pagina(hoja, raiz);
@@ -682,9 +683,9 @@ impl<'a> Copia<'a> {
         self.habia.extend(suyos.map(|suyos| (nuevo, vec![suyos])));
     }
 
-    /// Los de una hoja y los de cada uno de sus padres.
+    /// Los de una hoja y, después, los de cada uno de sus padres.
     fn anotar_los_de_la_hoja(&mut self, hoja: &Dictionary, nueva: ObjectId) {
-        let mut todos: Vec<Rc<Nombrados>> = self.nombrados(hoja, None).into_iter().collect();
+        let mut todos = vec![self.nombrados(hoja, None).unwrap_or_default()];
         let mut nodo = hoja;
         for _ in 0..NIVELES_DEL_ARBOL {
             let Some((id, padre)) = self.padre(nodo) else {

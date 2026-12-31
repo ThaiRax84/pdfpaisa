@@ -2,6 +2,7 @@ use crate::incrustadas::{Certeza, Imagen};
 use crate::lectura::par;
 use crate::limpieza::FlujoLimpio;
 use crate::palabras::{Fin, Trozos, comentarios, en_blanco, es_operador, es_regular};
+use crate::visores::{COLORES, ESTADOS, FORMAS, LETRAS, PROPIEDADES, SOMBRAS, TRAMAS};
 use lopdf::Stream;
 use std::ops::Range;
 
@@ -36,6 +37,44 @@ fn puede_traer_imagenes(contenido: &[u8]) -> bool {
         desde = lugar + 1;
     }
     false
+}
+
+/// Pasa a `con` cada operación de un contenido y lo escrito desde la anterior. `None` si el contenido
+/// acaba a medias o si `con` no entiende alguna.
+pub fn operaciones(
+    contenido: &[u8],
+    mut con: impl FnMut(&[u8], &[u8]) -> Option<()>,
+) -> Option<()> {
+    let mut desde = 0;
+    let mut trozos = Trozos::de(contenido);
+    while let Some(trozo) = trozos.next() {
+        let palabra = &contenido[trozo.clone()];
+        if !es_operador(palabra) {
+            continue;
+        }
+        let escrito = &contenido[desde..trozo.end];
+        // Lo que sigue no lleva delante los datos de la imagen.
+        desde = match palabra {
+            b"ID" => trozos.cierre.as_ref()?.sigue,
+            _ => trozo.end,
+        };
+        con(palabra, escrito)?;
+    }
+    (!trozos.a_medias).then_some(())
+}
+
+/// En qué categoría de los recursos busca una operación los nombres que lleva delante.
+pub fn categoria_de(operador: &[u8]) -> Option<usize> {
+    Some(match operador {
+        b"cs" | b"CS" | b"ID" => COLORES,
+        b"gs" => ESTADOS,
+        b"Tf" => LETRAS,
+        b"scn" | b"SCN" => TRAMAS,
+        b"BDC" | b"DP" => PROPIEDADES,
+        b"sh" => SOMBRAS,
+        b"Do" => FORMAS,
+        _ => return None,
+    })
 }
 
 /// Un contenido que ya se miró.
