@@ -3,8 +3,8 @@ mod comun;
 
 use comun::{CON_CONTRASENA, NO_ES_PDF};
 use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::object::Dict;
-use hayro::hayro_syntax::object::dict::keys::{KIDS, SUBTYPE, USER_UNIT};
+use hayro::hayro_syntax::object::dict::keys::{KIDS, PAGE, SUBTYPE, TYPE, USER_UNIT};
+use hayro::hayro_syntax::object::{Dict, Name};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::vello_cpu::Pixmap;
@@ -132,9 +132,10 @@ fn leer(puntero: *const u8, largo: usize) -> Result<Abierto, i32> {
 fn numerar(pdf: &Pdf) -> Option<Vec<(usize, [u32; 2])>> {
     let mut vistos = HashSet::new();
     let hojas = pdf.pages().iter().map(Page::raw).enumerate();
-    // Sin árbol, hayro cuenta como hojas también las notas: son las únicas que traen `Subtype`.
+    // Sin árbol, hayro cuenta como hojas también las notas: traen `Subtype` y no dicen ser una hoja.
+    let dice_ser_hoja = |hoja: &Dict<'_>| hoja.get::<Name<'_>>(TYPE).as_deref() == Some(PAGE);
     hojas
-        .filter(|(_, hoja)| !hoja.contains_key(SUBTYPE))
+        .filter(|(_, hoja)| !hoja.contains_key(SUBTYPE) || dice_ser_hoja(hoja))
         .map(|(lugar, hoja)| {
             let id = hoja.obj_id()?;
             let es_ella = pdf.xref().get::<Dict<'_>>(id).as_ref() == Some(hoja);
@@ -216,6 +217,10 @@ fn escala(puntos: f32, pixeles: u16) -> f32 {
     }
     escala
 }
+
+#[cfg(test)]
+#[path = "../../casos.rs"]
+mod casos;
 
 #[cfg(test)]
 mod pruebas {
@@ -332,5 +337,63 @@ mod pruebas {
         }
         assert_eq!(ancho_puntos(5), f64::from(SIN_ESA_PAGINA));
         assert_eq!(alto_puntos(0), f64::from(SIN_ESA_PAGINA));
+    }
+
+    fn lista(paginas: i32) -> Vec<[u32; 2]> {
+        let paginas = usize::try_from(paginas).unwrap();
+        // SAFETY: `hojas` entrega dos `u32` por cada hoja del que se acaba de abrir.
+        unsafe { std::slice::from_raw_parts(hojas().cast(), paginas) }.to_vec()
+    }
+
+    #[test]
+    fn la_lista_dice_que_objeto_es_cada_hoja_que_se_dibuja() {
+        for caso in casos::casos() {
+            let paginas = abrir_bytes(caso.pdf.as_bytes());
+            let esperadas = match caso.hojas {
+                Ok(hojas) => hojas,
+                Err(error) => {
+                    assert_eq!(paginas, error, "{}", caso.nombre);
+                    assert!(hojas().is_null());
+                    continue;
+                }
+            };
+            let numeros: Vec<[u32; 2]> = esperadas.iter().map(|una| [una.numero, 0]).collect();
+            assert_eq!(lista(paginas), numeros, "{}", caso.nombre);
+            for (pagina, una) in (1..).zip(&esperadas) {
+                let medida = [ancho_puntos(pagina), alto_puntos(pagina)];
+                assert_eq!(medida, una.medida.map(f64::from), "{}", caso.nombre);
+                let dice = con_abierto(|abierto| {
+                    let dice = hoja(abierto, pagina)?.page_stream().unwrap();
+                    Ok(String::from_utf8_lossy(dice).into_owned())
+                });
+                assert_eq!(dice.unwrap().trim(), una.contenido, "{}", caso.nombre);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "pide la muestra de PDF de pdf.js"]
+    fn muestra_leida_por_el_que_dibuja() {
+        let leer = |_: &str, bytes: &[u8]| {
+            let paginas = abrir_bytes(bytes);
+            if paginas < 0 {
+                return format!("{paginas}");
+            }
+            let de_cada_una = (1..)
+                .zip(lista(paginas))
+                .map(|(pagina, [numero, generacion])| {
+                    let contenido = con_abierto(|abierto| {
+                        let dice = hoja(abierto, pagina)?.page_stream();
+                        Ok(casos::huella(dice.unwrap_or_default()))
+                    });
+                    format!("{numero} {generacion} {}", contenido.unwrap())
+                });
+            de_cada_una.collect::<Vec<_>>().join(";")
+        };
+        let hechos = casos::con_la_muestra(leer);
+        let renglones = hechos.into_iter().map(|(nombre, leido)| {
+            format!("{nombre}\t{}\n", leido.unwrap_or("se cayó".to_string()))
+        });
+        std::fs::write(casos::LEIDO, String::from_iter(renglones)).unwrap();
     }
 }

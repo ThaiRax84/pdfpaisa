@@ -39,6 +39,8 @@ const enviados = (worker) =>
     [accion, archivo, pagina].filter((dato) => dato !== undefined).join(' '),
   );
 const DIBUJO = { ok: true, ancho: 1, alto: 1 };
+const NUMEROS = Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0);
+const DE_LA_FOTO = Uint8Array.of(4, 0, 0, 0, 0, 0, 0, 0);
 
 // Manda el pedido, contesta lo que llegue al worker y entrega el resultado.
 async function contestando(promesa, ...respuestas) {
@@ -57,14 +59,14 @@ async function agregarFoto(pedidos) {
   conversion.contestar({ ok: true, salidas: [DE_JPG], formularios: false });
   await turno();
   const dibujante = workers.find((worker) => worker.vivo);
-  dibujante.contestar({ ok: true, paginas: 1 });
+  dibujante.contestar({ ok: true, paginas: 1, numeros: DE_LA_FOTO });
   return { conversion, dibujante, agregado: await agregado };
 }
 
 async function conPdf(total = 1) {
   const pedidos = crearPedidos();
   for (let i = 0; i < total; i++) {
-    await contestando(pedidos.agregar(PDF), { ok: true, paginas: 9 });
+    await contestando(pedidos.agregar(PDF), { ok: true, paginas: 9, numeros: NUMEROS });
   }
   return pedidos;
 }
@@ -78,7 +80,7 @@ const estado = async (promesa) => {
 
 test('agregar un PDF lo abre en el worker que dibuja; lo desconocido no llega a un worker', async () => {
   const pedidos = crearPedidos();
-  const agregado = await contestando(pedidos.agregar(PDF), { ok: true, paginas: 3 });
+  const agregado = await contestando(pedidos.agregar(PDF), { ok: true, paginas: 3, numeros: NUMEROS });
   assert.deepEqual(agregado, { ok: true, clave: 1, tipo: 'pdf', paginas: 3 });
   assert.match(String(ultimo().direccion), /\/web\/motor\.mjs$/);
   assert.deepEqual(ultimo().opciones, { type: 'module' });
@@ -301,8 +303,8 @@ test('cada exportación estrena worker y lo termina; el error dice qué archivo 
   assert.deepEqual(pedido, {
     accion: 'exportar',
     archivos: [
-      { tipo: 'pdf', bytes: DE_JPG },
-      { tipo: 'pdf', bytes: PDF },
+      { tipo: 'pdf', bytes: DE_JPG, numeros: DE_LA_FOTO },
+      { tipo: 'pdf', bytes: PDF, numeros: NUMEROS },
     ],
     salidas: [{ hojas: UNA_HOJA[0], inicio, total: 1 }],
     numerar: estilo,

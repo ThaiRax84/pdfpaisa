@@ -36,8 +36,17 @@ const latin = (bytes) => Buffer.from(bytes).toString('latin1');
 const pdf = (bytes) => ({ tipo: 'pdf', bytes });
 const hoja = (archivo, pagina, giro = 0) => ({ archivo, pagina, giro });
 const salida = (hojas, inicio = 1, total = hojas.length) => ({ hojas, inicio, total });
-const exportar = (archivos, salidas, sellos) =>
-  pedir({ accion: 'exportar', archivos, salidas, ...sellos });
+// Como la mesa: las hojas de cada PDF son las que encontró el que dibuja al abrirlo.
+const conSusHojas = async (archivo) => {
+  if (archivo.tipo !== 'pdf') return archivo;
+  const { numeros } = await pedir({ accion: 'abrir', archivo: 'prueba', bytes: archivo.bytes });
+  return { ...archivo, numeros };
+};
+const exportar = async (archivos, salidas, sellos) => {
+  const listos = [];
+  for (const archivo of archivos) listos.push(await conSusHojas(archivo));
+  return pedir({ accion: 'exportar', archivos: listos, salidas, ...sellos });
+};
 const NUMERAR = { vertical: 'abajo', horizontal: 'derecha', formato: 'pagina', tamano: 12 };
 
 // El motor de dibujo lo abre y pinta lo demás de la hoja.
@@ -112,7 +121,8 @@ test('si una salida falla no se entrega ninguna', async () => {
 
 test('lo que recibe el worker se suelta en cuanto lo tiene el motor', async () => {
   const bytes = DOS.slice();
-  const archivos = [pdf(bytes), pdf(bytes)];
+  const { numeros } = await conSusHojas(pdf(bytes));
+  const archivos = [{ ...pdf(bytes), numeros }, { ...pdf(bytes), numeros }];
   const hecho = new Promise((listo) => esperas.set(++ultimo, listo));
   oyente({ data: { id: ultimo, accion: 'exportar', archivos, salidas: [salida([hoja(1, 2)])] } });
   assert.equal((await hecho).ok, true);
@@ -144,6 +154,37 @@ test('un acento suelto se escribe igual que la letra completa', async () => {
   assert.deepEqual(sellosDe(salidas[0]), ['ñandú']);
 });
 
+test('con el árbol dañado, cada hoja que se ve es la que se descarga', async () => {
+  const lado = (n) => 100 + 10 * n;
+  const de = (n, claves) => `<< ${claves} /MediaBox [0 0 ${lado(n)} 100] /Contents ${n + 4} 0 R >>`;
+  const danado = armarPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [99 0 R 3 0 R 3 0 R null 4 0 R 6 0 R 5 0 R 7 0 R] /Count 7 >>',
+    de(3, '/Type /Page'),
+    de(4, '/Type /Pagina'),
+    de(5, ''),
+    '<< /Type /Pages /Parent 2 0 R /Kids [2 0 R 3 0 R] >>',
+    flujo('0 0 30 30 re f'),
+    flujo('0 0 40 40 re f'),
+    flujo('0 0 50 50 re f'),
+  ]);
+  const dibujar = (bytes, pagina) => pedir({ accion: 'dibujar', bytes, pagina, ancho: 90 });
+  const { paginas } = await pedir({ accion: 'abrir', archivo: 'prueba', bytes: danado });
+  assert.equal(paginas, 4);
+  for (const pagina of [1, 2, 3]) {
+    const hecho = await exportar([pdf(danado)], [salida([hoja(0, pagina)])]);
+    assert.equal(hecho.ok, true, `hoja ${pagina}: ${hecho.error}`);
+    const { imagen, ...medida } = await dibujar(danado, pagina);
+    const { imagen: descargada, ...suMedida } = await dibujar(hecho.salidas[0], 1);
+    assert.deepEqual(suMedida, medida);
+    assert.ok(Buffer.from(imagen).equals(Buffer.from(descargada)), `hoja ${pagina}`);
+    assert.ok(imagen.some((tono) => tono === 0), 'la hoja no está en blanco');
+  }
+  // La última es un flujo que está entre las hojas: no sale nada en su lugar.
+  const queNoEs = await exportar([pdf(danado)], [salida([hoja(0, 4)])]);
+  assert.deepEqual(queNoEs, { ok: false, error: -3 });
+});
+
 test('cada error llega con su código y el archivo que fue', async () => {
   const con = (cambio) => exportar([pdf(DOS)], [salida([hoja(0, 1)])], cambio);
   const cerrado = armarPdf(
@@ -151,6 +192,11 @@ test('cada error llega con su código y el archivo que fue', async () => {
     '/Encrypt << /Filter /Standard >> ',
   );
   const basura = Uint8Array.of(1, 2, 3);
+  const sinRevisar = (bytes, lista) => {
+    const numeros = lista && new Uint8Array(Uint32Array.from(lista).buffer);
+    const archivos = [{ ...pdf(bytes), numeros }];
+    return pedir({ accion: 'exportar', archivos, salidas: [salida([hoja(0, 1)])] });
+  };
   const marca = (texto) => ({ marca: { texto, tamano: 40, opacidad: 0.5 } });
   const casos = [
     [exportar([pdf(DOS), pdf(cerrado)], [salida([hoja(0, 1)])]), -2, 1],
@@ -171,6 +217,9 @@ test('cada error llega con su código y el archivo que fue', async () => {
     ]),
     [con({ numerar: { ...NUMERAR, vertical: 'medio' } }), -4],
     [con({ numerar: { ...NUMERAR, tamano: 100 } }), -4],
+    [sinRevisar(DOS), -7, 0],
+    [sinRevisar(DOS, [99, 0]), -3],
+    [sinRevisar(DOS, [3]), -3, 0],
     [con(marca('')), -6],
     [con(marca('🌵')), -6],
   ];

@@ -6,31 +6,31 @@ Rama `avance/motor-7`, 31 de diciembre de 2026. Todavía no se publica ni se usa
 
 - **Pantalla:** las once herramientas, en computadora y celular, con el fondo verde petróleo. Falta el visto bueno final.
 - **Motor:** une, divide, gira, numera, marca, limpia y dibuja. Corregido hasta `604970a` y sin comentarios de más.
-- **Borrador de A, solo la mitad de `dibujar`** (`motor/dibujar/src/lib.rs`): `Abierto` guarda el lugar y el número de objeto de cada hoja, `numerar()` los revisa y `hojas()` los entrega. Nadie llama todavía a `hojas()`: la descarga sigue escogiendo las hojas como antes.
-- **Con el borrador incluido pasa todo:** 194 pruebas de Rust, 217 de JavaScript, `fmt`, `clippy` y `verificar`. El borrador aún no tiene pruebas propias.
-- **En curso:** A, empezada en la HP el 31 de diciembre de 2026. Siguen C y B, en ese orden.
+- **A, una sola lista de hojas:** la descarga usa la lista que entrega el que dibuja y cada hoja hereda por el camino del árbol que llega a ella. En la muestra, las primeras tres hojas de cada PDF se ven igual en la miniatura y en la descarga, salvo dos a las que se les quita un anexo.
+- **Pasa todo:** 208 pruebas de Rust, 218 de JavaScript, `fmt`, `clippy` y `verificar`. En la HP las de pantalla corrieron con Edge, porque no tiene Chrome: falta repetirlas con Chrome.
+- **En curso:** C, y después B.
+
+### Lo que se sabe de A
+
+- Una hoja de la lista que el que arma no puede leer da error solo si se elige; las demás del archivo sí salen.
+- También hay `dudas` si el árbol pasa por algo que el que arma no pudo leer, tuvo que enmendar o tomó de una versión que quizá no es la que usa hayro.
+- Sin aviso queda un caso raro: una hoja definida dos veces en un PDF cuyo índice está mal escrito y solo uno de los dos motores lo entiende. Ya pasaba antes de A.
+- Una hoja con `Subtype` cuenta si su `Type` es `Page`. Sin ese `Type`, es una nota.
+- Con una clave repetida en el mismo diccionario, o con recursos a los que se llega por dos referencias seguidas, hayro lee distinto a los demás visores: la descarga queda como el original y la miniatura no. No avisa.
+- El contenido de cada hoja es igual en los dos motores en todos los PDF de la muestra que abren y salen, menos en `issue22487.pdf`: viene en Brotli, que hayro no descomprime y lopdf sí. La descarga trae el contenido completo.
+- Dudas en la muestra: 19 al sacar la primera hoja y 22 al sacar hasta 40. Dos nacen de A: `issue9418.pdf`, cuyo catálogo no está donde dice, y `poppler-395-0-fuzzed.pdf`, que antes daba error.
+- Exportar los PDF más grandes de la muestra tarda 1 % más que antes de A.
 
 ## Por qué
 
-Una revisión independiente rechazó el motor por dos causas y un aviso que falta:
+Una revisión independiente rechazó el motor por dos causas y un aviso que falta. La primera, A, ya está corregida:
 
-- **A.** El que dibuja (hayro) y el que arma (lopdf) recorren el árbol cada uno a su modo. Con un árbol dañado, la miniatura y la descarga pueden ser hojas distintas.
 - **B.** Se quita lo conocido y pasa lo demás: autor y fechas en `PTEX.InfoDict`, datos de `AAPL:AKExtras`, o una clave inventada que lleva al texto de una hoja quitada.
 - **C.** Hay notas sin dibujo propio que Chrome o Firefox sí muestran y la miniatura no, sin avisar.
 
 ## Qué sigue
 
 Un commit por letra, `fix(motor): …`, cada uno con sus pruebas. Se corrige la causa, no los ejemplos.
-
-### A. Una sola lista de hojas
-
-- `armar` recibe la lista de `hojas()` junto con el archivo y esas son sus hojas. Deja de escoger con `page_iter`.
-- Un número que no existe, no es un diccionario o es un nodo del árbol: error, nunca otra hoja ni una en blanco.
-- Hoja sin número propio, número repetido u hoja con `Kids`: error al abrir.
-- Un diccionario con `Subtype` es una nota, no una hoja: queda fuera de la lista.
-- Cada hoja hereda por el camino del árbol que llega a ella. Si no está en el árbol, no hereda. Si por `/Parent` heredaría otra cosa, `dudas`.
-- La pantalla sigue pidiendo `{archivo, pagina}`; la traducción vive en `web/motor.mjs` y `web/mesa/pedidos.mjs`. Las imágenes no cambian.
-- Prueba nativa: el contenido descomprimido de cada hoja, por número de objeto, es igual en hayro y en lopdf, también en archivos con varias versiones guardadas. Si alguno difiere, se reporta antes de decidir.
 
 ### B. Solo sale lo que está en la tabla
 
@@ -53,7 +53,7 @@ Resaltado, subrayado, tachado, ondulado, recuadro, círculo, trazo, línea, pol�
 
 ### Terminado cuando
 
-- Hay pruebas de hoja que falta, repetida, sin tipo y con árbol roto; de una clave desconocida en cada tipo, con dato directo y con referencia a una hoja quitada; y de cada nota sin dibujo. Cada una falla si se quita su arreglo.
+- Hay pruebas de una clave desconocida en cada tipo, con dato directo y con referencia a una hoja quitada; y de cada nota sin dibujo. Cada una falla si se quita su arreglo.
 - De los 1,136 PDF de la muestra, ninguno saca autor, fecha, programa ni ruta fuera de lo que se ve o se abre (hoy, 21).
 - La primera hoja se ve igual antes y después en PDFium y pdf.js, o hay dudas.
 - Las dudas de más no suben: hoy 19 al sacar la primera hoja y 21 al sacar hasta 40. Se cuentan aparte las de C, unas 24, y las que nacen de estos puntos.

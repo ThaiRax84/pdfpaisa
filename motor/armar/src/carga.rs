@@ -1,9 +1,10 @@
 use crate::errores::{CON_CONTRASENA, DEMASIADO_GRANDE, NO_ES_PDF, Resultado};
 use crate::lectura::{buscar, contiene, filtros, nombre, par, recorrer, resolver};
-use crate::palabras::{Trozos, en_blanco, es_regular, sin_escapes};
+use crate::palabras::{Trozos, comentarios, en_blanco, es_regular, sin_escapes};
 use lopdf::xref::{Xref, XrefEntry};
 use lopdf::{
-    DEFAULT_MAX_DECOMPRESSED_SIZE, DecompressError, Document, Error, Object, ObjectId, ObjectStream,
+    DEFAULT_MAX_DECOMPRESSED_SIZE, DecompressError, Document, Error, LoadOptions, Object, ObjectId,
+    ObjectStream,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hint::black_box;
@@ -12,6 +13,8 @@ use std::ops::Range;
 const CABEZA: &[u8] = b"%PDF-1.7\n";
 // De sobra para lo que un `trailer` dice de una clave.
 const LARGO_DE_UN_VALOR: usize = 4096;
+// De sobra para `número generación obj`.
+const LARGO_DE_UN_ENCABEZADO: usize = 64;
 // Donde se busca el `startxref`: después puede venir basura.
 const COLA: usize = 1024;
 // Tope por si el archivo miente al decir cuántos objetos tiene.
@@ -22,8 +25,24 @@ const PEDIDO_MINIMO: usize = 4 << 20;
 
 pub struct Cargado {
     pub documento: Document,
-    /// Los flujos que no se pudo comprobar dónde acaban.
+    /// Los flujos que no se pudo comprobar dónde acaban, y lo que otro lector quizá lee distinto.
     pub dudosos: HashSet<ObjectId>,
+    /// Lo que se cita y está en el archivo, pero no se cargó como está escrito: otro lector quizá lo lee.
+    pub perdidos: HashSet<ObjectId>,
+    /// Si el catálogo que decía el archivo no sirvió y se usa otro.
+    pub otro_catalogo: bool,
+}
+
+impl Cargado {
+    /// También de lo que venga dentro, si alguno es un flujo de objetos.
+    fn dudar_de(&mut self, ids: HashSet<ObjectId>) {
+        for id in ids {
+            let comprimidos = objetos_comprimidos(&self.documento, id).into_keys();
+            let suyos: Vec<ObjectId> = comprimidos.chain([id]).collect();
+            self.perdidos.extend(&suyos);
+            self.dudosos.extend(suyos);
+        }
+    }
 }
 
 /// lopdf deja fuera, sin avisar, lo que el índice no encuentra: si está en los bytes, se abre con un índice hecho aquí.
@@ -36,10 +55,54 @@ pub fn cargar(bytes: &[u8]) -> Resultado<Cargado> {
         Err(_) => Anterior::default(),
     };
     let con_indice = indice_en_su_lugar(bytes);
-    if anterior.hojas > 0 && anterior.faltan.is_empty() && con_indice {
+    let dicho = primera.as_ref().ok().map(|cargado| &cargado.documento);
+    let dicho = dicho.filter(|documento| documento.xref_recovery.is_none());
+    let base = buscar(bytes, b"%PDF-").unwrap_or(0);
+    let bien_dicho = |documento| todo_en_su_lugar(&bytes[base..], documento);
+    let sirve = dicho.is_some_and(bien_dicho);
+    // Si el índice dice otra que la última, que es la que se toma al rehacerlo.
+    let otra_que_la_ultima = |ultima: &Definicion| {
+        dicho.map_or(con_indice, |documento| {
+            let lugar = documento.reference_table.get(ultima.id.0);
+            !matches!(lugar, Some(&XrefEntry::Normal { offset, .. })
+                if offset as usize + base == ultima.lugar)
+        })
+    };
+    let completa = anterior.hojas > 0 && anterior.faltan.is_empty() && con_indice;
+    let sin_cargar = match &primera {
+        Ok(cargado) if completa => citados_sin_cargar(&cargado.documento),
+        _ => BTreeSet::new(),
+    };
+    if completa && sirve && sin_cargar.is_empty() {
         return primera;
     }
     let definiciones = definiciones(bytes);
+    let mut fuera = if completa && sirve {
+        HashSet::new()
+    } else {
+        fuera_de_lugar(bytes, &definiciones, sirve, otra_que_la_ultima)
+    };
+    // hayro no encuentra el que está anunciado con otra generación.
+    fuera.extend(definiciones.iter().map(|una| una.id).filter(|id| {
+        let entrada = dicho.and_then(|documento| documento.reference_table.get(id.0));
+        matches!(entrada, Some(&XrefEntry::Normal { generation, .. }) if generation != id.1)
+    }));
+    if let Some(documento) = dicho.filter(|_| sirve) {
+        let entradas = documento.reference_table.entries.iter();
+        let comprimidos = entradas
+            .filter(|(_, entrada)| matches!(entrada, XrefEntry::Compressed { .. }))
+            .map(|(&numero, _)| numero);
+        anterior.comprimidos = comprimidos.collect();
+    }
+    if completa {
+        if let Ok(cargado) = &mut primera {
+            // hayro lee también lo que el índice da por borrado.
+            let escritos = definiciones.iter().map(|una| una.id);
+            cargado.perdidos = escritos.filter(|id| sin_cargar.contains(id)).collect();
+            cargado.dudar_de(fuera);
+        }
+        return primera;
+    }
     if !con_indice {
         anterior.borrados = borrados_en(bytes, &definiciones);
         if let Ok(cargado) = &mut primera {
@@ -49,14 +112,31 @@ pub fn cargar(bytes: &[u8]) -> Resultado<Cargado> {
         }
     }
     let hay = |una: &Definicion| anterior.faltan.contains(&una.id);
+    let mut escritos = std::mem::take(&mut anterior.anunciados);
+    escritos.extend(definiciones.iter().map(|una| una.id));
+    let mut rehecho = true;
     let mut cargado = if anterior.hojas > 0 && !definiciones.iter().any(hay) {
-        primera?
+        let primera = primera?;
+        rehecho = !sirve;
+        primera
     } else {
         // Se suelta antes de armar la copia: un escaneo grande no cabría tantas veces en la memoria.
         drop(primera);
         reconstruir(bytes, &anterior, definiciones).map_or_else(|| abrir(bytes), Ok)?
     };
-    cargado.dudosos.extend(con_un_perdido(&cargado.documento));
+    let faltan = faltan(&cargado.documento);
+    cargado
+        .dudosos
+        .extend(con_un_perdido(&cargado.documento, &faltan));
+    let raiz = raiz_de(&cargado.documento);
+    let leida = |raiz: &ObjectId| cargado.documento.objects.contains_key(raiz);
+    cargado.otro_catalogo = raiz != anterior.raiz.or(raiz) || !raiz.as_ref().is_some_and(leida);
+    let sin_cargar = citados_sin_cargar(&cargado.documento);
+    let perdidos = sin_cargar.intersection(&escritos).copied();
+    cargado.perdidos.extend(perdidos);
+    if rehecho {
+        cargado.dudar_de(fuera);
+    }
     Ok(cargado)
 }
 
@@ -72,7 +152,12 @@ fn abrir(bytes: &[u8]) -> Resultado<Cargado> {
         return Err(CON_CONTRASENA);
     }
     let dudosos = revisar_flujos(&mut documento, bytes);
-    Ok(Cargado { documento, dudosos })
+    Ok(Cargado {
+        documento,
+        dudosos,
+        perdidos: HashSet::new(),
+        otro_catalogo: false,
+    })
 }
 
 fn clasificar(error: Error) -> i32 {
@@ -355,6 +440,22 @@ fn indice_en_su_lugar(bytes: &[u8]) -> bool {
     })
 }
 
+/// Si cada entrada lleva a su objeto. Con una mala, hayro deja de creerle al índice entero.
+fn todo_en_su_lugar(bytes: &[u8], documento: &Document) -> bool {
+    let entradas = &documento.reference_table.entries;
+    entradas.iter().all(|(&numero, entrada)| {
+        let &XrefEntry::Normal { offset, generation } = entrada else {
+            return true;
+        };
+        let escrito = bytes.get(offset as usize..).unwrap_or_default();
+        let escrito = &escrito[..escrito.len().min(LARGO_DE_UN_ENCABEZADO)];
+        let mut palabras = Trozos::de(escrito).map(|trozo| &escrito[trozo]);
+        palabras.next().and_then(numero_inicial) == Some(numero as usize)
+            && palabras.next().and_then(numero_inicial) == Some(generation.into())
+            && palabras.next() == Some(b"obj")
+    })
+}
+
 fn indice_anunciado(bytes: &[u8]) -> Option<&[u8]> {
     let bytes = &bytes[buscar(bytes, b"%PDF-")?..];
     let cola = &bytes[bytes.len().saturating_sub(COLA)..];
@@ -390,7 +491,14 @@ fn borrados_en(bytes: &[u8], definiciones: &[Definicion]) -> HashSet<u32> {
     let cabeza = if base.is_some() { b"" } else { CABEZA };
     let anuncio = cabeza.len() + lugar - base.unwrap_or(0);
     let anuncio = format!("\nstartxref\n{anuncio}\n%%EOF\n");
-    let Ok(documento) = Document::load_mem(&[cabeza, bytes, anuncio.as_bytes()].concat()) else {
+    let copia = [cabeza, bytes, anuncio.as_bytes()].concat();
+    // Si no es estricto y el árbol no se lee, lopdf rehace el índice y no dice qué se borró.
+    let estricto = LoadOptions {
+        strict: true,
+        ..LoadOptions::default()
+    };
+    let leido = Document::load_mem_with_options(&copia, estricto);
+    let Ok(documento) = leido.or_else(|_| Document::load_mem(&copia)) else {
         return HashSet::new();
     };
     let mut borrados = Anterior::de(&documento).borrados;
@@ -410,8 +518,8 @@ fn borrado(indice: &Xref, id: ObjectId) -> bool {
     }
 }
 
-/// lopdf quita el diccionario de cifrado después de usarlo.
-fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
+/// Lo que se cita y no se cargó. lopdf quita el diccionario de cifrado después de usarlo.
+fn citados_sin_cargar(documento: &Document) -> BTreeSet<ObjectId> {
     let cifrado = documento.encryption_state.as_ref();
     let cifrado = cifrado.and_then(|estado| estado.encrypt_object_id());
     let mut faltan = BTreeSet::new();
@@ -419,7 +527,6 @@ fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
         if let &Object::Reference(id) = objeto
             && !documento.objects.contains_key(&id)
             && cifrado != Some(id)
-            && !borrado(&documento.reference_table, id)
         {
             faltan.insert(id);
         }
@@ -427,11 +534,22 @@ fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
     faltan
 }
 
+/// Sin contar lo que quitó quien editó el PDF.
+fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
+    let mut faltan = citados_sin_cargar(documento);
+    faltan.retain(|&id| !borrado(&documento.reference_table, id));
+    faltan
+}
+
 #[derive(Default)]
 struct Anterior {
     hojas: usize,
     faltan: BTreeSet<ObjectId>,
+    /// Los que faltan aunque están en el índice.
+    anunciados: BTreeSet<ObjectId>,
     borrados: HashSet<u32>,
+    /// Los que el índice manda buscar en un flujo de objetos.
+    comprimidos: HashSet<u32>,
     raiz: Option<ObjectId>,
 }
 
@@ -449,17 +567,22 @@ impl Anterior {
             })
             .map(|(&numero, _)| numero)
             .collect();
-        let raiz = documento
-            .trailer
-            .get(b"Root")
-            .and_then(Object::as_reference);
+        let faltan = faltan(documento);
+        let anunciados = faltan.iter().copied();
         Self {
             hojas: documento.page_iter().count(),
-            faltan: faltan(documento),
+            anunciados: anunciados.filter(|id| indice.get(id.0).is_some()).collect(),
+            faltan,
             borrados,
-            raiz: raiz.ok(),
+            comprimidos: HashSet::new(),
+            raiz: raiz_de(documento),
         }
     }
+}
+
+fn raiz_de(documento: &Document) -> Option<ObjectId> {
+    let raiz = documento.trailer.get(b"Root");
+    raiz.and_then(Object::as_reference).ok()
 }
 
 struct Definicion {
@@ -602,18 +725,24 @@ fn reconstruir(
             .filter(|una| dice_menos(una))
             .map(|una| una.id)
             .collect();
+        let mut cambiados = Vec::new();
         for una in sin_cargar {
             let cuerpo = CABEZA.len() + una.cuerpo.start..CABEZA.len() + una.cuerpo.end;
-            enmendar(&mut copia[..largo][cuerpo]);
+            cambiados.extend(enmendar(&mut copia[..largo][cuerpo]).then_some(una.id));
         }
         if let Ok(enmendado) = abrir(&copia) {
             cargado = enmendado;
             cargado.dudosos.extend(cortos);
+            cargado.dudosos.extend(&cambiados);
+            cargado.perdidos.extend(cambiados);
         }
     }
 
     let documento = &mut cargado.documento;
-    poner_los_mas_nuevos(documento, anterior, &ultimas);
+    let cambiados = poner_los_mas_nuevos(documento, anterior, &ultimas);
+    cargado.dudosos.extend(&cambiados);
+    cargado.perdidos.extend(cambiados);
+    let documento = &mut cargado.documento;
     let mut catalogos: Vec<ObjectId> = documento
         .objects
         .iter()
@@ -632,8 +761,7 @@ fn reconstruir(
 }
 
 /// Sin un índice, el largo de ese flujo pudo pasarle por encima al objeto citado que no está.
-fn con_un_perdido(documento: &Document) -> Vec<ObjectId> {
-    let perdidos = faltan(documento);
+fn con_un_perdido(documento: &Document, perdidos: &BTreeSet<ObjectId>) -> Vec<ObjectId> {
     if perdidos.is_empty() {
         return Vec::new();
     }
@@ -735,13 +863,34 @@ fn referencia(escrita: &[u8]) -> Option<ObjectId> {
 }
 
 /// lopdf lo deja fuera entero, y los visores se lo saltan, si hay palabras sueltas entre las claves o el largo no cuadra.
-fn enmendar(cuerpo: &mut [u8]) {
+/// Dice si le quitó algo que cada lector pudo entender a su modo.
+fn enmendar(cuerpo: &mut [u8]) -> bool {
     let mut borrar: Vec<Range<usize>> = Vec::new();
     let mut largo: Vec<Range<usize>> = Vec::new();
     let mut en_el_largo = false;
+    let mut fin_del_anterior = 0;
+    let mut listas = 0;
+    let mut falta_el_valor = false;
+    let mut raro = false;
     for trozo in Trozos::de(cuerpo) {
         let escrito = &cuerpo[trozo.clone()];
+        // Lo que no es ni un trozo: un comentario, o un `)` que no cierra nada.
+        let entre = fin_del_anterior..trozo.start;
+        let con_tinta = |donde: Range<usize>| {
+            let bytes = cuerpo[donde].iter();
+            bytes.filter(|&&byte| !en_blanco(&[byte])).count()
+        };
+        let de_comentarios: usize = comentarios(cuerpo, entre.clone()).map(con_tinta).sum();
+        raro |= con_tinta(entre.clone()) > de_comentarios;
+        borrar.push(entre);
+        fin_del_anterior = trozo.end;
         if !es_regular(escrito[0]) {
+            match escrito {
+                b"[" => listas += 1,
+                b"]" => listas -= 1,
+                _ => {}
+            }
+            falta_el_valor = escrito[0] == b'/' && !falta_el_valor;
             en_el_largo = escrito == b"/Length";
             if en_el_largo {
                 largo.push(trozo);
@@ -754,23 +903,80 @@ fn enmendar(cuerpo: &mut [u8]) {
                 borrar.append(&mut largo);
                 break;
             }
-            _ if en_el_largo => largo.push(trozo),
+            _ if en_el_largo => {
+                raro |= escrito != b"R" && escrito.iter().any(u8::is_ascii_alphabetic);
+                largo.push(trozo);
+            }
             b"true" | b"false" | b"null" | b"R" => {}
-            _ if escrito[0].is_ascii_alphabetic() => borrar.push(trozo),
+            _ if escrito[0].is_ascii_alphabetic() => {
+                // hayro se la salta donde iría una clave, si no parece el principio de `null`, `true` o `false`.
+                raro |= listas > 0 || falta_el_valor || matches!(escrito[0], b'n' | b't' | b'f');
+                borrar.push(trozo);
+                continue;
+            }
             _ => {}
         }
+        falta_el_valor = false;
     }
     for trozo in borrar {
         cuerpo[trozo].fill(b' ');
     }
+    raro
+}
+
+/// Lo que no todos ven si aquí se rehizo el índice. hayro usa el último que se anuncia si le sirve, y ahí no
+/// está lo que viene después, lo que da por borrado ni qué versión toma aquí. Si no le sirve, busca hasta
+/// dentro de los flujos y se queda con la última.
+fn fuera_de_lugar(
+    bytes: &[u8],
+    definiciones: &[Definicion],
+    sirve: bool,
+    vale_otra: impl Fn(&Definicion) -> bool,
+) -> HashSet<ObjectId> {
+    let anuncio = ultimo(bytes, b"startxref");
+    let borrados = borrados_en(bytes, definiciones);
+    let mut versiones: HashMap<ObjectId, (&[u8], bool, &Definicion)> = HashMap::new();
+    let mut fuera = HashSet::new();
+    for una in definiciones {
+        let cuerpo = &bytes[una.cuerpo.clone()];
+        let cuerpo = &cuerpo[..ultimo(cuerpo, b"endobj").unwrap_or(cuerpo.len())];
+        let suyas = versiones.entry(una.id).or_insert((cuerpo, false, una));
+        suyas.1 |= suyas.0 != cuerpo;
+        suyas.2 = una;
+        let despues = anuncio.is_some_and(|anuncio| una.lugar > anuncio);
+        if despues || borrados.contains(&una.id.0) {
+            fuera.insert(una.id);
+        }
+    }
+    if !sirve {
+        let vistos: HashSet<usize> = definiciones.iter().map(|una| una.cuerpo.start).collect();
+        let sin_ver = lugares_de_objeto(bytes).filter(|aqui| !vistos.contains(&(aqui + 3)));
+        fuera.extend(sin_ver.filter_map(|aqui| {
+            let (id, _) = identidad(&bytes[..aqui])?;
+            let tapada = versiones.get(&id).is_some_and(|suyas| suyas.2.lugar > aqui);
+            (!tapada).then_some(id)
+        }));
+    }
+    let distintas = versiones.into_values().filter(|&(_, varias, _)| varias);
+    let ultimas = distintas.map(|(_, _, ultima)| ultima);
+    fuera.extend(ultimas.filter(|una| vale_otra(una)).map(|una| una.id));
+    fuera
+}
+
+fn ultimo(bytes: &[u8], palabra: &[u8]) -> Option<usize> {
+    bytes
+        .windows(palabra.len())
+        .rposition(|parte| parte == palabra)
 }
 
 /// Un objeto puede estar definido suelto y en varios flujos de objetos: manda el último del archivo.
+/// Devuelve los que también están sueltos: para hayro mandan esos, si el índice no dice otra cosa.
 fn poner_los_mas_nuevos(
     documento: &mut Document,
     anterior: &Anterior,
     ultimas: &BTreeMap<u32, Definicion>,
-) {
+) -> Vec<ObjectId> {
+    let mut cambiados = Vec::new();
     let mut por_lugar: Vec<&Definicion> = ultimas.values().collect();
     por_lugar.sort_by_key(|una| una.lugar);
     for flujo in por_lugar {
@@ -780,16 +986,20 @@ fn poner_los_mas_nuevos(
                 .is_some_and(|otra| otra.lugar > flujo.lugar);
             if !hay_otro && !anterior.borrados.contains(&id.0) {
                 documento.objects.insert(id, objeto);
+                let suelto = ultimas.contains_key(&id.0);
+                let dicho = anterior.comprimidos.contains(&id.0);
+                cambiados.extend((suelto && !dicho).then_some(id));
             }
         }
     }
+    cambiados
 }
 
 #[cfg(test)]
 pub mod pruebas {
     use super::*;
-    use crate::documento::Fuente;
-    use crate::documento::pruebas::{bytes, cifrado};
+    use crate::casos::{agregar, escribir};
+    use crate::documento::pruebas::{abrir, bytes, cifrado};
     use crate::errores::SIN_PAGINAS;
     use crate::lectura::completo;
     use lopdf::{Dictionary, dictionary};
@@ -801,33 +1011,6 @@ pub mod pruebas {
     ];
     pub const CONTENIDO: &str = "4 0 obj\n<< /Length 7 >>\nstream\n(uno)Tj\nendstream\nendobj\n";
     const NOTA: &str = "5 0 obj\n<< /Subtype /Text >>\nendobj\n";
-
-    /// Agrega a `antes` los objetos con su índice, como lo hace quien guarda cambios en un PDF.
-    pub fn agregar(antes: &str, objetos: &[&str], libres: &[u32], trailer: &str) -> String {
-        let mut pdf = antes.to_string();
-        let mut indice = String::from("xref\n0 1\n0000000000 65535 f \n");
-        for objeto in objetos {
-            let numero = objeto.split(' ').next().unwrap();
-            indice += &format!("{numero} 1\n{:010} 00000 n \n", pdf.len());
-            pdf += objeto;
-        }
-        for libre in libres {
-            indice += &format!("{libre} 1\n0000000000 00001 f \n");
-        }
-        let anterior = antes
-            .rfind("xref\n0 1")
-            .map(|lugar| format!("/Prev {lugar}"));
-        let inicio = pdf.len();
-        let anterior = anterior.unwrap_or_default();
-        pdf + &indice
-            + &format!(
-                "trailer\n<< /Size 20 /Root 1 0 R {anterior} {trailer} >>\nstartxref\n{inicio}\n%%EOF\n"
-            )
-    }
-
-    pub fn escribir(objetos: &[&str]) -> String {
-        agregar("%PDF-1.4\n", objetos, &[], "")
-    }
 
     fn documento(bytes: &[u8]) -> Document {
         cargar(bytes).unwrap().documento
@@ -912,11 +1095,19 @@ pub mod pruebas {
                 .replace("xref\n0 1", "xxxx\n0 1"),
             bueno.split("xref\n").next().unwrap().to_string(),
             escribir(&[HOJA[0], HOJA[1], HOJA[2], &letra, NOTA]),
+            escribir(&[
+                HOJA[0],
+                HOJA[1],
+                &HOJA[2].replace(" >>", ") >>"),
+                CONTENIDO,
+                NOTA,
+            ]),
         ];
         for (caso, pdf) in casos.iter().enumerate() {
             let documento = documento(pdf.as_bytes());
             assert_eq!(documento.page_iter().count(), 1, "caso {caso}");
             assert_eq!(contenido(&documento, 4), "(uno)Tj", "caso {caso}");
+            assert!(documento.objects.contains_key(&(3, 0)), "caso {caso}");
         }
     }
 
@@ -1010,37 +1201,33 @@ pub mod pruebas {
             (&escribir(&["1 0 obj\n<<\nendobj\n"]), SIN_PAGINAS),
         ];
         for (basura, error) in casos {
-            assert_eq!(
-                Fuente::abrir(basura.as_bytes()).err(),
-                Some(error),
-                "{basura}"
-            );
+            assert_eq!(abrir(basura.as_bytes()).err(), Some(error), "{basura}");
         }
     }
 
     #[test]
     fn el_cifrado_que_lopdf_no_entiende_se_rechaza() {
-        let abrir = |cambiar: &dyn Fn(&mut Document, ObjectId)| {
+        let al_abrir = |cambiar: &dyn Fn(&mut Document, ObjectId)| {
             let mut documento = cifrado("");
             let cifrado = documento.trailer.get(b"Encrypt").unwrap();
             let cifrado = cifrado.as_reference().unwrap();
             cambiar(&mut documento, cifrado);
-            Fuente::abrir(&bytes(&mut documento)).err()
+            abrir(&bytes(&mut documento)).err()
         };
-        assert_eq!(abrir(&|_, _| {}), None);
-        let filtros = abrir(&|documento, cifrado| {
+        assert_eq!(al_abrir(&|_, _| {}), None);
+        let filtros = al_abrir(&|documento, cifrado| {
             let filtros = documento.add_object(Dictionary::new());
             let cifrado = documento.get_dictionary_mut(cifrado).unwrap();
             cifrado.set("CF", filtros);
         });
         assert_eq!(filtros, Some(CON_CONTRASENA));
-        let uno = abrir(&|documento, cifrado| {
+        let uno = al_abrir(&|documento, cifrado| {
             let filtro = documento.add_object(Dictionary::new());
             let cifrado = documento.get_dictionary_mut(cifrado).unwrap();
             cifrado.set("CF", dictionary! { "StdCF" => filtro });
         });
         assert_eq!(uno, Some(CON_CONTRASENA));
-        let suyo = abrir(&|documento, _| {
+        let suyo = al_abrir(&|documento, _| {
             let mut flujos = documento.objects.values_mut();
             let flujo = flujos.find_map(|objeto| objeto.as_stream_mut().ok());
             flujo.unwrap().dict.set("Filter", vec!["Crypt".into()]);

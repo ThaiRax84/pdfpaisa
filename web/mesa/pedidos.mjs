@@ -199,15 +199,15 @@ export function crearPedidos() {
       dibujante.cerrar(clave);
       return CANCELADO;
     }
-    archivos.set(clave, bytes);
+    archivos.set(clave, { bytes, numeros: abierto.numeros });
     return { ok: true, clave, tipo, paginas: abierto.paginas };
   }
 
   function pedirHoja(clave, pedido, opciones) {
     const { archivos, dibujante } = taller;
-    const bytes = archivos.get(clave);
-    if (!bytes) return Promise.resolve(CANCELADO);
-    return dibujante.pedir(clave, bytes, { ...pedido, archivo: clave }, opciones);
+    const archivo = archivos.get(clave);
+    if (!archivo) return Promise.resolve(CANCELADO);
+    return dibujante.pedir(clave, archivo.bytes, { ...pedido, archivo: clave }, opciones);
   }
 
   // `numerar.inicio` es el número de la primera hoja; el de cada salida lo decide `conNumeros`.
@@ -218,7 +218,7 @@ export function crearPedidos() {
     const { inicio, ...estilo } = numerar ?? {};
     const pedido = {
       accion: 'exportar',
-      archivos: claves.map((clave) => ({ tipo: 'pdf', bytes: archivos.get(clave) })),
+      archivos: claves.map((clave) => ({ tipo: 'pdf', ...archivos.get(clave) })),
       salidas: conNumeros(salidas, inicio),
       numerar: numerar && estilo,
       marca,

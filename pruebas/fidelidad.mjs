@@ -44,11 +44,11 @@ async function atender() {
       oyente({ data: structuredClone({ id, ...pedido }) });
     });
 
-  async function exportar(bytes, paginas) {
+  async function exportar({ bytes, numeros }, paginas) {
     const inicio = performance.now();
     const hecho = await pedir({
       accion: 'exportar',
-      archivos: [{ tipo: 'pdf', bytes }],
+      archivos: [{ tipo: 'pdf', bytes, numeros }],
       salidas: [
         {
           hojas: paginas.map((pagina) => ({ archivo: 0, pagina, giro: 0 })),
@@ -76,12 +76,12 @@ async function atender() {
 
   parentPort.on('message', async (ruta) => {
     const bytes = new Uint8Array(readFileSync(ruta));
-    const { ok, error, paginas } = await pedir({ accion: 'abrir', archivo: 1, bytes });
+    const { ok, error, paginas, numeros } = await pedir({ accion: 'abrir', archivo: 1, bytes });
     if (!ok) return parentPort.postMessage({ abrir: error });
     const primeras = Array.from({ length: Math.min(paginas, tope) }, (_, i) => i + 1);
-    const hecho = { paginas, ...(await exportar(bytes, primeras)) };
+    const hecho = { paginas, ...(await exportar({ bytes, numeros }, primeras)) };
     // Sola, la última muestra lo que se pierde al quitar las demás.
-    if (paginas > 1) hecho.ultima = await exportar(bytes, [paginas]);
+    if (paginas > 1) hecho.ultima = await exportar({ bytes, numeros }, [paginas]);
     parentPort.postMessage(hecho);
   });
   parentPort.postMessage('listo');

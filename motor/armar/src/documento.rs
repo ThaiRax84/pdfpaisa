@@ -1,6 +1,7 @@
 use crate::campos;
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
+use crate::herencia::heredar;
 use crate::lectura::{diccionario, nombre};
 use crate::limpieza::Antes;
 use crate::visores::{CATEGORIAS, Habia, Nombrados, nombrados};
@@ -9,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::rc::Rc;
 
-const HEREDABLES: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 // El mismo tope de profundidad con el que lopdf recorre el árbol de páginas.
 const NIVELES_DEL_ARBOL: usize = 256;
 const ESCAPES_DE_UNA_CADENA: usize = 32;
@@ -22,8 +22,10 @@ pub struct Fuente {
     paginas: Vec<ObjectId>,
     /// Se juntan una vez: un archivo puede dividirse en miles de salidas.
     apartables: HashSet<ObjectId>,
-    /// Los flujos que no se pudo comprobar dónde acaban.
+    /// Lo que otro lector quizá lee distinto.
     dudosos: HashSet<ObjectId>,
+    /// Las hojas que otro visor puede ver distintas, porque heredan otra cosa por su `/Parent`.
+    dudosas: HashSet<ObjectId>,
 }
 
 pub struct Eleccion {
@@ -36,45 +38,64 @@ pub struct Armado {
     pub documento: Document,
     pub paginas: Vec<ObjectId>,
     pub faltan_hojas: bool,
-    /// Si una hoja elegida no está en su archivo: sale en blanco.
-    pub faltan_en_el_archivo: bool,
+    /// Si otro visor podía ver distinta una de las hojas elegidas.
+    pub hojas_dudosas: bool,
     /// El número al que apunta lo que llevaba a una hoja que no sale.
     pub fuera: ObjectId,
     pub antes: Antes,
-    /// Los flujos copiados que no se pudo comprobar dónde acaban.
+    /// Lo copiado que otro lector quizá lee distinto.
     pub dudosos: HashSet<ObjectId>,
 }
 
 impl Fuente {
-    pub fn abrir(bytes: &[u8]) -> Resultado<Self> {
+    pub fn abrir(bytes: &[u8], hojas: Vec<ObjectId>) -> Resultado<Self> {
         let cargado = cargar(bytes)?;
-        let mut fuente = Self::de_documento(cargado.documento)?;
+        let mut fuente = Self::con_perdidos(cargado.documento, hojas, &cargado.perdidos)?;
         fuente.dudosos = cargado.dudosos;
+        if cargado.otro_catalogo {
+            fuente.dudosas.extend(&fuente.paginas);
+        }
         Ok(fuente)
     }
 
-    pub fn de_documento(mut documento: Document) -> Resultado<Self> {
-        let paginas: Vec<ObjectId> = documento.page_iter().collect();
+    pub fn de_documento(documento: Document, paginas: Vec<ObjectId>) -> Resultado<Self> {
+        Self::con_perdidos(documento, paginas, &HashSet::new())
+    }
+
+    /// Sus hojas son las de la lista, que hace el que dibuja: aquí no se escoge ninguna.
+    fn con_perdidos(
+        mut documento: Document,
+        paginas: Vec<ObjectId>,
+        perdidos: &HashSet<ObjectId>,
+    ) -> Resultado<Self> {
         if paginas.is_empty() {
             return Err(SIN_PAGINAS);
         }
-        heredar(&mut documento, &paginas)?;
+        let dudosas = heredar(&mut documento, &paginas, perdidos)?;
         hacer_directos_los_destinos(&mut documento);
         let anotaciones = anotaciones_de(&documento, &paginas);
-        let apartables = anotaciones
-            .into_iter()
-            .chain(paginas.iter().copied())
-            .collect();
+        // Lo que está en la lista y no es un diccionario puede ser el contenido de otra hoja.
+        let hojas = paginas.iter().copied();
+        let hojas = hojas.filter(|&hoja| documento.get_dictionary(hoja).is_ok());
+        let apartables = anotaciones.into_iter().chain(hojas).collect();
         Ok(Self {
             documento,
             paginas,
             apartables,
             dudosos: HashSet::new(),
+            dudosas,
         })
     }
 
     pub fn total(&self) -> usize {
         self.paginas.len()
+    }
+
+    /// Si esa hoja está en la lista y en el archivo: en su lugar nunca sale otra ni una en blanco.
+    fn trae(&self, pagina: usize) -> bool {
+        let lugar = pagina.checked_sub(1);
+        let id = lugar.and_then(|lugar| self.paginas.get(lugar));
+        id.is_some_and(|&id| es_hoja(&self.documento, id))
     }
 
     pub fn se_podia_llenar(&self, pagina: usize) -> bool {
@@ -98,77 +119,11 @@ impl Fuente {
     }
 }
 
-fn heredar(documento: &mut Document, paginas: &[ObjectId]) -> Resultado<()> {
-    // El /Size del archivo puede mentir: los números nuevos salen de los objetos que sí hay.
-    documento.max_id = documento.objects.keys().next_back().map_or(0, |id| id.0);
-    for &pagina in paginas {
-        for clave in HEREDABLES {
-            let Some(valor) = heredado(documento, pagina, clave)? else {
-                continue;
-            };
-            if let Ok(diccionario) = documento.get_dictionary_mut(pagina) {
-                diccionario.set(clave, valor);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn heredado(documento: &mut Document, pagina: ObjectId, clave: &[u8]) -> Resultado<Option<Object>> {
-    let Some(ancestro) = ancestro_con(documento, pagina, clave) else {
-        return Ok(None);
-    };
-    let Ok(valor) = documento
-        .get_dictionary(ancestro)
-        .and_then(|d| d.get(clave))
-    else {
-        return Ok(None);
-    };
-    if se_repite_barato(valor) {
-        return Ok(Some(valor.clone()));
-    }
-    // Lo grande pasa a un objeto aparte: así mil páginas comparten una copia en vez de repetirla.
-    let id = documento
-        .try_new_object_id()
-        .map_err(|_| DEMASIADO_GRANDE)?;
-    let referencia = Object::Reference(id);
-    let Ok(lugar) = documento
-        .get_dictionary_mut(ancestro)
-        .and_then(|d| d.get_mut(clave))
-    else {
-        return Ok(None);
-    };
-    let valor = std::mem::replace(lugar, referencia.clone());
-    documento.objects.insert(id, valor);
-    Ok(Some(referencia))
-}
-
-fn ancestro_con(documento: &Document, pagina: ObjectId, clave: &[u8]) -> Option<ObjectId> {
-    let mut nodo = pagina;
-    for _ in 0..NIVELES_DEL_ARBOL {
-        let diccionario = documento.get_dictionary(nodo).ok()?;
-        if diccionario.has(clave) {
-            return (nodo != pagina).then_some(nodo);
-        }
-        nodo = diccionario
-            .get(b"Parent")
-            .and_then(Object::as_reference)
-            .ok()?;
-    }
-    None
-}
-
-fn se_repite_barato(valor: &Object) -> bool {
-    match valor {
-        Object::Reference(_) | Object::Integer(_) | Object::Real(_) => true,
-        Object::Array(lista) => {
-            lista.len() <= 4
-                && lista
-                    .iter()
-                    .all(|x| x.as_float().is_ok() || x.as_reference().is_ok())
-        }
-        _ => false,
-    }
+fn es_hoja(documento: &Document, id: ObjectId) -> bool {
+    documento.get_dictionary(id).is_ok_and(|hoja| {
+        let tipo = nombre(documento, hoja, b"Type");
+        !hoja.has(b"Kids") && !matches!(tipo, Some(b"Pages" | b"Catalog"))
+    })
 }
 
 fn hacer_directos_los_destinos(documento: &mut Document) {
@@ -315,7 +270,7 @@ pub fn armar(
     let mut faltan_hojas = false;
     let mut antes = Antes::default();
     let mut dudosos = HashSet::new();
-    let mut faltan_en_el_archivo = false;
+    let mut hojas_dudosas = false;
     for (archivo, lugar) in fuentes.iter_mut().enumerate() {
         let Some(fuente) = lugar else {
             continue;
@@ -336,15 +291,11 @@ pub fn armar(
                     .por_redibujar
                     .extend(suyas.iter().map(|hoja| hoja.nueva));
             }
-            let falta = |hoja: &Hoja| fuente.documento.get_dictionary(hoja.origen).is_err();
-            faltan_en_el_archivo |= suyas.iter().any(falta);
+            let mut origenes = suyas.iter().map(|hoja| hoja.origen);
+            hojas_dudosas |= origenes.any(|hoja| fuente.dudosas.contains(&hoja));
             let copia = Copia::nueva(fuente, &mut documento, [fuera, ausente], &suyas);
             faltan_hojas |= copia.faltan_hojas();
-            let flujos = copia.copiar(&suyas, raiz, &mut capas, &mut antes.recursos);
-            let de_dudosos = flujos
-                .iter()
-                .filter(|(origen, _)| fuente.dudosos.contains(origen));
-            dudosos.extend(de_dudosos.map(|&(_, nuevo)| nuevo));
+            let flujos = copia.copiar(&suyas, raiz, &mut capas, &mut antes.recursos, &mut dudosos);
             llevar_contenidos(fuente, &mut documento, flujos, sigue(archivo));
         }
         if !sigue(archivo) {
@@ -356,7 +307,7 @@ pub fn armar(
         documento,
         paginas,
         faltan_hojas,
-        faltan_en_el_archivo,
+        hojas_dudosas,
         fuera,
         antes,
         dudosos,
@@ -391,7 +342,7 @@ fn validar(fuentes: &[Option<Fuente>], elegidas: &[Eleccion]) -> Resultado<()> {
         fuentes
             .get(eleccion.archivo)
             .and_then(Option::as_ref)
-            .is_some_and(|fuente| (1..=fuente.total()).contains(&eleccion.pagina))
+            .is_some_and(|fuente| fuente.trae(eleccion.pagina))
             && matches!(eleccion.giro, 0 | 90 | 180 | 270)
     };
     if elegidas.iter().all(existe) {
@@ -501,7 +452,11 @@ impl<'a> Copia<'a> {
         raiz: ObjectId,
         capas: &mut Capas,
         habia: &mut Habia,
+        dudosos: &mut HashSet<ObjectId>,
     ) -> Vec<(ObjectId, ObjectId)> {
+        let es_dudoso = |origen| self.fuente.dudosos.contains(&origen);
+        let suyas = hojas.iter().filter(|hoja| es_dudoso(hoja.origen));
+        dudosos.extend(suyas.map(|hoja| hoja.nueva));
         for hoja in hojas {
             self.copiar_pagina(hoja, raiz);
         }
@@ -511,6 +466,7 @@ impl<'a> Copia<'a> {
             let Some(objeto) = self.origen.objects.get(&origen) else {
                 continue;
             };
+            dudosos.extend(self.fuente.dudosos.contains(&origen).then_some(nuevo));
             let copia = match (papel, objeto) {
                 (Papel::Recursos, objeto) => self.recursos(objeto),
                 (Papel::Categoria, objeto) => self.categoria(objeto),
@@ -877,6 +833,7 @@ pub fn guardar(mut armado: Armado) -> Resultado<Vec<u8>> {
 pub mod pruebas {
     use super::*;
     use crate::errores::{CON_CONTRASENA, NO_ES_PDF};
+    use crate::lectura::completo;
     use lopdf::{EncryptionState, EncryptionVersion, Permissions};
     use std::time::Instant;
 
@@ -907,6 +864,29 @@ pub mod pruebas {
         let mut bytes = Vec::new();
         documento.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    impl Fuente {
+        /// Los contenidos de la hoja, ya sin comprimir y uno tras otro.
+        pub fn contenido(&self, hoja: ObjectId) -> Vec<u8> {
+            let contenidos = self.documento.get_page_contents(hoja);
+            let contenidos = contenidos.into_iter().filter_map(|id| {
+                let flujo = self.documento.get_object(id).ok()?.as_stream().ok()?;
+                Some(completo(&self.documento, flujo)?.into_owned())
+            });
+            contenidos.collect::<Vec<_>>().join(&b' ')
+        }
+
+        pub fn con_otra_herencia(&self) -> impl Iterator<Item = String> {
+            let dudosas = self.dudosas.iter();
+            dudosas.map(|hoja| format!("hoja {hoja:?}: hereda otra cosa"))
+        }
+    }
+
+    /// Con la lista que saldría de un árbol sano; la de verdad la hace el que dibuja.
+    pub fn abrir(bytes: &[u8]) -> Resultado<Fuente> {
+        let cargado = cargar(bytes)?;
+        Fuente::abrir(bytes, cargado.documento.page_iter().collect())
     }
 
     fn flujo(texto: &str) -> Stream {
@@ -953,7 +933,8 @@ pub mod pruebas {
     }
 
     fn fuente(documento: Document) -> Fuente {
-        Fuente::de_documento(documento).unwrap()
+        let hojas = documento.page_iter().collect();
+        Fuente::de_documento(documento, hojas).unwrap()
     }
 
     fn armar(fuentes: Vec<Fuente>, elegidas: &[Eleccion]) -> Resultado<Armado> {
@@ -1038,17 +1019,17 @@ pub mod pruebas {
     #[test]
     fn lo_que_no_es_pdf_es_menos_uno() {
         for basura in [&b""[..], b"hola", b"%PDF-1.7\n"] {
-            assert_eq!(Fuente::abrir(basura).err(), Some(NO_ES_PDF));
+            assert_eq!(abrir(basura).err(), Some(NO_ES_PDF));
         }
     }
 
     #[test]
     fn con_contrasena_es_menos_dos_y_la_vacia_abre_sin_cifrado() {
         assert_eq!(
-            Fuente::abrir(&bytes(&mut cifrado("secreta"))).err(),
+            abrir(&bytes(&mut cifrado("secreta"))).err(),
             Some(CON_CONTRASENA)
         );
-        let abierto = Fuente::abrir(&bytes(&mut cifrado(""))).unwrap();
+        let abierto = abrir(&bytes(&mut cifrado(""))).unwrap();
         let armado = armar(vec![abierto], &[eleccion(0, 1, 0)]).unwrap();
         assert_eq!(textos(&armado), ["pagina 1"]);
         let salida = Document::load_mem(&guardar(armado).unwrap()).unwrap();
@@ -1058,10 +1039,7 @@ pub mod pruebas {
     #[test]
     fn sin_paginas_es_menos_siete() {
         let (mut documento, _) = base(0);
-        assert_eq!(
-            Fuente::abrir(&bytes(&mut documento)).err(),
-            Some(SIN_PAGINAS)
-        );
+        assert_eq!(abrir(&bytes(&mut documento)).err(), Some(SIN_PAGINAS));
     }
 
     #[test]
@@ -1504,7 +1482,7 @@ pub mod pruebas {
             println!("{nombre}: entrada de {} bytes", entrada.len());
             for _ in 0..7 {
                 let inicio = Instant::now();
-                let abierto = vec![Fuente::abrir(&entrada).unwrap()];
+                let abierto = vec![abrir(&entrada).unwrap()];
                 let abrir = inicio.elapsed();
                 let armado = armar(abierto, &elegidas).unwrap();
                 let armar = inicio.elapsed() - abrir;

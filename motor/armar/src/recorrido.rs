@@ -1,5 +1,6 @@
 //! El recorrido completo por las funciones que exporta el módulo: lo que promete PDF Paisa.
-use crate::carga::pruebas::{CONTENIDO, HOJA, agregar, escribir};
+use crate::carga::pruebas::{CONTENIDO, HOJA};
+use crate::casos::{self, agregar, casos, escribir};
 use crate::errores::QUEDO_ALGO;
 use crate::{comun, lectura};
 use flate2::{Compression, write::ZlibEncoder};
@@ -18,8 +19,11 @@ fn meter(datos: &[u8]) -> (*const u8, usize) {
 
 fn abrir(pdf: &[u8]) {
     crate::ESTADO.take();
-    let (puntero, largo) = meter(pdf);
-    assert!(crate::agregar_pdf(puntero, largo) > 0);
+    assert!(agregar_pdf(pdf) > 0);
+}
+
+fn agregar_pdf(pdf: &[u8]) -> i32 {
+    crate::pruebas::agregar(pdf)
 }
 
 fn pedir(inicio: u32, total: u32, hojas: Hojas) {
@@ -185,9 +189,7 @@ fn cada_archivo_se_suelta_con_la_ultima_salida_que_lo_usa() {
     let bytes = con_foto_compartida();
     abrir(&bytes);
     for _ in 0..2 {
-        let (puntero, largo) = meter(&bytes);
-        assert_eq!(crate::agregar_pdf(puntero, largo), 2);
-        assert!(crate::comun::recibida(puntero, largo).is_none());
+        assert_eq!(agregar_pdf(&bytes), 2);
     }
     pedir(1, 1, &[(0, 1, 0), (1, 1, 0)]);
     pedir(1, 1, &[(0, 2, 0)]);
@@ -371,8 +373,8 @@ fn solo_se_compara_el_dibujo_de_los_archivos_que_piden_redibujar() {
         pdf(d, vec![hoja], dictionary! { "AcroForm" => formulario })
     };
     abrir(&con_campo(dictionary! { "NeedAppearances" => true }));
-    let (puntero, largo) = meter(&con_campo(dictionary! { "NeedAppearances" => false }));
-    assert_eq!(crate::agregar_pdf(puntero, largo), 1);
+    let sin_pedirlo = con_campo(dictionary! { "NeedAppearances" => false });
+    assert_eq!(agregar_pdf(&sin_pedirlo), 1);
     pedir(1, 1, &[(1, 1, 0)]);
     pedir(1, 3, &[(0, 1, 0), (1, 1, 0), (0, 1, 90)]);
     assert!(siguiente().is_ok());
@@ -1877,4 +1879,485 @@ fn el_color_que_nombra_otra_entrada_sale_con_ella() {
         );
         assert_eq!(crate::dudas(), dudas, "{de_la_hoja} {hoja}");
     }
+}
+
+#[test]
+fn salen_las_hojas_de_la_lista_y_heredan_por_el_arbol() {
+    for caso in casos() {
+        let Ok(hojas) = caso.hojas else {
+            continue;
+        };
+        for (i, hoja) in hojas.iter().enumerate() {
+            crate::ESTADO.take();
+            let lista: Vec<(u32, u16)> = hojas.iter().map(|hoja| (hoja.numero, 0)).collect();
+            assert_eq!(crate::pruebas::poner_hojas(&lista), lista.len() as i32);
+            let (puntero, largo) = meter(caso.pdf.as_bytes());
+            let agregadas = crate::agregar_pdf(puntero, largo);
+            assert_eq!(agregadas, lista.len() as i32, "{}", caso.nombre);
+            pedir(1, 1, &[(0, i + 1, 0)]);
+            let salida = siguiente().unwrap();
+            let duda = crate::dudas() == 1;
+            let sale = salida.page_iter().next().unwrap();
+            let contenido = String::from_utf8(salida.get_page_content(sale)).unwrap();
+            assert_eq!(contenido.trim(), hoja.contenido, "{}", caso.nombre);
+            let caja = salida.get_dictionary(sale).unwrap().get(b"MediaBox");
+            let caja = lectura::caja(&salida, caja.ok()).unwrap();
+            let medida = hoja.medida.map(f64::from);
+            assert_eq!(
+                [caja[2] - caja[0], caja[3] - caja[1]],
+                medida,
+                "{}",
+                caso.nombre
+            );
+            assert_eq!(duda, hoja.duda, "{}, hoja {}", caso.nombre, hoja.numero);
+        }
+    }
+}
+
+/// Va después de `muestra_leida_por_el_que_dibuja`, que deja la lista.
+/// Las dos hojas del PDF, que son el 3 y el 4: su giro al salir y si da dudas.
+fn giros_y_dudas(pdf: impl AsRef<[u8]>) -> [(i64, i32); 2] {
+    [1, 2].map(|pagina| {
+        let salida = una_de_dos(pdf.as_ref(), pagina);
+        let sale = salida.page_iter().next().unwrap();
+        let giro = salida.get_dictionary(sale).unwrap().get(b"Rotate");
+        (giro.unwrap().as_i64().unwrap(), crate::dudas())
+    })
+}
+
+fn una_de_dos(pdf: &[u8], pagina: usize) -> Document {
+    crate::ESTADO.take();
+    assert_eq!(crate::pruebas::poner_hojas(&[(3, 0), (4, 0)]), 2);
+    let (puntero, largo) = meter(pdf);
+    assert_eq!(crate::agregar_pdf(puntero, largo), 2);
+    pedir(1, 1, &[(0, pagina, 0)]);
+    siguiente().unwrap()
+}
+
+/// Con cada `antes` cambiado por su `ahora`, y con los objetos `demas`.
+fn cambiado(cambios: &[(&str, &str)], demas: &[&str]) -> String {
+    let mut objetos = DE_DOS_HOJAS.map(String::from).to_vec();
+    for (antes, ahora) in cambios {
+        let suyo = objetos.iter_mut().find(|objeto| objeto.contains(antes));
+        let suyo = suyo.unwrap_or_else(|| panic!("{antes}"));
+        *suyo = suyo.replacen(antes, ahora, 1);
+    }
+    let objetos: Vec<&str> = objetos.iter().map(String::as_str).collect();
+    escribir(&[&objetos, demas].concat())
+}
+
+const DE_DOS_HOJAS: [&str; 7] = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [5 0 R 4 0 R] /Rotate 0 /MediaBox [0 0 9 9] /Resources 6 0 R >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 5 0 R /Contents 7 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>\nendobj\n",
+    "5 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [3 0 R] >>\nendobj\n",
+    "6 0 obj\n<< /ProcSet [/PDF] >>\nendobj\n",
+    "7 0 obj\n<< /Length 1 >>\nstream\nn\nendstream\nendobj\n",
+];
+
+#[test]
+fn si_no_se_pudo_leer_algo_del_arbol_hay_dudas() {
+    let con_error = |cual: usize| {
+        let malo = DE_DOS_HOJAS[cual].replacen(" >>\nendobj", " /X 1- >>\nendobj", 1);
+        let mut objetos = DE_DOS_HOJAS;
+        objetos[cual] = &malo;
+        escribir(&objetos)
+    };
+    let sano = escribir(&DE_DOS_HOJAS);
+    assert_eq!(giros_y_dudas(&sano), [(0, 0); 2]);
+    // El catálogo, la raíz, un nodo de en medio y los recursos que heredan.
+    for cual in [0, 1, 4, 5] {
+        let [una, otra] = giros_y_dudas(con_error(cual));
+        assert_eq!((una.1, otra.1), (1, 1), "{}", DE_DOS_HOJAS[cual]);
+    }
+    // Lo que de veras no está no le falta a nadie.
+    let sin_uno = sano.replace("[5 0 R 4 0 R]", "[9 0 R 5 0 R 4 0 R]");
+    assert_eq!(giros_y_dudas(&sin_uno), [(0, 0); 2]);
+    // hayro no sigue una lista escrita en un objeto que solo lleva a otro.
+    let [_, raiz, ..] = DE_DOS_HOJAS;
+    let raiz = raiz.replace("[5 0 R 4 0 R]", "8 0 R");
+    let mut objetos = DE_DOS_HOJAS.to_vec();
+    objetos[1] = &raiz;
+    objetos.extend([
+        "8 0 obj\n10 0 R\nendobj\n",
+        "10 0 obj\n[5 0 R 4 0 R]\nendobj\n",
+    ]);
+    assert_eq!(giros_y_dudas(escribir(&objetos)), [(0, 1); 2]);
+}
+
+#[test]
+fn si_otro_lector_pudo_llegar_por_otro_camino_hay_dudas() {
+    let sin_padres = [
+        ("/Page /Parent 5 0 R", "/Page"),
+        ("/Page /Parent 2 0 R", "/Page"),
+        ("/MediaBox [0 0 9 9] /Resources 6 0 R", ""),
+        ("/Rotate 0", ""),
+    ];
+    let con = |cambios: &[(&str, &str)], demas: &[&str]| {
+        giros_y_dudas(cambiado(&[&sin_padres, cambios].concat(), demas))
+    };
+    assert_eq!(con(&[], &[]), [(0, 0); 2]);
+    // Con el catálogo que decía el archivo ilegible se usa otro.
+    let otro = "8 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    let sin_leer = ("/Pages 2 0 R", "/Pages 2 0 R /X 1-");
+    assert_eq!(con(&[sin_leer], &[otro]), [(0, 1); 2]);
+    // La primera vez que sale la hoja es en un nodo ilegible, y después en la raíz.
+    let nodo = "8 0 obj\n<< /Type /Pages /Kids [3 0 R] /Rotate 90 /X 1- >>\nendobj\n";
+    let hijos = ("[5 0 R 4 0 R]", "[8 0 R 3 0 R 4 0 R]");
+    assert_eq!(con(&[hijos], &[nodo]), [(0, 1); 2]);
+    // Lo mismo, con la lista de la raíz escrita aparte. Si lo ilegible es una hoja, las demás no pierden nada.
+    let aparte = ("[5 0 R 4 0 R]", "10 0 R");
+    let lista = "10 0 obj\n[8 0 R 3 0 R 4 0 R]\nendobj\n";
+    assert_eq!(con(&[aparte], &[nodo, lista]), [(0, 1); 2]);
+    assert_eq!(
+        con(&[aparte], &["10 0 obj\n[5 0 R 4 0 R 1-]\nendobj\n"]),
+        [(0, 1); 2]
+    );
+    let ilegible = [
+        ("/Contents 7 0 R", "/Contents 7 0 R /X 1-"),
+        ("[5 0 R 4 0 R]", "[3 0 R 4 0 R]"),
+    ];
+    let pdf = cambiado(&ilegible, &[]);
+    una_de_dos(pdf.as_bytes(), 2);
+    assert_eq!(crate::dudas(), 0);
+    // La raíz dice tener un padre.
+    let padre = "8 0 obj\n<< /Rotate 90 >>\nendobj\n";
+    let con_padre = cambiado(
+        &[("/Rotate 0", ""), ("/Kids [5", "/Parent 8 0 R /Kids [5")],
+        &[padre],
+    );
+    assert_eq!(giros_y_dudas(con_padre), [(0, 1); 2]);
+    // Una hoja a la que no se llega.
+    let sin_ella = ("[5 0 R 4 0 R]", "[5 0 R]");
+    assert_eq!(con(&[sin_ella], &[]), [(0, 0), (0, 1)]);
+    // Su medida no se pudo leer y nadie más le da una.
+    let suya = ("/Contents", "/MediaBox 8 0 R /Contents");
+    let medida = "8 0 obj\n[0 0 9 9 1-]\nendobj\n";
+    assert_eq!(con(&[suya], &[medida]), [(0, 1), (0, 0)]);
+}
+
+#[test]
+fn se_lee_del_arbol_lo_mismo_que_lee_el_que_dibuja() {
+    // Un nodo escrito como un flujo.
+    let de_flujo = |cual: &str| {
+        let cambio = format!("/Rotate 90 /Length 1 {cual}");
+        let pdf = cambiado(&[(cual, &cambio)], &[]);
+        let (antes, sigue) = pdf.split_once(&cambio).unwrap();
+        let (suyo, sigue) = sigue.split_once("endobj").unwrap();
+        format!("{antes}{cambio}{suyo}stream\nn\nendstream\nendobj{sigue}")
+    };
+    let raiz = de_flujo("/Kids [5 0 R 4 0 R]").replacen("/Rotate 0", "", 1);
+    assert_eq!(giros_y_dudas(raiz), [(90, 0); 2]);
+    assert_eq!(giros_y_dudas(de_flujo("/Kids [3 0 R]")), [(90, 0), (0, 0)]);
+    // Lo que otra versión guardada borró, hayro lo sigue leyendo.
+    let giro = "8 0 obj\n90\nendobj\n";
+    let aparte = cambiado(&[("/Rotate 0", "/Rotate 8 0 R")], &[giro]);
+    assert_eq!(giros_y_dudas(&aparte), [(90, 0); 2]);
+    assert_eq!(giros_y_dudas(agregar(&aparte, &[], &[8], "")), [(0, 1); 2]);
+    // Y no sigue un número escrito en un objeto que solo lleva a otro.
+    let lejos = ["8 0 obj\n10 0 R\nendobj\n", "10 0 obj\n30\nendobj\n"];
+    let suya = ("/Contents", "/MediaBox [0 0 8 0 R 9] /Contents");
+    assert_eq!(giros_y_dudas(cambiado(&[suya], &lejos)), [(0, 1), (0, 0)]);
+}
+
+#[test]
+fn lo_que_se_enmienda_da_dudas_si_otro_lector_lo_entiende_a_su_modo() {
+    let caja = "/MediaBox [0 0 9 9]";
+    let casos = [
+        (caja, "/MediaBox [0 0 3)00 9]", [1, 1]),
+        (caja, "/MediaBox [0 0 3 >00 9]", [1, 1]),
+        (caja, "/MediaBox [0 0 3 x00 9]", [1, 1]),
+        (caja, "/MediaBox [0 0 % a) b\n 9 9 ]", [0, 0]),
+        ("/Rotate 0", "/Rotate 0 suelta", [0, 0]),
+        ("/Rotate 0", "/Rotate 0 /Otra /Una suelta", [0, 0]),
+        ("/Rotate 0", "/Rotate 0 tuya", [1, 1]),
+        ("/Rotate 0", "/Rotate suelta 0", [1, 1]),
+        ("/Rotate 0", "/Rotate 0 suelta % otra) t\n", [0, 0]),
+        ("/Length 1", "/Length 1 /Otra [suelta]", [1, 1]),
+        ("/Length 1", "/Length 1 tuya", [1, 1]),
+        ("/Length 1", "/Length 8 0 R /Otra 1 suelta", [0, 0]),
+        ("/ProcSet [/PDF]", "/ProcSet [/PDF)]", [1, 1]),
+    ];
+    for (antes, ahora, dudas) in casos {
+        let hechas = giros_y_dudas(cambiado(&[(antes, ahora)], &["8 0 obj\n1\nendobj\n"]));
+        assert_eq!(hechas.map(|(_, dudas)| dudas), dudas, "{ahora}");
+    }
+}
+
+#[test]
+fn un_estado_enmendado_da_dudas_a_la_hoja_que_lo_usa() {
+    let estado = ("/ProcSet [/PDF]", "/ExtGState << /G 8 0 R >>");
+    let usado = ("/Length 1 >>\nstream\nn", "/Length 5 >>\nstream\n/G gs");
+    let hojas = |ancho: &str| {
+        let suyo = format!("8 0 obj\n<< /LW {ancho} >>\nendobj\n");
+        giros_y_dudas(cambiado(&[estado, usado], &[&suyo])).map(|(_, dudas)| dudas)
+    };
+    assert_eq!(hojas("9"), [0, 0]);
+    assert_eq!(hojas("tuya 9"), [1, 1]);
+}
+
+#[test]
+fn lo_definido_donde_no_todos_miran_da_dudas() {
+    let girada = DE_DOS_HOJAS[2].replace("/Contents", "/Rotate 90 /Contents");
+    let otra = agregar(&escribir(&DE_DOS_HOJAS), &[&girada], &[], "");
+    let sana = [(90, 0), (0, 0)];
+    assert_eq!(giros_y_dudas(otra.clone()), sana);
+    // hayro encuentra el índice o rehace uno: igual toma la última.
+    assert_eq!(giros_y_dudas(otra.clone() + &"\0".repeat(2000)), sana);
+    assert_eq!(giros_y_dudas(otra.replacen('\n', "\n%\n", 1)), sana);
+    assert_eq!(giros_y_dudas(otra.replace("startxref", "")), sana);
+    // Dentro de otro flujo solo la ve quien rehace el índice.
+    let largo = girada.len();
+    let adjunto = format!("8 0 obj\n<< /Length {largo} >>\nstream\n{girada}endstream\nendobj\n");
+    let con_adjunto = agregar(&escribir(&DE_DOS_HOJAS), &[&adjunto], &[], "");
+    assert_eq!(giros_y_dudas(&con_adjunto), [(0, 0), (0, 0)]);
+    let sin_indice = con_adjunto.replace("startxref", "");
+    assert_eq!(giros_y_dudas(sin_indice), [(0, 1), (0, 0)]);
+    // Aunque esté dentro de un flujo, no importa si después viene otra o si el índice sirve.
+    let antes = agregar(
+        "%PDF-1.4\n",
+        &[&[adjunto.as_str()], &DE_DOS_HOJAS[..]].concat(),
+        &[],
+        "",
+    );
+    assert_eq!(giros_y_dudas(antes.replace("startxref", "")), [(0, 0); 2]);
+    // El índice dice cuál vale; si algo más está roto, aquí se rehace y manda la última.
+    let sobra = |antes: String| agregar(&(antes + &girada), &[], &[], "");
+    assert_eq!(giros_y_dudas(sobra(escribir(&DE_DOS_HOJAS))), [(0, 0); 2]);
+    let citado = ("/Type /Catalog", "/Type /Catalog /Otra 8 0 R");
+    let rota = cambiado(&[citado], &["8 0 obj\n<< /A 1 suelta >>\nendobj\n"]);
+    assert_eq!(giros_y_dudas(sobra(rota.clone())), [(90, 1), (0, 0)]);
+    let sin_tamano = sobra(rota.clone()).replace("/Size 20", "        ");
+    assert_eq!(giros_y_dudas(sin_tamano), [(90, 1), (0, 0)]);
+    let adjunto = adjunto.replace("8 0 obj", "9 0 obj");
+    assert_eq!(
+        giros_y_dudas(agregar(&rota, &[&adjunto], &[], "")),
+        [(0, 0); 2]
+    );
+    // Cada versión acaba en su propio `endobj`, no en uno que traiga dentro.
+    let flujo = |cual: &str| format!("/Length 11 >>\nstream\n%endobj\n{cual} n\n");
+    let cambios = [citado, ("/Length 1 >>\nstream\nn\n", &flujo("q"))];
+    let una = cambiado(&cambios, &["8 0 obj\n<< /A 1 suelta >>\nendobj\n"]);
+    let otra_que_sobra = format!("7 0 obj\n<< {}endstream\nendobj\n", flujo("Q"));
+    let con_dos = agregar(&(una + &otra_que_sobra), &[], &[], "");
+    assert_eq!(giros_y_dudas(con_dos).map(|(_, dudas)| dudas), [1, 1]);
+    let dos_iguales = agregar(&(rota + DE_DOS_HOJAS[2]), &[], &[], "");
+    assert_eq!(giros_y_dudas(dos_iguales), [(0, 0); 2]);
+    let sin_tamano = sobra(escribir(&DE_DOS_HOJAS)).replace("/Size 20", "        ");
+    assert_eq!(giros_y_dudas(sin_tamano), [(90, 1), (0, 0)]);
+    // Si el índice ya decía la última, no hay de qué dudar.
+    let rota = cambiado(&[citado], &["8 0 obj\n<< /A 1 suelta >>\nendobj\n"]);
+    let otra_rota = agregar(&rota, &[&girada], &[], "");
+    assert_eq!(giros_y_dudas(&otra_rota), sana);
+    assert_eq!(giros_y_dudas(otra_rota.replacen('%', "basura\n%", 1)), sana);
+    // Suelta y después dentro de un flujo de objetos.
+    let en_flujo = |objeto: &str| {
+        let (numero, resto) = objeto.split_once(" 0 obj\n").unwrap();
+        let dentro = format!("{numero} 0 {}", resto.replace("\nendobj\n", ""));
+        let largo = dentro.len();
+        format!(
+            "9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length {largo} >>\nstream\n{dentro}\nendstream\nendobj\n"
+        )
+    };
+    let arbol = DE_DOS_HOJAS[1].replace("/Rotate 0", "/Rotate 90");
+    let con = |antes: &str, objeto: &str| agregar(antes, &[&en_flujo(objeto)], &[], "");
+    assert_eq!(giros_y_dudas(con(&rota, &girada)), [(90, 1), (0, 0)]);
+    assert_eq!(giros_y_dudas(con(&rota, &arbol)), [(90, 1); 2]);
+    // Si el índice dice que vale esa, tampoco.
+    let mut pdf = rota[..rota.rfind("xref\n0 1").unwrap()].to_string();
+    let lugar_del_nueve = pdf.len();
+    pdf += &en_flujo(&girada);
+    let entradas = (1..=9).map(|numero| match numero {
+        3 => "02000900".to_string(),
+        9 => format!("01{lugar_del_nueve:04x}00"),
+        _ => format!("01{:04x}00", rota.find(&format!("{numero} 0 obj")).unwrap()),
+    });
+    let entradas = format!("00000000{}>", entradas.collect::<String>());
+    let (inicio, largo) = (pdf.len(), entradas.len());
+    pdf += &format!(
+        "10 0 obj\n<< /Type /XRef /Size 10 /W [1 2 1] /Root 1 0 R /Filter /ASCIIHexDecode /Length {largo} >>\nstream\n{entradas}\nendstream\nendobj\nstartxref\n{inicio}\n%%EOF\n"
+    );
+    assert_eq!(giros_y_dudas(&pdf), sana);
+    assert_eq!(
+        giros_y_dudas(pdf.replace("startxref", "")),
+        [(90, 1), (0, 0)]
+    );
+    // Con una entrada mala hayro no le cree a ninguna: manda la suelta, o la que esté dentro de otro flujo.
+    let mal_dicho = |pdf: &str, numero: u32| {
+        let lugar = pdf.find(&format!("\n{numero} 0 obj")).unwrap() + 1;
+        let [bien, mal] = [lugar, 3].map(|lugar| format!("{lugar:010} 00000 n"));
+        let hexadecimal = format!("01{lugar:04x}00");
+        pdf.replace(&bien, &mal).replace(&hexadecimal, "01000300")
+    };
+    assert_eq!(giros_y_dudas(mal_dicho(&pdf, 8)), [(90, 1), (0, 0)]);
+    let ajeno = "8 0 obj\n<< >>\nendobj\n";
+    let sano = cambiado(&[], &[ajeno, &adjunto]);
+    assert_eq!(giros_y_dudas(&sano), [(0, 0); 2]);
+    assert_eq!(giros_y_dudas(mal_dicho(&sano, 8)), [(0, 1), (0, 0)]);
+    assert_eq!(giros_y_dudas(mal_dicho(&sano, 7)), [(0, 1), (0, 0)]);
+    assert_eq!(
+        giros_y_dudas(mal_dicho(&cambiado(&[], &[ajeno]), 8)),
+        [(0, 0); 2]
+    );
+    let suyo = escribir(&DE_DOS_HOJAS);
+    let lugar = format!("{:010} 0000", suyo.find("3 0 obj").unwrap());
+    let otra_generacion = suyo.replace(&format!("{lugar}0"), &format!("{lugar}1"));
+    assert_ne!(suyo, otra_generacion);
+    assert_eq!(giros_y_dudas(otra_generacion), [(0, 1), (0, 0)]);
+    // Si el índice sirve, los dos se saltan lo que viene después, aunque a la otra hoja le falte algo.
+    let sin_contenido = cambiado(&[("/Contents 7 0 R", "/Contents 99 0 R")], &[]);
+    let despues = DE_DOS_HOJAS[3].replace("/Contents", "/Rotate 90 /Contents");
+    assert_eq!(giros_y_dudas(sin_contenido + &despues), [(0, 1), (0, 0)]);
+    // Si solo está ahí, no hay otra con la que se confunda.
+    let sin_suelta = [citado, ("3 0 obj", "10 0 obj")];
+    let sin_suelta = cambiado(&sin_suelta, &["8 0 obj\n<< /A 1 suelta >>\nendobj\n"]);
+    assert_eq!(giros_y_dudas(con(&sin_suelta, &girada)), sana);
+    // Con el índice anterior los dos ven la de antes.
+    let ultimo = otra.rfind("startxref").unwrap();
+    assert_eq!(giros_y_dudas(&otra[..ultimo]), [(0, 0), (0, 0)]);
+    // Ese índice da por borrado el árbol: aquí se rehace y hayro no ve lo que sigue.
+    let sin_arbol = agregar(&escribir(&DE_DOS_HOJAS), &[], &[2], "");
+    assert_eq!(giros_y_dudas(&sin_arbol).map(|(_, dudas)| dudas), [1, 1]);
+    assert_eq!(giros_y_dudas(sin_arbol + &arbol), [(90, 1); 2]);
+    let sin_arbol = escribir(&[&DE_DOS_HOJAS[..1], &DE_DOS_HOJAS[2..]].concat());
+    assert_eq!(giros_y_dudas(sin_arbol + &en_flujo(&arbol)), [(90, 1); 2]);
+    let a_medio_renglon = otra
+        .replace("startxref", "")
+        .replace(&girada, &format!("<<>> {girada}"));
+    assert_eq!(giros_y_dudas(a_medio_renglon)[0].1, 1);
+}
+
+#[test]
+fn citar_algo_borrado_que_nunca_estuvo_no_da_dudas() {
+    let hijos = ("[5 0 R 4 0 R]", "[5 0 R 8 0 R 4 0 R]");
+    let pdf = agregar(&cambiado(&[hijos], &[]), &[], &[8], "");
+    assert_eq!(giros_y_dudas(pdf), [(0, 0); 2]);
+}
+
+#[test]
+fn lo_que_no_son_recursos_no_tapa_los_heredados() {
+    let suyos = ("/Contents", "/Resources 5 /Contents");
+    // El `/Size` miente: un objeto nuevo no puede caerle encima a uno que ya estaba.
+    let pdf = cambiado(
+        &[
+            ("/Resources 6 0 R", "/Resources << /ProcSet [/PDF] >>"),
+            suyos,
+        ],
+        &[],
+    );
+    let pdf = pdf.replace("/Size 20", "/Size 3");
+    for (pagina, dudas) in [(1, 1), (2, 0)] {
+        let salida = una_de_dos(pdf.as_bytes(), pagina);
+        assert_eq!(crate::dudas(), dudas);
+        let sale = salida.page_iter().next().unwrap();
+        assert_eq!(salida.get_page_content(sale).trim_ascii(), b"n");
+        let recursos = lectura::hijo(&salida, salida.get_dictionary(sale).unwrap(), b"Resources");
+        assert!(recursos.unwrap().has(b"ProcSet"));
+    }
+}
+
+#[test]
+fn lo_ilegible_dentro_de_un_flujo_de_objetos_da_dudas() {
+    let con = |giro: &str| {
+        let objetos = [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (
+                2,
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /MediaBox [0 0 9 9] /Rotate 8 0 R >>",
+            ),
+            (3, "<< /Type /Page /Parent 2 0 R >>"),
+            (4, "<< /Type /Page /Parent 2 0 R >>"),
+            (8, giro),
+        ];
+        let (mut lugares, mut cuerpo) = (String::new(), String::new());
+        for (numero, objeto) in objetos {
+            lugares += &format!("{numero} {} ", cuerpo.len());
+            cuerpo += &format!("{objeto} ");
+        }
+        let largo = lugares.len() + cuerpo.len();
+        let mut pdf = format!(
+            "%PDF-1.5\n9 0 obj\n<< /Type /ObjStm /N 5 /First {} /Length {largo} >>\nstream\n{lugares}{cuerpo}\nendstream\nendobj\n",
+            lugares.len()
+        )
+        .into_bytes();
+        let indice = pdf.len();
+        let mut entradas = [[0_u8; 4]; 11];
+        for (lugar, (numero, _)) in (0..).zip(objetos) {
+            entradas[numero] = [2, 0, 9, lugar];
+        }
+        entradas[9] = [1, 0, 9, 0];
+        let [.., alto, bajo] = indice.to_be_bytes();
+        entradas[10] = [1, alto, bajo, 0];
+        pdf.extend(
+            b"10 0 obj\n<< /Type /XRef /Size 11 /W [1 2 1] /Root 1 0 R /Length 44 >>\nstream\n",
+        );
+        pdf.extend(entradas.concat());
+        pdf.extend(format!("\nendstream\nendobj\nstartxref\n{indice}\n%%EOF\n").bytes());
+        pdf
+    };
+    assert_eq!(giros_y_dudas(con("90")), [(90, 0); 2]);
+    assert_eq!(giros_y_dudas(con("{90}")), [(0, 1); 2]);
+}
+
+#[test]
+fn el_giro_vale_aunque_traiga_decimales() {
+    let con = |de_la_raiz: &str, de_la_hoja: &str| {
+        let [_, raiz, tres, ..] = DE_DOS_HOJAS;
+        let raiz = raiz.replace("/Rotate 0", de_la_raiz);
+        let tres = tres.replace("/Contents", &format!("{de_la_hoja} /Contents"));
+        let mut objetos = DE_DOS_HOJAS;
+        (objetos[1], objetos[2]) = (&raiz, &tres);
+        giros_y_dudas(escribir(&objetos))
+    };
+    assert_eq!(con("/Rotate 180", "/Rotate 90.0"), [(90, 0), (180, 0)]);
+    assert_eq!(con("/Rotate 270.0", ""), [(270, 0); 2]);
+    // Lo que no es un giro no cuenta: queda el de la raíz, y otro visor puede ver otra cosa.
+    assert_eq!(con("/Rotate 180", "/Rotate /No"), [(180, 1), (180, 0)]);
+    assert_eq!(
+        con("/Rotate 180", "/Rotate 9999999999"),
+        [(180, 1), (180, 0)]
+    );
+}
+
+#[test]
+#[ignore = "pide la muestra de PDF de pdf.js"]
+fn muestra_leida_por_el_que_arma() {
+    let leido = std::fs::read_to_string(casos::LEIDO).unwrap();
+    let leido: BTreeMap<&str, &str> = leido
+        .lines()
+        .map(|renglon| renglon.split_once('\t').unwrap())
+        .collect();
+    let hechos = casos::con_la_muestra(|nombre, bytes| {
+        let hojas: Vec<(ObjectId, &str)> = leido[nombre]
+            .split(';')
+            .filter_map(|hoja| {
+                let mut partes = hoja.split(' ');
+                let numero = partes.next()?.parse().ok()?;
+                Some(((numero, partes.next()?.parse().ok()?), partes.next()?))
+            })
+            .collect();
+        if hojas.is_empty() {
+            return vec![format!("no abre en el que dibuja: {}", leido[nombre])];
+        }
+        let lista = hojas.iter().map(|&(id, _)| id).collect();
+        let fuente = match crate::documento::Fuente::abrir(bytes, lista) {
+            Ok(fuente) => fuente,
+            Err(error) => return vec![format!("no abre en el que arma: {error}")],
+        };
+        let distinta = |&(id, esperado): &(ObjectId, &str)| {
+            let suyo = casos::huella(&fuente.contenido(id));
+            (suyo != esperado).then(|| format!("hoja {id:?}: {esperado} y aquí {suyo}"))
+        };
+        let distintas = hojas.iter().filter_map(distinta);
+        distintas.chain(fuente.con_otra_herencia()).collect()
+    });
+    let mut iguales = 0;
+    for (nombre, fallas) in &hechos {
+        match fallas.as_deref() {
+            Some([]) => iguales += 1,
+            fallas => println!("{nombre}: {fallas:?}"),
+        }
+    }
+    println!("{iguales} de {} iguales", hechos.len());
 }

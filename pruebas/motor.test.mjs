@@ -19,6 +19,13 @@ function meter(motor, bytes) {
   return puntero;
 }
 
+// La lista de hojas va antes que el PDF; en estos, la única es el objeto 3.
+function agregarPdf(motor, bytes) {
+  const lista = Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0);
+  assert.equal(motor.con_hojas(meter(motor, lista), lista.length), 1);
+  return motor.agregar_pdf(meter(motor, bytes), bytes.length);
+}
+
 const contar = (bytes) => armar.contar(meter(armar, bytes), bytes.length);
 
 function pintar(bytes, pagina = 1, ancho = 100) {
@@ -38,7 +45,7 @@ test('la memoria crece en pedazos grandes y no de página en página', async () 
   ]);
   const medidas = new Set();
   for (let i = 0; i < 200; i++) {
-    assert.equal(motor.agregar_pdf(meter(motor, bytes), bytes.length), 1);
+    assert.equal(agregarPdf(motor, bytes), 1);
     medidas.add(motor.memory.buffer.byteLength);
   }
   // Con el reparto de siempre crece en cada una de las doscientas.
@@ -54,7 +61,7 @@ test('lo que ocupará un PDF con muchos objetos se pide al agregarlo', async () 
     `<< /Type /Page /Parent 2 0 R /Resources << /Properties << /P [${Array.from({ length: total }, (_, i) => `${4 + i} 0 R`).join(' ')}] >> >> >>`,
     ...Array.from({ length: total }, (_, i) => `<< /A ${i} /B [1 2 3] >>`),
   ]);
-  assert.equal(motor.agregar_pdf(meter(motor, bytes), bytes.length), 1);
+  assert.equal(agregarPdf(motor, bytes), 1);
   const pedida = motor.memory.buffer.byteLength;
   assert.equal(motor.nueva_salida(1, 1), 0);
   assert.equal(motor.pagina(0, 1, 0), 1);

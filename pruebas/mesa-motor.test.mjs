@@ -56,13 +56,16 @@ test('dibujar.wasm exporta lo nuevo y sigue sin importar nada', async () => {
   const modulo = await WebAssembly.compile(bytes);
   assert.deepEqual(WebAssembly.Module.imports(modulo), []);
   const exporta = WebAssembly.Module.exports(modulo).map(({ name }) => name);
-  for (const nombre of ['dibujar', 'abrir', 'dibujar_abierto', 'ancho_puntos', 'alto_puntos']) {
+  for (const nombre of ['dibujar', 'abrir', 'hojas', 'dibujar_abierto', 'ancho_puntos', 'alto_puntos']) {
     assert.ok(exporta.includes(nombre), nombre);
   }
 });
 
 test('un PDF abierto se dibuja igual que mandando sus bytes, sin abrirse otra vez', async () => {
-  assert.deepEqual(await abrir('a', DOS), { ok: true, paginas: 2 });
+  const { numeros, ...abierto } = await abrir('a', DOS);
+  assert.deepEqual(abierto, { ok: true, paginas: 2 });
+  assert.deepEqual([...new Uint32Array(numeros.buffer)], [3, 0, 5, 0], 'número y generación de cada hoja');
+  assert.deepEqual(entregas.get(ultimo), [numeros.buffer]);
   for (const pagina of [1, 2]) {
     const creadas = instancias.length;
     const abierto = await dibujar('a', pagina);

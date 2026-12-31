@@ -97,7 +97,9 @@ function abrir(modulo, { archivo, bytes }) {
   const paginas = abrirGuardado(modulo, guardado);
   if (paginas < 0) return fallo(paginas);
   abiertos.set(archivo, guardado);
-  return { ok: true, paginas };
+  // Qué objeto es cada hoja, en dos números de 32 bits: el que arma la pide para no escoger las suyas.
+  const numeros = copiar(guardado.motor, guardado.motor.hojas(), 8 * paginas);
+  return { ok: true, paginas, numeros };
 }
 
 const conAbierto = (correr) => (modulo, pedido) => {
@@ -121,7 +123,12 @@ function cerrar(_, { archivo }) {
 }
 
 const AGREGAR = {
-  pdf: (motor, { bytes }) => motor.agregar_pdf(meter(motor, bytes), bytes.length),
+  pdf: (motor, { bytes, numeros }) => {
+    // Sin lista no tiene hojas; el motor dice primero si el archivo está dañado o tiene contraseña.
+    const lista = numeros instanceof Uint8Array ? numeros : new Uint8Array();
+    const hojas = motor.con_hojas(meter(motor, lista), lista.length);
+    return hojas < 0 ? hojas : motor.agregar_pdf(meter(motor, bytes), bytes.length);
+  },
   jpg: (motor, { bytes }) => motor.agregar_jpg(meter(motor, bytes), bytes.length),
   pixeles: (motor, { bytes, ancho, alto }) => {
     if (!esNatural(ancho) || !esNatural(alto)) return -8;
@@ -243,8 +250,8 @@ async function atender({ id, ...pedido }) {
   const respuesta = modulos
     ? ejecutar(pedida, modulos[pedida.pieza], pedido)
     : fallo('navegador-sin-soporte');
-  const { imagen, bytes, salidas = [] } = respuesta;
-  const entregados = [imagen, bytes, ...salidas].filter(Boolean).map((arreglo) => arreglo.buffer);
+  const { imagen, bytes, numeros, salidas = [] } = respuesta;
+  const entregados = [imagen, bytes, numeros, ...salidas].filter(Boolean).map((arreglo) => arreglo.buffer);
   postMessage({ id, ...respuesta }, entregados);
 }
 

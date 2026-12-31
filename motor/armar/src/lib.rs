@@ -6,6 +6,7 @@ mod contenido;
 mod deflate;
 mod documento;
 mod errores;
+mod herencia;
 mod hoja;
 mod imagenes;
 mod incrustadas;
@@ -24,8 +25,12 @@ mod visores;
 mod zip;
 
 use documento::{Eleccion, Fuente};
-use errores::{DEMASIADO_GRANDE, NO_ES_PDF, QUEDO_ALGO, Resultado, SIN_PAGINAS, TEXTO_IMPOSIBLE};
+use errores::{
+    DEMASIADO_GRANDE, NO_ES_PDF, QUEDO_ALGO, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS,
+    TEXTO_IMPOSIBLE,
+};
 use limpieza::Limpieza;
+use lopdf::{Document, ObjectId};
 use sellos::{Formato, Horizontal, Marca, Numeracion, Vertical};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,6 +51,8 @@ struct Salida {
 struct Estado {
     /// `None` si ninguna salida que falte la usa.
     fuentes: Vec<Option<Fuente>>,
+    /// Las del PDF que se va a agregar.
+    hojas: Vec<ObjectId>,
     salidas: Vec<Salida>,
     ultimas: HashMap<usize, usize>,
     hechas: usize,
@@ -115,22 +122,53 @@ fn agregar(puntero: *const u8, largo: usize, leer: impl FnOnce(&[u8]) -> Resulta
     })
 }
 
+/// Va antes de `agregar_pdf`: la lista que entrega `hojas` en el que dibuja, con esos mismos bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn con_hojas(puntero: *const u8, largo: usize) -> i32 {
+    con_estado(|estado| {
+        let bytes = entrada(puntero, largo)?;
+        estado.hojas = numeros_de_hoja(&bytes).ok_or(SIN_ESA_PAGINA)?;
+        Ok(estado.hojas.len())
+    })
+}
+
+fn numeros_de_hoja(bytes: &[u8]) -> Option<Vec<ObjectId>> {
+    let (numeros, []) = bytes.as_chunks::<4>() else {
+        return None;
+    };
+    let (hojas, []) = numeros.as_chunks::<2>() else {
+        return None;
+    };
+    let hoja = |&[numero, generacion]: &[[u8; 4]; 2]| {
+        let generacion = u32::from_le_bytes(generacion).try_into().ok()?;
+        Some((u32::from_le_bytes(numero), generacion))
+    };
+    hojas.iter().map(hoja).collect()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn agregar_pdf(puntero: *const u8, largo: usize) -> i32 {
-    agregar(puntero, largo, Fuente::abrir)
+    let hojas = ESTADO.with_borrow_mut(|estado| std::mem::take(&mut estado.hojas));
+    agregar(puntero, largo, |bytes| Fuente::abrir(bytes, hojas))
+}
+
+/// Un documento hecho aquí: su árbol no puede venir dañado.
+fn de_imagen(documento: Document) -> Resultado<Fuente> {
+    let hojas = documento.page_iter().collect();
+    Fuente::de_documento(documento, hojas)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agregar_jpg(puntero: *const u8, largo: usize) -> i32 {
     agregar(puntero, largo, |bytes| {
-        Fuente::de_documento(imagenes::desde_jpg(bytes)?)
+        de_imagen(imagenes::desde_jpg(bytes)?)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn agregar_pixeles(puntero: *const u8, largo: usize, ancho: u32, alto: u32) -> i32 {
     agregar(puntero, largo, |bytes| {
-        Fuente::de_documento(imagenes::desde_pixeles(bytes, ancho, alto)?)
+        de_imagen(imagenes::desde_pixeles(bytes, ancho, alto)?)
     })
 }
 
@@ -254,7 +292,7 @@ fn una_salida(estado: &mut Estado, esta: usize) -> Resultado<(Vec<u8>, Limpieza)
     let mut dudosos = armado.dudosos.iter();
     avisos.dudas |= contenido_dudoso
         || dudosos.any(|flujo| documento.objects.contains_key(flujo))
-        || armado.faltan_en_el_archivo
+        || armado.hojas_dudosas
         || limpieza::falta_algo(documento, paginas, armado.fuera);
     // Lo que no se pudo leer conserva todos sus recursos: podrían ser de una hoja que no sale.
     if avisos.conserva_de_mas && armado.faltan_hojas {
@@ -311,14 +349,17 @@ pub extern "C" fn empacar() -> i32 {
 }
 
 #[cfg(test)]
+#[path = "../../casos.rs"]
+mod casos;
+#[cfg(test)]
 mod recorrido;
 
 #[cfg(test)]
-mod pruebas {
+pub mod pruebas {
     use super::*;
     use crate::errores::{CON_CONTRASENA, NO_ES_PDF, SIN_ESA_PAGINA};
     use documento::pruebas::{base, bytes};
-    use lopdf::{Document, dictionary};
+    use lopdf::dictionary;
 
     fn meter(datos: &[u8]) -> (*const u8, usize) {
         let puntero = comun::reservar(datos.len());
@@ -330,6 +371,25 @@ mod pruebas {
     fn con(funcion: extern "C" fn(*const u8, usize) -> i32, datos: &[u8]) -> i32 {
         let (puntero, largo) = meter(datos);
         funcion(puntero, largo)
+    }
+
+    pub fn poner_hojas(hojas: &[(u32, u16)]) -> i32 {
+        let numeros = hojas
+            .iter()
+            .flat_map(|&(numero, generacion)| [numero, generacion.into()]);
+        let numeros: Vec<u8> = numeros.flat_map(u32::to_le_bytes).collect();
+        con(con_hojas, &numeros)
+    }
+
+    /// Con la lista que saldría de un árbol sano; la de verdad la hace el que dibuja.
+    pub fn agregar(pdf: &[u8]) -> i32 {
+        let cargado = carga::cargar(pdf);
+        let hojas = cargado.map_or_else(|_| vec![], |de| de.documento.page_iter().collect());
+        assert_eq!(poner_hojas(&hojas), hojas.len() as i32);
+        let (puntero, largo) = meter(pdf);
+        let paginas = agregar_pdf(puntero, largo);
+        assert!(comun::recibida(puntero, largo).is_none());
+        paginas
     }
 
     fn pdf(total: usize) -> Vec<u8> {
@@ -359,9 +419,66 @@ mod pruebas {
     #[test]
     fn agregar_pdf_devuelve_sus_paginas() {
         reiniciar();
-        assert_eq!(con(agregar_pdf, &pdf(3)), 3);
-        assert_eq!(con(agregar_pdf, &pdf(0)), SIN_PAGINAS);
-        assert_eq!(con(agregar_pdf, b"hola"), NO_ES_PDF);
+        assert_eq!(agregar(&pdf(3)), 3);
+        assert_eq!(agregar(&pdf(0)), SIN_PAGINAS);
+        assert_eq!(agregar(b"hola"), NO_ES_PDF);
+    }
+
+    #[test]
+    fn la_lista_de_hojas_vale_para_un_solo_pdf_y_manda() {
+        reiniciar();
+        let bytes = pdf(3);
+        assert_eq!(con(agregar_pdf, &bytes), SIN_PAGINAS);
+        let (_, paginas) = base(3);
+        assert_eq!(poner_hojas(&[paginas[2], paginas[0]]), 2);
+        assert_eq!(con(agregar_pdf, &bytes), 2);
+        assert_eq!(con(agregar_pdf, &bytes), SIN_PAGINAS);
+        for incompleta in [&[0; 4][..], &[0; 7], &[3, 0, 0, 0, 0, 0, 1, 0]] {
+            assert_eq!(con(con_hojas, incompleta), SIN_ESA_PAGINA);
+        }
+    }
+
+    #[test]
+    fn un_numero_que_no_es_de_una_hoja_da_error() {
+        reiniciar();
+        let (mut documento, paginas) = base(2);
+        let arbol = documento.get_dictionary(paginas[0]).unwrap().get(b"Parent");
+        let arbol = arbol.unwrap().as_reference().unwrap();
+        let contenido = documento
+            .get_dictionary(paginas[0])
+            .unwrap()
+            .get(b"Contents");
+        let contenido = contenido.unwrap().as_reference().unwrap();
+        let catalogo = documento
+            .trailer
+            .get(b"Root")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let con_hijas = documento.add_object(dictionary! { "Kids" => vec![paginas[1].into()] });
+        let lista = documento.add_object(vec![paginas[1].into()]);
+        let bytes = bytes(&mut documento);
+        let no_son = [
+            (99, 0),
+            (paginas[0].0, 1),
+            arbol,
+            contenido,
+            catalogo,
+            con_hijas,
+            lista,
+        ];
+        for no_es in no_son {
+            reiniciar();
+            assert_eq!(poner_hojas(&[paginas[0], no_es]), 2);
+            assert_eq!(con(agregar_pdf, &bytes), 2);
+            // Las dos antes de sacar la primera: el archivo se suelta con la última que lo usa.
+            for hoja in [1, 2] {
+                assert!(nueva_salida(1, 1) >= 0);
+                assert_eq!(pagina(0, hoja, 0), 1);
+            }
+            assert!(exportar() > 0, "{no_es:?}");
+            assert_eq!(exportar(), SIN_ESA_PAGINA, "{no_es:?}");
+        }
     }
 
     #[test]
@@ -371,7 +488,7 @@ mod pruebas {
         documento
             .trailer
             .set("Encrypt", dictionary! { "Filter" => "Standard" });
-        assert_eq!(con(agregar_pdf, &bytes(&mut documento)), CON_CONTRASENA);
+        assert_eq!(agregar(&bytes(&mut documento)), CON_CONTRASENA);
     }
 
     #[test]
@@ -379,7 +496,7 @@ mod pruebas {
         reiniciar();
         assert_eq!(exportar(), SIN_PAGINAS);
         assert_eq!(pagina(0, 1, 0), SIN_PAGINAS);
-        assert_eq!(con(agregar_pdf, &pdf(2)), 2);
+        assert_eq!(agregar(&pdf(2)), 2);
         assert_eq!(nueva_salida(1, 1), 0);
         assert_eq!(exportar(), SIN_PAGINAS);
         assert_eq!(pagina(0, 3, 0), 1);
@@ -408,8 +525,8 @@ mod pruebas {
     #[test]
     fn recorrido_completo() {
         reiniciar();
-        assert_eq!(con(agregar_pdf, &pdf(3)), 3);
-        assert_eq!(con(agregar_pdf, &pdf(1)), 1);
+        assert_eq!(agregar(&pdf(3)), 3);
+        assert_eq!(agregar(&pdf(1)), 1);
         let (puntero, largo) = meter(&[255; 16]);
         assert_eq!(agregar_pixeles(puntero, largo, 2, 2), 1);
 

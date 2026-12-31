@@ -111,19 +111,24 @@ function crearCasos() {
   const hojasDe = (archivo, total) =>
     Array.from({ length: total }, (_, i) => ({ archivo, pagina: i + 1, giro: 0 }));
   const una = (hojas) => [{ hojas, inicio: 1, total: hojas.length }];
-  const pdf = (bytes) => ({ tipo: 'pdf', bytes });
+  // `cada` son los objetos que ocupa una hoja: van seguidos desde el 3.
+  const pdf = (bytes, total, cada) => {
+    const lista = Array.from({ length: total }, (_, i) => [3 + cada * i, 0]);
+    return { tipo: 'pdf', bytes, numeros: new Uint8Array(Uint32Array.from(lista.flat()).buffer) };
+  };
+  const escaneado = (total, primera) => pdf(escaneo(total, primera), total, 3);
   const dosEscaneos = () => ({
-    archivos: [pdf(escaneo(25)), pdf(escaneo(25, 25))],
+    archivos: [escaneado(25), escaneado(25, 25)],
     salidas: una([...hojasDe(0, 25), ...hojasDe(1, 25)]),
   });
   return {
     texto: () => ({
-      archivos: [pdf(texto(1000)), pdf(texto(1000))],
+      archivos: [pdf(texto(1000), 1000, 2), pdf(texto(1000), 1000, 2)],
       salidas: una([...hojasDe(0, 1000), ...hojasDe(1, 1000)]),
     }),
     'dos escaneos': dosEscaneos,
     dividir: () => ({
-      archivos: [pdf(escaneo(25))],
+      archivos: [escaneado(25)],
       salidas: hojasDe(0, 25).map((hoja) => una([hoja])[0]),
     }),
     'dos escaneos con sellos': () => ({
@@ -132,7 +137,7 @@ function crearCasos() {
       marca: { texto: 'Borrador', tamano: 48, opacidad: 0.3 },
     }),
     fotos: () => ({
-      archivos: Array.from({ length: 30 }, (_, i) => pdf(escaneo(1, i))),
+      archivos: Array.from({ length: 30 }, (_, i) => escaneado(1, i)),
       salidas: una(Array.from({ length: 30 }, (_, i) => hojasDe(i, 1)[0])),
     }),
   };

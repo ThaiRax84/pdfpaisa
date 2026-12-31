@@ -754,6 +754,7 @@ test('18. la página y el motor admiten las mismas letras en la marca', async ()
       return puntero;
     };
     const pdf = new Uint8Array([${pdfDePaginas([[9, 9]])}]);
+    motor.con_hojas(meter(Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0)), 8);
     motor.agregar_pdf(meter(pdf), pdf.length);
     // Siempre queda una salida después: el motor suelta el PDF al hacer la última que lo usa.
     const otraSalida = () => { motor.nueva_salida(1, 1); motor.pagina(0, 1, 0); };
