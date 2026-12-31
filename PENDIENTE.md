@@ -8,6 +8,7 @@ Rama `avance/motor-7`, 31 de diciembre de 2026. Todavía no se publica ni se usa
 - **Motor:** une, divide, gira, numera, marca, limpia y dibuja. Corregido hasta `604970a` y sin comentarios de más.
 - **Borrador de A, solo la mitad de `dibujar`** (`motor/dibujar/src/lib.rs`): `Abierto` guarda el lugar y el número de objeto de cada hoja, `numerar()` los revisa y `hojas()` los entrega. Nadie llama todavía a `hojas()`: la descarga sigue escogiendo las hojas como antes.
 - **Con el borrador incluido pasa todo:** 194 pruebas de Rust, 217 de JavaScript, `fmt`, `clippy` y `verificar`. El borrador aún no tiene pruebas propias.
+- **En curso:** A, empezada en la HP el 31 de diciembre de 2026. Siguen C y B, en ese orden.
 
 ## Por qué
 
