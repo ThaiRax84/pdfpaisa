@@ -222,12 +222,12 @@ fn largo_dicho(diccionario: &[u8], numero: impl Fn(ObjectId) -> Option<usize>) -
     }
     match dicho.as_slice() {
         [id, generacion, b"R", ..] => numero((
-            natural(id)?.try_into().ok()?,
-            natural(generacion)?.try_into().ok()?,
+            numero_inicial(id)?.try_into().ok()?,
+            numero_inicial(generacion)?.try_into().ok()?,
         )),
         dicho => {
             let escrito = dicho.first()?;
-            natural(escrito.strip_prefix(b"+").unwrap_or(escrito))
+            numero_inicial(escrito.strip_prefix(b"+").unwrap_or(escrito))
         }
     }
 }
@@ -285,7 +285,6 @@ fn revisar_flujos(documento: &mut Document, bytes: &[u8]) -> HashSet<ObjectId> {
     dudosos
 }
 
-/// Dónde dice el índice que empieza cada objeto.
 fn lugares_del_indice(indice: &Xref) -> BTreeSet<usize> {
     let entradas = indice.entries.values();
     entradas
@@ -312,8 +311,8 @@ fn largo_aparte(documento: &Document, id: ObjectId) -> Option<usize> {
 fn objeto_en(bytes: &[u8], lugar: usize) -> Option<(ObjectId, usize)> {
     let resto = bytes.get(lugar..)?;
     let mut trozos = Trozos::de(resto);
-    let numero = natural(&resto[trozos.next()?])?.try_into().ok()?;
-    let generacion = natural(&resto[trozos.next()?])?.try_into().ok()?;
+    let numero = numero_inicial(&resto[trozos.next()?])?.try_into().ok()?;
+    let generacion = numero_inicial(&resto[trozos.next()?])?.try_into().ok()?;
     let palabra = trozos.next()?;
     (resto[palabra.clone()] == *b"obj").then_some(((numero, generacion), lugar + palabra.end))
 }
@@ -326,7 +325,7 @@ fn poner_contenido(documento: &mut Document, id: ObjectId, contenido: &[u8]) {
         }
         _ => return,
     }
-    for (miembro, objeto) in miembros(documento, id) {
+    for (miembro, objeto) in objetos_comprimidos(documento, id) {
         if !borrado(&documento.reference_table, miembro) {
             documento.objects.entry(miembro).or_insert(objeto);
         }
@@ -334,7 +333,7 @@ fn poner_contenido(documento: &mut Document, id: ObjectId, contenido: &[u8]) {
 }
 
 /// Los objetos que trae comprimidos un flujo de objetos.
-fn miembros(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object> {
+fn objetos_comprimidos(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object> {
     match documento.get_object(flujo) {
         Ok(Object::Stream(flujo)) if flujo.dict.has_type(b"ObjStm") => {
             ObjectStream::new_with_limit(flujo, Some(DEFAULT_MAX_DECOMPRESSED_SIZE))
@@ -351,7 +350,7 @@ fn miembros(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object>
 fn apartar(bytes: &[u8]) {
     let objetos = indice_anunciado(bytes).and_then(|indice| {
         let dicho = &indice[buscar(indice, b"/Size")? + 5..];
-        natural(dicho.trim_ascii_start())
+        numero_inicial(dicho.trim_ascii_start())
     });
     let de_objetos = objetos.unwrap_or(0).saturating_mul(BYTES_POR_OBJETO);
     let tope = bytes.len().saturating_mul(VECES_LO_QUE_PESA);
@@ -377,12 +376,11 @@ fn indice_anunciado(bytes: &[u8]) -> Option<&[u8]> {
     let bytes = &bytes[buscar(bytes, b"%PDF-")?..];
     let cola = &bytes[bytes.len().saturating_sub(COLA)..];
     let anuncio = cola.windows(9).rposition(|nueve| nueve == b"startxref")?;
-    let lugar = natural(cola[anuncio + 9..].trim_ascii_start())?;
+    let lugar = numero_inicial(cola[anuncio + 9..].trim_ascii_start())?;
     Some(bytes.get(lugar..)?.trim_ascii_start())
 }
 
-/// El número con el que empieza `datos`.
-fn natural(datos: &[u8]) -> Option<usize> {
+fn numero_inicial(datos: &[u8]) -> Option<usize> {
     let fin = datos.iter().position(|byte| !byte.is_ascii_digit());
     let cifras = &datos[..fin.unwrap_or(datos.len())];
     std::str::from_utf8(cifras).ok()?.parse().ok()
@@ -530,7 +528,7 @@ fn definiciones(bytes: &[u8]) -> Vec<Definicion> {
 fn numeros_sueltos(bytes: &[u8]) -> HashMap<ObjectId, usize> {
     lugares_de_objeto(bytes)
         .filter_map(|aqui| {
-            let numero = natural(bytes[aqui + 3..].trim_ascii_start())?;
+            let numero = numero_inicial(bytes[aqui + 3..].trim_ascii_start())?;
             let (id, _) = encabezado(&bytes[..aqui])?;
             Some((id, numero))
         })
@@ -804,7 +802,7 @@ fn poner_los_mas_nuevos(
     let mut por_lugar: Vec<&Definicion> = ultimas.values().collect();
     por_lugar.sort_by_key(|una| una.lugar);
     for flujo in por_lugar {
-        for (id, objeto) in miembros(documento, flujo.id) {
+        for (id, objeto) in objetos_comprimidos(documento, flujo.id) {
             let hay_otro = ultimas
                 .get(&id.0)
                 .is_some_and(|otra| otra.lugar > flujo.lugar);

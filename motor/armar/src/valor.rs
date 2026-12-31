@@ -20,14 +20,14 @@ pub fn se_pierde(
     dibujo: Option<&Stream>,
     por_redibujar: bool,
 ) -> bool {
-    let clase = suyo(documento, campo, b"FT").and_then(|clase| clase.as_name().ok());
+    let clase = valor_heredado(documento, campo, b"FT").and_then(|clase| clase.as_name().ok());
     if clase == Some(b"Btn") {
         return dibujo.is_none() && marcado(documento, campo);
     }
     if !matches!(clase, Some(b"Tx" | b"Ch")) {
         return false;
     }
-    let mut valores = partes(documento, suyo(documento, campo, b"V"));
+    let mut valores = partes(documento, valor_heredado(documento, campo, b"V"));
     valores.retain(|valor| !en_blanco(valor));
     if valores.is_empty() {
         return false;
@@ -48,22 +48,26 @@ pub fn se_pierde(
 /// Si se le podía poner algo a un campo: un texto, una opción, una marca o una firma que no tenía.
 pub fn se_llena(documento: &Document, campo: &Dictionary) -> bool {
     let banderas = banderas(documento, campo);
-    let clase = suyo(documento, campo, b"FT").and_then(|clase| clase.as_name().ok());
+    let clase = valor_heredado(documento, campo, b"FT").and_then(|clase| clase.as_name().ok());
     banderas & SOLO_SE_LEE == 0
         && match clase {
             Some(b"Tx" | b"Ch") => true,
             Some(b"Btn") => banderas & DE_APRETAR == 0,
-            Some(b"Sig") => suyo(documento, campo, b"V").is_none_or(Object::is_null),
+            Some(b"Sig") => valor_heredado(documento, campo, b"V").is_none_or(Object::is_null),
             _ => false,
         }
 }
 
-fn suyo<'a>(documento: &'a Document, campo: &'a Dictionary, clave: &[u8]) -> Option<&'a Object> {
+fn valor_heredado<'a>(
+    documento: &'a Document,
+    campo: &'a Dictionary,
+    clave: &[u8],
+) -> Option<&'a Object> {
     heredado(documento, campo, clave).map(|valor| resolver(documento, valor))
 }
 
 fn banderas(documento: &Document, campo: &Dictionary) -> i64 {
-    suyo(documento, campo, b"Ff")
+    valor_heredado(documento, campo, b"Ff")
         .and_then(|banderas| banderas.as_i64().ok())
         .unwrap_or(0)
 }
@@ -90,7 +94,7 @@ fn en_blanco(valor: &Object) -> bool {
 fn marcado(documento: &Document, campo: &Dictionary) -> bool {
     let encendido = match nombre(documento, campo, b"AS") {
         Some(estado) => estado != b"Off",
-        None => suyo(documento, campo, b"V")
+        None => valor_heredado(documento, campo, b"V")
             .and_then(|valor| valor.as_name().ok())
             .is_some_and(|valor| valor != b"Off" && !es_de_otra(documento, campo, valor)),
     };
@@ -153,7 +157,8 @@ fn dice_otra_cosa(
     operaciones: &[Operation],
 ) -> bool {
     let banderas = banderas(documento, campo);
-    let es_lista = suyo(documento, campo, b"FT").is_some_and(|clase| clase == &"Ch".into());
+    let es_lista =
+        valor_heredado(documento, campo, b"FT").is_some_and(|clase| clase == &"Ch".into());
     if !es_lista && banderas & CONTRASENA != 0 {
         return false;
     }
@@ -164,7 +169,7 @@ fn dice_otra_cosa(
     let abierta = es_lista && banderas & DESPLEGABLE == 0;
     let opciones = partes(
         documento,
-        suyo(documento, campo, b"Opt").filter(|_| es_lista),
+        valor_heredado(documento, campo, b"Opt").filter(|_| es_lista),
     );
     !valores.iter().all(|valor| {
         let Ok(guardado) = decode_text_string(valor) else {

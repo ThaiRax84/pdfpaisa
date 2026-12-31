@@ -42,7 +42,6 @@ const FIREFOX: usize = 1;
 pub const NUESTRO: usize = 2;
 const VISORES: usize = 3;
 
-/// Cuáles de los visores.
 pub type Quienes = [bool; VISORES];
 pub const TODOS: Quienes = [true; VISORES];
 pub const SOLO_CHROME: Quienes = [true, false, false];
