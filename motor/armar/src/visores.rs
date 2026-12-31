@@ -3,7 +3,7 @@
 //! muestra. De aquí sale todo lo que depende de eso: qué recursos se conservan, qué se revisa al final
 //! y qué glifos quedan en cada letra.
 
-use crate::lectura::{diccionario, hijo, lista, resolver};
+use crate::lectura::{diccionario, hijo, lista, nombre, resolver};
 use crate::limpieza::se_dibuja;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::array;
@@ -46,6 +46,20 @@ const VISORES: usize = 3;
 pub type Quienes = [bool; VISORES];
 pub const TODOS: Quienes = [true; VISORES];
 pub const SOLO_CHROME: Quienes = [true, false, false];
+pub const SOLO_FIREFOX: Quienes = [false, true, false];
+const SOLO_NUESTRO: Quienes = [false, false, true];
+
+// Ningún visor los busca entre los recursos.
+const DE_APARATO: [&[u8]; 7] = [
+    b"CMYK",
+    b"DeviceCMYK",
+    b"DeviceGray",
+    b"DeviceRGB",
+    b"G",
+    b"Pattern",
+    b"RGB",
+];
+const COLORES_ANIDADOS: usize = 64;
 
 /// Lo que nombra recursos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,8 +72,8 @@ pub enum Clase {
     Glifo,
     /// Una foto que dice en qué color está con un nombre.
     Foto,
-    /// Un color, una sombra o una trama que se apoya en otro color.
-    Color,
+    /// Lo demás que nombra un diccionario: se busca donde busca quien lo usa.
+    Citado,
 }
 
 /// Unos recursos: cuáles son, entre los que ya se vieron, y qué categorías traen.
@@ -127,7 +141,6 @@ impl Lugar {
                 ..en(&[suyos, self.de_mascaras])
             },
             (CHROME, Clase::Foto) => en(&[self.de_fotos]),
-            (FIREFOX, Clase::Foto) | (CHROME | NUESTRO, Clase::Color) => Self::default(),
             (FIREFOX, Clase::Glifo) => self,
             (FIREFOX, Clase::Trama) => {
                 let propia = juntar(&[suyos]);
@@ -314,6 +327,15 @@ impl<'a> Visores<'a> {
         dentro
     }
 
+    /// Desde dónde se busca un nombre citado por algo que se usa en `sitio` y que solo hallaron
+    /// `quienes`; `None` si ninguno de ellos lo busca.
+    pub fn citado(&mut self, sitio: Sitio, quienes: Quienes, cita: &Cita) -> Option<Sitio> {
+        let quienes = array::from_fn(|visor| quienes[visor] && cita.quienes[visor]);
+        quienes
+            .contains(&true)
+            .then(|| self.dentro(sitio, quienes, cita.clase, None))
+    }
+
     /// Lo que encuentra cada visor que busca `nombre` desde `sitio`.
     pub fn hallar(&mut self, sitio: Sitio, categoria: usize, nombre: &[u8]) -> Vec<Hallazgo<'a>> {
         let lugares = &self.sitios[sitio.0];
@@ -435,4 +457,139 @@ pub fn dibujados(documento: &Document, entrada: &Object) -> Vec<(Clase, ObjectId
         }
         _ => Vec::new(),
     }
+}
+
+/// Un nombre que está en un diccionario y no en un contenido.
+pub struct Cita<'a> {
+    /// Los visores que lo buscan.
+    pub quienes: Quienes,
+    pub clase: Clase,
+    pub categoria: usize,
+    pub nombre: &'a [u8],
+}
+
+/// Los nombres que hay que buscar para usar una entrada de unos recursos. Son todos los lugares en que
+/// Firefox y nuestro dibujo lo hacen según su código, y Chrome según un PDF por cada uno.
+pub fn citados<'a>(
+    documento: &'a Document,
+    categoria: usize,
+    entrada: &'a Object,
+) -> Vec<Cita<'a>> {
+    let objeto = resolver(documento, entrada);
+    if categoria == COLORES {
+        return de_firefox(COLORES, base_de(documento, objeto)).collect();
+    }
+    let Some(de) = diccionario(objeto) else {
+        return Vec::new();
+    };
+    match categoria {
+        SOMBRAS => de_firefox(COLORES, color_de_sombra(documento, de)).collect(),
+        TRAMAS => {
+            let sombra = hijo(documento, de, b"Shading");
+            let color = sombra.and_then(|sombra| color_de_sombra(documento, sombra));
+            de_firefox(COLORES, color).collect()
+        }
+        FORMAS if nombre(documento, de, b"Subtype") == Some(b"Form") => de_una_forma(documento, de),
+        FORMAS => de_una_foto(documento, de),
+        ESTADOS => {
+            let mascara = hijo(documento, de, b"SMask").and_then(|una| hijo(documento, una, b"G"));
+            let mut citas = mascara.map_or_else(Vec::new, |una| de_una_forma(documento, una));
+            let letra = lista(documento, de, b"Font").first();
+            let letra = letra.and_then(|letra| resolver(documento, letra).as_name().ok());
+            citas.extend(letra.map(|nombre| Cita {
+                quienes: SOLO_CHROME,
+                clase: Clase::Citado,
+                categoria: LETRAS,
+                nombre,
+            }));
+            citas
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn de_firefox(categoria: usize, nombre: Option<&[u8]>) -> impl Iterator<Item = Cita<'_>> {
+    nombre.into_iter().map(move |nombre| Cita {
+        quienes: SOLO_FIREFOX,
+        clase: Clase::Citado,
+        categoria,
+        nombre,
+    })
+}
+
+/// La capa de una forma y el color de su grupo.
+fn de_una_forma<'a>(documento: &'a Document, forma: &'a Dictionary) -> Vec<Cita<'a>> {
+    let grupo = hijo(documento, forma, b"Group");
+    let grupo = grupo.filter(|de| nombre(documento, de, b"S") == Some(b"Transparency"));
+    let color = grupo.and_then(|de| base_de(documento, de.get(b"CS").ok()?));
+    let capa = nombre(documento, forma, b"OC");
+    de_firefox(COLORES, color)
+        .chain(de_firefox(PROPIEDADES, capa))
+        .collect()
+}
+
+/// La capa de una foto y su color, que Chrome también busca si va solo en una lista. Nuestro dibujo
+/// mira antes la clave que se usa en las que van dentro de un contenido.
+fn de_una_foto<'a>(documento: &'a Document, foto: &'a Dictionary) -> Vec<Cita<'a>> {
+    let color = |clave: &[u8]| Some(resolver(documento, foto.get(clave).ok()?));
+    let nuestro = color(b"CS").filter(|color| !color.is_null());
+    let nuestro = con_nombre(nuestro.or_else(|| color(b"ColorSpace")));
+    let mut suyo = color(b"ColorSpace");
+    for _ in 0..COLORES_ANIDADOS {
+        let Some(Object::Array(partes)) = suyo else {
+            break;
+        };
+        let [solo] = partes.as_slice() else {
+            break;
+        };
+        suyo = Some(resolver(documento, solo));
+    }
+    let suyo = con_nombre(suyo);
+    // Si es el mismo nombre se busca junto, para saber si los dos encuentran lo mismo.
+    let iguales = nuestro == suyo;
+    let de_chrome = [true, false, iguales];
+    let colores = [
+        (de_chrome, suyo),
+        (SOLO_NUESTRO, nuestro.filter(|_| !iguales)),
+    ];
+    let colores = colores.into_iter().filter_map(|(quienes, nombre)| {
+        Some(Cita {
+            quienes,
+            clase: Clase::Foto,
+            categoria: COLORES,
+            nombre: nombre?,
+        })
+    });
+    colores
+        .chain(de_firefox(PROPIEDADES, nombre(documento, foto, b"OC")))
+        .collect()
+}
+
+fn color_de_sombra<'a>(documento: &'a Document, sombra: &'a Dictionary) -> Option<&'a [u8]> {
+    let color = |clave: &[u8]| sombra.get(clave).ok().filter(|color| !color.is_null());
+    base_de(documento, color(b"CS").or_else(|| color(b"ColorSpace"))?)
+}
+
+/// El nombre en que acaba un color al seguir aquel en que se apoya.
+fn base_de<'a>(documento: &'a Document, color: &'a Object) -> Option<&'a [u8]> {
+    let mut espacio = resolver(documento, color);
+    for _ in 0..COLORES_ANIDADOS {
+        let Object::Array(partes) = espacio else {
+            break;
+        };
+        let parte = |cual: usize| Some(resolver(documento, partes.get(cual)?));
+        espacio = match parte(0)?.as_name().ok()? {
+            b"I" | b"Indexed" | b"Pattern" => parte(1)?,
+            b"DeviceN" | b"Separation" => parte(2)?,
+            // El de repuesto, por si su perfil no sirve.
+            b"ICCBased" => resolver(documento, diccionario(parte(1)?)?.get(b"Alternate").ok()?),
+            _ => return None,
+        };
+    }
+    con_nombre(Some(espacio))
+}
+
+fn con_nombre(color: Option<&Object>) -> Option<&[u8]> {
+    let nombre = color?.as_name().ok()?;
+    (!DE_APARATO.contains(&nombre)).then_some(nombre)
 }

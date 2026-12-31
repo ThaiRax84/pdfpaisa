@@ -130,6 +130,21 @@ fn escribe(operacion: &Operation) -> bool {
         || (es_de_texto(operacion) && textos(operacion).any(|texto| !texto.is_empty()))
 }
 
+/// Si en un dibujo se ve algo, aunque solo sea un fondo o un borde. De lo que no se entiende, sí.
+pub fn pinta_algo(documento: &Document, dibujo: &Stream) -> bool {
+    let contenido = completo(documento, dibujo);
+    let contenido = contenido.and_then(|contenido| Content::decode_strict(&contenido).ok());
+    contenido.is_none_or(|contenido| {
+        contenido.operations.iter().any(|una| {
+            escribe(una)
+                || matches!(
+                    una.operator.as_str(),
+                    "B" | "B*" | "F" | "S" | "b" | "b*" | "f" | "f*" | "s" | "sh"
+                )
+        })
+    })
+}
+
 fn dice_otra_cosa(
     documento: &Document,
     campo: &Dictionary,

@@ -4,7 +4,7 @@ use crate::limpieza::apariencias;
 use crate::recorte::entero;
 use crate::tablas::nombre_de;
 use crate::valor::textos;
-use crate::visores::{Clase, Habia, LETRAS, Quienes, Sitio, TODOS, Visores, dibujados};
+use crate::visores::{Clase, Habia, LETRAS, Quienes, Sitio, TODOS, Visores, citados, dibujados};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::array;
@@ -313,6 +313,13 @@ impl<'a> Recorrido<'a> {
                         self.dibujar(dibujo.sitio, quienes, clase, id, dibujo.puestas);
                     }
                     _ => self.dibujar(dibujo.sitio, quienes, clase, id, puestas),
+                }
+            }
+            let citados = citados(self.documento, categoria, entrada);
+            for cita in citados.iter().filter(|cita| cita.categoria == LETRAS) {
+                if let Some(sitio) = self.visores.citado(dibujo.sitio, quienes, cita) {
+                    let dibujo = Dibujo { sitio, ..*dibujo };
+                    puestas = self.nombrar(LETRAS, cita.nombre, &dibujo, puestas);
                 }
             }
         }

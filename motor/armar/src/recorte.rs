@@ -1,10 +1,10 @@
 use crate::contenido::{categoria_de, operaciones, por_limpiar};
-use crate::lectura::{completo, diccionario, hijo, nombre, resolver};
+use crate::lectura::{completo, diccionario, hijo, nombre};
 use crate::limpieza::{apariencias, diccionario_mut};
 use crate::palabras::{es_operador, es_regular, sin_escapes};
 use crate::visores::{
-    CATEGORIAS, COLORES, Clase, FORMAS, Habia, Hallazgo, NUESTRO, Nombrados, PROPIEDADES, Quienes,
-    SOLO_CHROME, SOMBRAS, Sitio, TODOS, TRAMAS, Visores, dibujados, lleva_a_algo,
+    CATEGORIAS, COLORES, Clase, Habia, Hallazgo, NUESTRO, Nombrados, PROPIEDADES, Quienes,
+    SOLO_CHROME, SOLO_FIREFOX, Sitio, TODOS, Visores, citados, dibujados, lleva_a_algo,
 };
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -12,19 +12,11 @@ use std::rc::Rc;
 
 // Se usan sin que el contenido los nombre.
 const ESPACIOS_IMPLICITOS: [&[u8]; 3] = [b"DefaultCMYK", b"DefaultGray", b"DefaultRGB"];
-// No se buscan entre los recursos.
-const DE_APARATO: [&[u8]; 7] = [
-    b"CMYK",
-    b"DeviceCMYK",
-    b"DeviceGray",
-    b"DeviceRGB",
-    b"G",
-    b"Pattern",
-    b"RGB",
-];
-const COLORES_ANIDADOS: usize = 8;
 // Lo mismo se mira otra vez desde cada hoja que lo usa: sin tope, un archivo chico pediría horas.
 const TOPE_DE_NOMBRES: usize = 1 << 22;
+
+/// Un nombre y la categoría en que se busca.
+type Nombre<'a> = (usize, &'a [u8]);
 
 /// Los nombres que se piden de cada categoría de unos recursos.
 type Pedidos = [BTreeSet<Vec<u8>>; CATEGORIAS.len()];
@@ -33,8 +25,9 @@ type Pedidos = [BTreeSet<Vec<u8>>; CATEGORIAS.len()];
 #[derive(Default)]
 struct Usos {
     de: Pedidos,
-    /// Los colores de las fotos que van dentro.
-    en_fotos: BTreeSet<Vec<u8>>,
+    /// Los colores de las fotos que van dentro y, si alguna es de una capa, lo que nombra esa.
+    colores_de_fotos: BTreeSet<Vec<u8>>,
+    capas_de_fotos: BTreeSet<Vec<u8>>,
 }
 
 /// Lo que hay que saber de un contenido.
@@ -130,9 +123,9 @@ struct Busqueda<'a> {
     usos: HashMap<ObjectId, Option<Usos>>,
     vistos: HashSet<(ObjectId, Sitio)>,
     pendientes: Vec<(ObjectId, Sitio)>,
-    /// Los colores que un contenido usa porque los nombra otra entrada.
-    citados: HashSet<(ObjectId, &'a [u8], Sitio)>,
-    por_citar: Vec<(ObjectId, &'a [u8], Sitio)>,
+    /// Lo que un contenido usa porque lo nombra otra entrada.
+    citados: HashSet<(ObjectId, Nombre<'a>, Sitio)>,
+    por_citar: Vec<(ObjectId, Nombre<'a>, Sitio)>,
     mirados: usize,
 }
 
@@ -195,11 +188,12 @@ impl<'a> Busqueda<'a> {
             if self.mirados <= TOPE_DE_NOMBRES && self.vistos.insert((contenido, sitio)) {
                 self.mirar(contenido, sitio);
             }
-            while let Some((contenido, color, sitio)) = self.por_citar.pop() {
-                if self.citados.insert((contenido, color, sitio)) {
-                    let hallazgos = self.visores.hallar(sitio, COLORES, color);
+            while let Some((contenido, citado, sitio)) = self.por_citar.pop() {
+                if self.citados.insert((contenido, citado, sitio)) {
+                    let (categoria, nombre) = citado;
+                    let hallazgos = self.visores.hallar(sitio, categoria, nombre);
                     let nuestra = nuestra(&hallazgos);
-                    self.anotar(contenido, sitio, (COLORES, color), hallazgos, nuestra);
+                    self.anotar(contenido, sitio, citado, hallazgos, nuestra);
                 }
             }
         }
@@ -239,7 +233,7 @@ impl<'a> Busqueda<'a> {
                     self.buscar(contenido, sitio, (categoria, nombre), parece);
                 }
                 if trae_fotos && parecen & 1 << COLORES != 0 {
-                    self.buscar_en_la_hoja(contenido, sitio, nombre);
+                    self.buscar_de_fotos(contenido, sitio, nombre);
                 }
             }
         }
@@ -254,7 +248,7 @@ impl<'a> Busqueda<'a> {
         &mut self,
         contenido: ObjectId,
         sitio: Sitio,
-        (categoria, nombre): (usize, &[u8]),
+        (categoria, nombre): Nombre,
         parece: bool,
     ) {
         let mut hallazgos = self.visores.hallar(sitio, categoria, nombre);
@@ -268,14 +262,24 @@ impl<'a> Busqueda<'a> {
         self.anotar(contenido, sitio, (categoria, nombre), hallazgos, nuestra);
     }
 
-    /// El color de una foto que va dentro de un contenido, Chrome lo busca como cualquiera y, si no,
-    /// como el de las que van aparte.
-    fn buscar_en_la_hoja(&mut self, contenido: ObjectId, sitio: Sitio, nombre: &[u8]) {
+    /// Lo que nombra una foto que va dentro de un contenido también se busca como en las que van aparte:
+    /// Chrome, su color en la hoja; Firefox, su capa.
+    fn buscar_de_fotos(&mut self, contenido: ObjectId, sitio: Sitio, nombre: &[u8]) {
         let de_foto = self.visores.dentro(sitio, SOLO_CHROME, Clase::Foto, None);
         let hallazgos = self.visores.hallar(de_foto, COLORES, nombre);
-        if !hallazgos.is_empty() && self.usa(contenido, |usos| usos.en_fotos.contains(nombre)) {
+        if !hallazgos.is_empty()
+            && self.usa(contenido, |usos| usos.colores_de_fotos.contains(nombre))
+        {
             let nuestra = nuestra(&self.visores.hallar(sitio, COLORES, nombre));
             self.anotar(contenido, de_foto, (COLORES, nombre), hallazgos, nuestra);
+        }
+        let de_capa = self
+            .visores
+            .dentro(sitio, SOLO_FIREFOX, Clase::Citado, None);
+        let hallazgos = self.visores.hallar(de_capa, PROPIEDADES, nombre);
+        if !hallazgos.is_empty() && self.usa(contenido, |usos| usos.capas_de_fotos.contains(nombre))
+        {
+            self.anotar(contenido, de_capa, (PROPIEDADES, nombre), hallazgos, None);
         }
     }
 
@@ -283,7 +287,7 @@ impl<'a> Busqueda<'a> {
         &mut self,
         contenido: ObjectId,
         sitio: Sitio,
-        (categoria, nombre): (usize, &[u8]),
+        (categoria, nombre): Nombre,
         hallazgos: Vec<Hallazgo<'a>>,
         nuestra: Option<Option<&'a Object>>,
     ) {
@@ -304,7 +308,7 @@ impl<'a> Busqueda<'a> {
         }
     }
 
-    /// Sigue lo que dibuja una entrada y el color que nombra.
+    /// Sigue lo que dibuja una entrada y lo que nombra.
     fn usar(
         &mut self,
         contenido: ObjectId,
@@ -318,9 +322,11 @@ impl<'a> Busqueda<'a> {
                 _ => self.dibujar(sitio, quienes, clase, id),
             }
         }
-        if let Some((clase, color)) = color_citado(self.documento, categoria, entrada) {
-            let sitio = self.visores.dentro(sitio, quienes, clase, None);
-            self.por_citar.push((contenido, color, sitio));
+        for cita in citados(self.documento, categoria, entrada) {
+            let sitio = self.visores.citado(sitio, quienes, &cita);
+            let citado = (cita.categoria, cita.nombre);
+            self.por_citar
+                .extend(sitio.map(|sitio| (contenido, citado, sitio)));
         }
     }
 
@@ -389,40 +395,6 @@ fn elegir(
     elegidos
 }
 
-/// El color que una entrada nombra sin pasar por el contenido: el de una foto, o aquel en que se apoya
-/// otro color, una sombra o una trama de sombra.
-fn color_citado<'a>(
-    documento: &'a Document,
-    categoria: usize,
-    entrada: &'a Object,
-) -> Option<(Clase, &'a [u8])> {
-    let objeto = resolver(documento, entrada);
-    let color_de = |de: &'a Dictionary| Some(resolver(documento, de.get(b"ColorSpace").ok()?));
-    let mut espacio = match categoria {
-        COLORES => objeto,
-        SOMBRAS => color_de(diccionario(objeto)?)?,
-        TRAMAS => color_de(hijo(documento, diccionario(objeto)?, b"Shading")?)?,
-        FORMAS => {
-            let color = color_de(&objeto.as_stream().ok()?.dict)?.as_name().ok()?;
-            return (!DE_APARATO.contains(&color)).then_some((Clase::Foto, color));
-        }
-        _ => return None,
-    };
-    for _ in 0..COLORES_ANIDADOS {
-        let Object::Array(partes) = espacio else {
-            break;
-        };
-        let base = match partes.first()?.as_name().ok()? {
-            b"I" | b"Indexed" | b"Pattern" => 1,
-            b"DeviceN" | b"Separation" => 2,
-            _ => return None,
-        };
-        espacio = resolver(documento, partes.get(base)?);
-    }
-    let color = espacio.as_name().ok()?;
-    (!DE_APARATO.contains(&color)).then_some((Clase::Color, color))
-}
-
 /// Los flujos de un contenido: los de una hoja pueden ser varios.
 pub fn partes(documento: &Document, contenido: ObjectId) -> Vec<ObjectId> {
     match documento.objects.get(&contenido) {
@@ -459,11 +431,14 @@ fn usos_en(documento: &Document, contenido: ObjectId) -> Option<Usos> {
     operaciones(&entero(documento, contenido)?, |operador, escrito| {
         if let Some(categoria) = categoria_de(operador) {
             let nombres = nombres_en(escrito);
+            let con_capa = nombres.contains_key(b"OC".as_slice());
             if operador == b"ID" {
-                usos.en_fotos.extend(nombres.keys().cloned());
+                usos.colores_de_fotos.extend(nombres.keys().cloned());
+                usos.capas_de_fotos
+                    .extend(nombres.keys().filter(|_| con_capa).cloned());
             }
             // De las propiedades solo cambian lo que se ve las capas.
-            if categoria != PROPIEDADES || nombres.contains_key(b"OC".as_slice()) {
+            if categoria != PROPIEDADES || con_capa {
                 usos.de[categoria].extend(nombres.into_keys());
             }
         }

@@ -103,15 +103,18 @@ pub fn limpiar(
     let capas = capas_de(documento);
     let mut agregador = Agregador::default();
     let mut campos_sin_dibujo = 0;
+    let mut algo_se_esconde = false;
     for &pagina in paginas {
         limpiar_pagina(documento, pagina);
-        campos_sin_dibujo += campos::pintar(
+        let pintado = campos::pintar(
             documento,
             pagina,
             &mut agregador,
             &conservadas,
             antes.por_redibujar.contains(&pagina),
         )?;
+        campos_sin_dibujo += pintado.sin_dibujo;
+        algo_se_esconde |= pintado.se_esconde;
         limpiar_anotaciones(documento, pagina, &conservadas);
     }
     // Antes que los recursos: los de un glifo que se va también sobran.
@@ -129,7 +132,8 @@ pub fn limpiar(
     let sin_leer = |(contenido, lectura): (_, &Option<_>)| lectura.is_none() && vive(contenido);
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
-        dudas: letras_completas
+        dudas: algo_se_esconde
+            || letras_completas
             || contenidos_sin_entender
             || flujos_sin_entender
             || recorte.deja_dudas(documento, &antes.recursos)
