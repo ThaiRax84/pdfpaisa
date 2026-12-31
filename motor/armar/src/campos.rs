@@ -19,27 +19,39 @@ struct Pintura {
     capa: Option<Object>,
 }
 
+#[derive(Default)]
+pub struct Pintado {
+    /// Cuántos campos decían algo que su dibujo no muestra.
+    pub sin_dibujo: usize,
+    /// Si algo que se veía puede quedar escondido por la capa de su dibujo.
+    pub se_esconde: bool,
+}
+
 /// Vuelve parte de la hoja lo que se ve de cada campo y quita los campos, con su nombre y su valor.
-/// Sin el `AcroForm`, que lleva a las demás páginas, algunos visores no los muestran. Devuelve
-/// cuántos decían algo que su dibujo no muestra.
+/// Sin el `AcroForm`, que lleva a las demás páginas, algunos visores no los muestran.
 pub fn pintar(
     documento: &mut Document,
     pagina: ObjectId,
     agregador: &mut Agregador,
     conservadas: &HashSet<ObjectId>,
     por_redibujar: bool,
-) -> Resultado<usize> {
+) -> Resultado<Pintado> {
     let Ok(hoja) = documento.get_dictionary(pagina) else {
-        return Ok(0);
+        return Ok(Pintado::default());
     };
     let (pinturas, quedan, sin_dibujo) = separar(documento, hoja, conservadas, por_redibujar);
+    let mut pintado = Pintado {
+        sin_dibujo,
+        se_esconde: false,
+    };
     if pinturas.is_empty() && quedan.is_none() {
-        return Ok(sin_dibujo);
+        return Ok(pintado);
     }
     let mut recursos = copia_de(documento, hoja.get(b"Resources").ok());
 
     for pintura in &pinturas {
         volver_forma(documento, pintura.apariencia);
+        pintado.se_esconde |= se_esconde(documento, pintura.apariencia);
     }
     if let (Ok(hoja), Some(quedan)) = (documento.get_dictionary_mut(pagina), quedan) {
         hoja.set("Annots", quedan);
@@ -48,7 +60,7 @@ pub fn pintar(
         let dibujo = dibujar(documento, &mut recursos, pinturas)?;
         agregador.agregar(documento, pagina, dibujo, recursos.into())?;
     }
-    Ok(sin_dibujo)
+    Ok(pintado)
 }
 
 /// Una apariencia se dibuja sin mirar lo que nombra su `OC` ni el color de su grupo. En una forma,
@@ -70,6 +82,26 @@ fn volver_forma(documento: &mut Document, apariencia: ObjectId) {
             flujo.dict.set("Group", grupo);
         }
     }
+}
+
+/// Chrome y Firefox no miran la capa de una apariencia, y la de una forma sí. Solo se sabe que se ve
+/// si es una capa sola, encendida de entrada.
+fn se_esconde(documento: &Document, forma: ObjectId) -> bool {
+    let Ok(Object::Stream(flujo)) = documento.get_object(forma) else {
+        return false;
+    };
+    let Ok(capa) = flujo.dict.get(b"OC") else {
+        return false;
+    };
+    let vista = documento.catalog().ok();
+    let vista = vista.and_then(|de| hijo(documento, hijo(documento, de, b"OCProperties")?, b"D"));
+    let apagada = vista.is_some_and(|vista| lista(documento, vista, b"OFF").contains(capa));
+    let encendida = resolver(documento, capa).as_dict().is_ok_and(|capa| {
+        let uso = hijo(documento, capa, b"Usage").and_then(|uso| hijo(documento, uso, b"View"));
+        let al_ver = uso.and_then(|uso| nombre(documento, uso, b"ViewState"));
+        nombre(documento, capa, b"Type") == Some(b"OCG") && al_ver != Some(b"OFF")
+    });
+    apagada || !encendida
 }
 
 /// Si en una hoja había a la vista un campo que se podía llenar.
@@ -268,6 +300,7 @@ mod pruebas {
             false,
         )
         .unwrap()
+        .sin_dibujo
     }
 
     fn lados(lados: [f64; 4]) -> Object {
