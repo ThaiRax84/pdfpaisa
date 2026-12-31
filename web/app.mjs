@@ -136,6 +136,11 @@ function pintarCejas() {
   cejas.querySelector(`[data-archivo="${archivo}"] .${enfocado.className}`)?.focus();
 }
 
+// Al centro, para que las vecinas se asomen a los lados.
+const asomarCeja = (cual) =>
+  $(`#cejas ${cual}`)?.scrollIntoView({ block: 'nearest', inline: 'center' });
+const cejaDe = (archivo) => `[data-archivo="${archivo}"]`;
+
 function pintarBarra() {
   const { mesa, hechos, deshechos } = estado;
   const n = mesa.elegidas.size;
@@ -385,6 +390,7 @@ function elegirDocumento(boton) {
   const { elegidas } = estado.mesa;
   const yaEstaban = suyas.length === elegidas.size && suyas.every((clave) => elegidas.has(clave));
   elegirEn(yaEstaban ? elegirNinguna(estado.mesa) : conSoloElegidas(estado.mesa, archivo));
+  asomarCeja(cejaDe(archivo));
   hojas.asomar(suyas[0]);
 }
 
@@ -461,6 +467,7 @@ async function agregar(archivo, puestas) {
   const control = new AbortController();
   estado.abriendo = { ...este, cancelar: () => control.abort() };
   pintar();
+  asomarCeja('.cargando');
   const respuesta = await leerYAgregar(archivo, control.signal);
   if (control.signal.aborted) return;
   estado.abriendo = null;
@@ -500,6 +507,7 @@ function anunciar(puestas, corte, desde, alCargar) {
   const n = puestas.length;
   if (!n) return;
   avisos.decir(n === 1 ? 'Se agregó 1 hoja.' : `Se agregaron ${n} hojas.`);
+  asomarCeja(cejaDe(estado.mesa.hojas[lugarDe(puestas[0])]?.archivo));
   hojas.asomar(puestas[0]);
   if (estado.mesa.hojas.length) alCargar?.();
 }

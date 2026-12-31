@@ -313,7 +313,7 @@ dialog .par { margin-top: 20px; }
 
 /* ---------- Celular ---------- */
 @media (max-width: 900px) {
-  :root { --hueco: 20px; --alto-utiles: 130px; }
+  :root { --hueco: 20px; --alto-utiles: 130px; --cejas: 1; }
   body { display: flex; flex-direction: column; height: auto; min-height: 100dvh; background: var(--verde); }
   .encabezado { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; height: auto; padding: 10px 14px 12px; }
   .nombre { font-size: 31px; }
@@ -341,9 +341,15 @@ dialog .par { margin-top: 20px; }
   .generales button { min-height: 44px; min-width: 44px; padding: 0; justify-content: center; }
   .generales span { display: none; }
   .generales svg { width: 21px; height: 21px; }
-  .ceja { height: 46px; }
+  .ceja { height: 46px; min-width: 0; max-width: 100%; }
+  .ceja .nombre-archivo { flex: 1; }
   .ceja .fuera { width: 44px; }
-  .ceja .rotulo { max-width: 92px; }
+  .ceja .rotulo { max-width: none; }
+  /* Caben --cejas enteras y sobra lugar para la letra de la siguiente. Miden todas lo mismo para que
+     nunca quede una completa en la orilla, como si fuera la última. */
+  .ceja:not(:only-child) { flex: 0 0 calc((100% - 30px) / var(--cejas) - 5px); }
+  .ceja:not(:only-child) .rotulo { flex: 1; }
+  .ceja:last-child:not(:only-child) { margin-right: 17px; }
 
   .herramientas { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; flex-wrap: nowrap; align-items: stretch; padding: 4px 4px max(4px, env(safe-area-inset-bottom)); border-top: var(--filo); }
   .herramientas button { flex: 1 1 0; flex-direction: column; justify-content: center; gap: 3px; padding: 0; min-height: 52px; font-size: 14px; line-height: 15px; }
@@ -390,6 +396,8 @@ dialog .par { margin-top: 20px; }
   .ver-barra p { flex: 1 0 100%; padding: 6px 0; }
 }
 
+@media (min-width: 540px) and (max-width: 900px) { :root { --cejas: 2; } }
+@media (min-width: 720px) and (max-width: 900px) { :root { --cejas: 3; } }
 @media (min-width: 600px) and (max-width: 900px) {
   .utiles button { font-size: 15.5px; padding-top: 9px; }
   .sin-hojas .utiles { --alto-utiles: 166px; grid-template-columns: repeat(6, minmax(0, 1fr)); }
@@ -401,6 +409,8 @@ dialog .par { margin-top: 20px; }
   .github { padding: 0 9px 0 7px; font-size: 16px; }
   .utiles button { font-size: 13px; }
   .utiles button:first-child { gap: 4px; font-size: 16px; }
+  .archivos { gap: 0; padding: 4px 0 0 8px; }
+  .ceja .nombre-archivo { padding-left: 9px; }
   .hojas { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
   .hoja-entrada .fuerte { padding: 0 24px 5px; font-size: 42px; }
 }
