@@ -195,11 +195,13 @@ fn pintura(documento: &Document, anotacion: &Dictionary) -> Option<Pintura> {
         return None;
     }
     let destino = caja(documento, anotacion.get(b"Rect").ok())?;
+    let capa = anotacion.get(b"OC").ok().cloned();
     Some(Pintura {
         apariencia,
         caja: destino,
         lugar: encajar(caja_dibujada(documento, &flujo.dict)?, destino)?,
-        capa: anotacion.get(b"OC").ok().cloned(),
+        // Un nombre no lo busca ningún visor.
+        capa: capa.filter(|capa| !resolver(documento, capa).as_name().is_ok()),
     })
 }
 

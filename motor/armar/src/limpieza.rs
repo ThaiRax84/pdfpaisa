@@ -1,39 +1,23 @@
 use crate::campos;
-use crate::contenido::{Limpio, limpio};
+use crate::contenido::{Limpio, limpio, queda_abierto};
 use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::herencia::a_un_paso;
 use crate::hoja::Agregador;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
-    caja, completo, decodificar, diccionario, filtros, heredado, hijo, lista, nombre, par,
-    parametros, recorrer, resolver,
+    caja, completo, decodificar, diccionario, filtros, hijo, lista, nombre, par, parametros,
+    recorrer, resolver,
 };
 use crate::letras;
 use crate::palabras::{Fin, Trozos, es_salto};
 use crate::recorte::{self, Lecturas, leer};
 use crate::sobras::sin_sobras;
+use crate::tabla::{NUNCA, NUNCA_ES, Tabla};
 use crate::visores::Habia;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-// Lista de lo que se queda: cualquier otra clave de una página puede traer datos de otra.
-const DE_PAGINA: [&[u8]; 13] = [
-    b"Type",
-    b"Parent",
-    b"Resources",
-    b"MediaBox",
-    b"CropBox",
-    b"BleedBox",
-    b"TrimBox",
-    b"ArtBox",
-    b"Rotate",
-    b"Contents",
-    b"Group",
-    b"Annots",
-    b"UserUnit",
-];
-const HEREDABLE_DE_PAGINA: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 const ANOTACIONES_CON_ANEXOS: [&[u8]; 6] = [
     b"3D",
     b"FileAttachment",
@@ -56,22 +40,6 @@ const LAS_PINTA_EL_VISOR: [&[u8]; 12] = [
     b"StrikeOut",
     b"Text",
     b"Underline",
-];
-const ACCIONES_PERMITIDAS: [&[u8]; 4] = [b"GoTo", b"Named", b"SetOCGState", b"URI"];
-const DE_ANOTACION: [&[u8]; 6] = [b"AA", b"AF", b"CreationDate", b"M", b"NM", b"StructParent"];
-const DE_TODO_DICCIONARIO: [&[u8]; 3] = [b"LastModified", b"Metadata", b"PieceInfo"];
-const DE_TODO_FLUJO: [&[u8]; 11] = [
-    b"AF",
-    b"Alternates",
-    b"F",
-    b"FDecodeParms",
-    b"FFilter",
-    b"Measure",
-    b"OPI",
-    b"PtData",
-    b"Ref",
-    b"StructParent",
-    b"StructParents",
 ];
 // Lo que abre un encabezado `JFIF`, que puede traer miniatura.
 const FIRMA_DE_APP0: &[u8] = b"\xFF\xE0";
@@ -109,14 +77,12 @@ pub fn limpiar(
     antes: &Antes,
 ) -> Resultado<Limpieza> {
     let conservadas: HashSet<ObjectId> = paginas.iter().copied().collect();
-    let sobrantes = sobrantes(documento, &conservadas);
     let capas = capas_de(documento);
     let mut agregador = Agregador::default();
     let mut campos_sin_dibujo = 0;
     let mut algo_se_esconde = false;
     let mut notas_sin_dibujo = false;
     for &pagina in paginas {
-        limpiar_pagina(documento, pagina);
         let pintado = campos::pintar(
             documento,
             pagina,
@@ -133,7 +99,7 @@ pub fn limpiar(
     let recorte = recorte::recortar(documento, paginas, &antes.recursos);
     let catalogo = nuevo_arbol(documento, paginas).ok_or(DEMASIADO_GRANDE)?;
     documento.trailer = dictionary! { "Root" => catalogo };
-    barrer(documento, catalogo, &sobrantes);
+    barrer(documento, catalogo);
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
@@ -217,7 +183,7 @@ pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
         ..LoadOptions::default()
     };
     let documento = Document::load_mem_with_options(bytes, estricto).map_err(|_| QUEDO_ALGO)?;
-    if documento.trailer.has(b"Info") {
+    if documento.trailer.has(b"Info") || !Tabla::de(&documento).solo_lo_conocido() {
         return Err(QUEDO_ALGO);
     }
     let mut paginas = 0;
@@ -254,46 +220,6 @@ pub fn diccionario_mut(objeto: &mut Object) -> Option<&mut Dictionary> {
     }
 }
 
-fn quitar(diccionario: &mut Dictionary, claves: &[&[u8]]) {
-    for clave in claves {
-        diccionario.remove(clave);
-    }
-}
-
-/// Páginas que no salen y los nodos que llevan a ellas: ninguna referencia puede seguirlos.
-fn sobrantes(documento: &Document, conservadas: &HashSet<ObjectId>) -> HashSet<ObjectId> {
-    let por_tipo = documento.objects.iter().filter_map(|(&id, objeto)| {
-        let tipo = nombre(documento, diccionario(objeto)?, b"Type")?;
-        matches!(
-            tipo,
-            b"Page" | b"Pages" | b"Catalog" | b"StructTreeRoot" | b"StructElem"
-        )
-        .then_some(id)
-    });
-    documento
-        .page_iter()
-        .chain(por_tipo)
-        .filter(|id| !conservadas.contains(id))
-        .collect()
-}
-
-fn limpiar_pagina(documento: &mut Document, pagina: ObjectId) {
-    let Ok(original) = documento.get_dictionary(pagina) else {
-        return;
-    };
-    let mut limpia: Dictionary = DE_PAGINA
-        .iter()
-        .filter_map(|&clave| Some((clave, original.get(clave).ok()?.clone())))
-        .collect();
-    for clave in HEREDABLE_DE_PAGINA {
-        if let Some(valor) = heredado(documento, original, clave) {
-            limpia.set(clave, valor.clone());
-        }
-    }
-    limpia.set("Type", "Page");
-    documento.objects.insert(pagina, Object::Dictionary(limpia));
-}
-
 /// Dice si queda alguna que cada visor pinta a su modo.
 fn limpiar_anotaciones(
     documento: &mut Document,
@@ -320,7 +246,7 @@ fn limpiar_anotaciones(
         .collect();
     let mut anotaciones = Vec::with_capacity(quedan.len());
     for (entrada, mut anotacion) in quedan {
-        limpiar_anotacion(documento, &mut anotacion, &vecinas);
+        soltar_ajenas(&mut anotacion, &vecinas);
         anotacion.set("P", pagina);
         if let Object::Reference(id) = entrada {
             documento.objects.insert(id, Object::Dictionary(anotacion));
@@ -400,41 +326,14 @@ fn lleva_dentro(documento: &Document, destino: &Object, conservadas: &HashSet<Ob
     matches!(hoja, Some(Object::Reference(id)) if conservadas.contains(id))
 }
 
-fn limpiar_anotacion(
-    documento: &Document,
-    anotacion: &mut Dictionary,
-    vecinas: &HashSet<ObjectId>,
-) {
-    quitar(anotacion, &DE_ANOTACION);
-    for clave in [b"A".as_slice(), b"PA"] {
-        let Ok(accion) = anotacion.get(clave) else {
-            continue;
-        };
-        match accion_permitida(documento, accion) {
-            Some(accion) => anotacion.set(clave, accion),
-            None => quitar(anotacion, &[clave]),
-        }
-    }
-    quitar(anotacion, &[b"T"]);
+/// Las notas que se citan entre sí siguen juntas solo si las dos salen en la misma hoja.
+fn soltar_ajenas(anotacion: &mut Dictionary, vecinas: &HashSet<ObjectId>) {
     for clave in [b"IRT".as_slice(), b"Parent", b"Popup"] {
-        let fuera = anotacion
-            .get(clave)
-            .is_ok_and(|otra| !otra.as_reference().is_ok_and(|id| vecinas.contains(&id)));
-        if fuera {
-            quitar(anotacion, &[clave]);
+        let es_vecina = |otra: &Object| otra.as_reference().is_ok_and(|id| vecinas.contains(&id));
+        if !anotacion.get(clave).is_ok_and(es_vecina) {
+            anotacion.remove(clave);
         }
     }
-}
-
-/// Solo pasan las acciones conocidas, sin las que puedan venir encadenadas.
-fn accion_permitida(documento: &Document, accion: &Object) -> Option<Dictionary> {
-    let accion = resolver(documento, accion).as_dict().ok()?;
-    if !ACCIONES_PERMITIDAS.contains(&nombre(documento, accion, b"S")?) {
-        return None;
-    }
-    let mut accion = accion.clone();
-    quitar(&mut accion, &[b"Next", b"SD"]);
-    Some(accion)
 }
 
 /// Si es una forma o una trama: su contenido se lee como el de una hoja.
@@ -490,43 +389,18 @@ fn nuevo_arbol(documento: &mut Document, paginas: &[ObjectId]) -> Option<ObjectI
 }
 
 /// Con pila y sin recursión.
-fn barrer(documento: &mut Document, raiz: ObjectId, sobrantes: &HashSet<ObjectId>) {
+fn barrer(documento: &mut Document, raiz: ObjectId) {
     let mut vivos = BTreeMap::new();
     let mut pendientes = vec![raiz];
     while let Some(id) = pendientes.pop() {
-        if let Some(mut objeto) = documento.objects.remove(&id) {
-            sanear(&mut objeto, sobrantes, &mut pendientes);
+        if let Some(objeto) = documento.objects.remove(&id) {
+            recorrer([&objeto], |parte| {
+                pendientes.extend(parte.as_reference().ok())
+            });
             vivos.insert(id, objeto);
         }
     }
     documento.objects = vivos;
-}
-
-fn sanear(objeto: &mut Object, sobrantes: &HashSet<ObjectId>, pendientes: &mut Vec<ObjectId>) {
-    let mut partes = vec![objeto];
-    while let Some(parte) = partes.pop() {
-        match parte {
-            Object::Reference(id) if sobrantes.contains(id) => *parte = Object::Null,
-            Object::Reference(id) => pendientes.push(*id),
-            Object::Array(lista) => partes.extend(lista),
-            // Un contenido puede nombrar uno entre sus propiedades: el nombre debe seguir ahí.
-            Object::Dictionary(_) | Object::Stream(_)
-                if matches!(parte.type_name(), Ok(b"Metadata")) =>
-            {
-                *parte = Dictionary::new().into();
-            }
-            Object::Dictionary(diccionario) => {
-                quitar(diccionario, &DE_TODO_DICCIONARIO);
-                partes.extend(diccionario.iter_mut().map(|(_, valor)| valor));
-            }
-            Object::Stream(flujo) => {
-                quitar(&mut flujo.dict, &DE_TODO_DICCIONARIO);
-                quitar(&mut flujo.dict, &DE_TODO_FLUJO);
-                partes.extend(flujo.dict.iter_mut().map(|(_, valor)| valor));
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Las capas y su estado, copiados del catálogo viejo antes de soltarlo.
@@ -534,7 +408,7 @@ fn capas_de(documento: &Document) -> Option<Dictionary> {
     let propiedades = hijo(documento, documento.catalog().ok()?, b"OCProperties")?;
     let mut estado = Dictionary::new();
     if let Some(original) = hijo(documento, propiedades, b"D") {
-        for clave in [b"BaseState".as_slice(), b"OFF", b"ON"] {
+        for clave in [b"OFF".as_slice(), b"ON"] {
             if let Ok(valor) = original.get(clave) {
                 estado.set(clave, resolver(documento, valor).clone());
             }
@@ -586,28 +460,31 @@ fn limpiar_contenidos(documento: &mut Document, paginas: &[ObjectId], lecturas: 
     let mut sin_entender = false;
     let mut nuevos = HashMap::new();
     let mut finales = HashMap::new();
+    let mut abiertos = HashSet::new();
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        let limpio = completo(documento, flujo).and_then(|contenido| {
-            limpio(&contenido, |imagen| flujo_limpio(documento, imagen, false))
-        });
+        let leido = completo(documento, flujo);
+        let limpio = leido
+            .as_ref()
+            .and_then(|contenido| contenido_limpio(documento, contenido));
         let Some(Limpio { nuevo, dudas, fin }) = limpio else {
-            sin_entender = true;
+            if leido.is_some_and(|contenido| queda_abierto(&contenido).is_some()) {
+                abiertos.insert(id);
+            } else {
+                sin_entender = true;
+            }
             finales.insert(id, Fin::AMedias);
             continue;
         };
         sin_entender |= dudas;
         finales.insert(id, fin);
         if let Some(contenido) = nuevo {
-            let mut nuevo = Stream::new(flujo.dict.clone(), Vec::new());
-            nuevo.set_plain_content(contenido);
-            // Si no se deja comprimir queda como está, que también se lee.
-            let _ = nuevo.compress();
-            nuevos.insert(id, nuevo);
+            nuevos.insert(id, comprimido(flujo.dict.clone(), contenido));
         }
     }
+    sin_entender |= juntar_partidos(documento, paginas, abiertos);
     for contenidos in paginas
         .iter()
         .map(|&pagina| documento.get_page_contents(pagina))
@@ -621,9 +498,147 @@ fn limpiar_contenidos(documento: &mut Document, paginas: &[ObjectId], lecturas: 
         }
     }
     for (id, nuevo) in nuevos {
-        documento.objects.insert(id, nuevo.into());
+        // El de una hoja que se juntó ya no está.
+        if let Some(objeto) = documento.objects.get_mut(&id) {
+            *objeto = nuevo.into();
+        }
     }
     sin_entender
+}
+
+fn contenido_limpio(documento: &Document, contenido: &[u8]) -> Option<Limpio> {
+    limpio(contenido, |imagen| flujo_limpio(documento, imagen, false))
+}
+
+fn comprimido(de: Dictionary, contenido: Vec<u8>) -> Stream {
+    let mut nuevo = Stream::new(de, Vec::new());
+    nuevo.set_plain_content(contenido);
+    // Si no se deja comprimir queda como está, que también se lee.
+    let _ = nuevo.compress();
+    nuevo
+}
+
+/// Un diccionario partido entre dos contenidos de una hoja pasa entero al segundo. Dice si quedan dudas.
+fn juntar_partidos(
+    documento: &mut Document,
+    paginas: &[ObjectId],
+    mut abiertos: HashSet<ObjectId>,
+) -> bool {
+    if abiertos.is_empty() {
+        return false;
+    }
+    let mut dudas = false;
+    let mut hechos = Hechos::default();
+    let mut arreglados = HashSet::new();
+    for &pagina in paginas {
+        let contenidos = documento.get_page_contents(pagina);
+        if !contenidos.iter().any(|id| abiertos.contains(id)) {
+            continue;
+        }
+        let Some((juntos, con_dudas)) = pasar_lo_abierto(documento, &contenidos, &mut hechos)
+        else {
+            dudas = true;
+            continue;
+        };
+        dudas |= con_dudas;
+        let juntos: Vec<Object> = juntos.into_iter().map(Object::from).collect();
+        if let Ok(hoja) = documento.get_dictionary_mut(pagina) {
+            hoja.set("Contents", juntos);
+        }
+        arreglados.extend(contenidos);
+    }
+    abiertos.retain(|id| !arreglados.contains(id));
+    if let Ok(raiz) = documento
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+    {
+        barrer(documento, raiz);
+    }
+    dudas || !abiertos.is_empty()
+}
+
+/// Un diccionario de verdad es corto. Sin tope, uno que nadie cierra crecería con cada contenido.
+const MAYOR_ABIERTO: usize = 4096;
+
+struct Hecho {
+    nuevo: ObjectId,
+    /// Lo que le pasa al siguiente.
+    pasa: Vec<u8>,
+    dudas: bool,
+}
+
+/// Lo más que se escribe de contenidos que ya se escribieron una vez con otro principio.
+const MAYOR_REPETIDO: usize = 8 << 20;
+
+#[derive(Default)]
+struct Hechos {
+    /// Por cada contenido y lo que le llega del de antes; `None` si no se pudo.
+    de: HashMap<(ObjectId, Vec<u8>), Option<Hecho>>,
+    escritos: HashSet<ObjectId>,
+    repetido: usize,
+}
+
+/// `None` si el último también queda abierto o si alguno no se entiende.
+fn pasar_lo_abierto(
+    documento: &mut Document,
+    contenidos: &[ObjectId],
+    hechos: &mut Hechos,
+) -> Option<(Vec<ObjectId>, bool)> {
+    let mut juntos = Vec::with_capacity(contenidos.len());
+    let mut llega = Vec::new();
+    let mut dudas = false;
+    for &id in contenidos {
+        let caso = (id, llega);
+        if !hechos.de.contains_key(&caso) {
+            let hecho = con_lo_que_llega(documento, id, &caso.1, hechos);
+            hechos.de.insert(caso.clone(), hecho);
+        }
+        let hecho = hechos.de[&caso].as_ref()?;
+        juntos.push(hecho.nuevo);
+        llega = hecho.pasa.clone();
+        dudas |= hecho.dudas;
+    }
+    llega.is_empty().then_some((juntos, dudas))
+}
+
+fn con_lo_que_llega(
+    documento: &mut Document,
+    id: ObjectId,
+    llega: &[u8],
+    hechos: &mut Hechos,
+) -> Option<Hecho> {
+    (hechos.repetido <= MAYOR_REPETIDO).then_some(())?;
+    let flujo = documento.get_object(id).ok()?.as_stream().ok()?;
+    let suyo = completo(documento, flujo)?;
+    let mut entero = llega.to_vec();
+    if !entero.is_empty() {
+        entero.push(b'\n');
+    }
+    entero.extend_from_slice(&suyo);
+    let pasa = queda_abierto(&entero).map(|desde| entero.split_off(desde));
+    if pasa.is_none() && llega.is_empty() {
+        // No tiene nada partido: se limpia con los demás.
+        return Some(Hecho {
+            nuevo: id,
+            pasa: Vec::new(),
+            dudas: false,
+        });
+    }
+    let pasa = pasa.unwrap_or_default();
+    (pasa.len() <= MAYOR_ABIERTO).then_some(())?;
+    if !hechos.escritos.insert(id) {
+        hechos.repetido += entero.len();
+    }
+    let limpio = contenido_limpio(documento, &entero)?;
+    // Un texto o un comentario partido se juntaría de otro modo en cada visor.
+    (limpio.fin == Fin::Cerrado).then_some(())?;
+    let nuevo = comprimido(Dictionary::new(), limpio.nuevo.unwrap_or(entero));
+    Some(Hecho {
+        nuevo: documento.try_add_object(nuevo).ok()?,
+        pasa,
+        dudas: limpio.dudas,
+    })
 }
 
 /// Si alguno de los contenidos de una hoja sigue en el que va después: solo, cada uno se leería mal.
@@ -812,16 +827,16 @@ fn delata(documento: &Document, de: &Dictionary) -> bool {
         .is_ok_and(|arbol| resolver(documento, arbol).as_dict().is_ok());
     codigo
         || arbol_de_codigos
-        || de.has(b"Metadata")
-        || de.has(b"PieceInfo")
-        || nombre(documento, de, b"Type") == Some(b"Metadata")
-        || nombre(documento, de, b"Subtype") == Some(b"Widget")
-        || nombre(documento, de, b"S") == Some(b"JavaScript")
+        || NUNCA.iter().any(|clave| de.has(clave))
+        || NUNCA_ES
+            .iter()
+            .any(|&(clave, que)| nombre(documento, de, clave) == Some(que))
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::documento::{Armado, Eleccion, Fuente, armar};
     use crate::errores::NO_ES_IMAGEN;
     use crate::jp2::pruebas as jp2;
     use crate::lectura::contiene;
@@ -884,6 +899,37 @@ mod pruebas {
         let mut plano = Vec::new();
         documento.save_to(&mut plano).unwrap();
         plano
+    }
+
+    /// Lo que se copia de `paginas`, que cambian de número.
+    fn copiado(documento: &mut Document, paginas: &[ObjectId]) -> Armado {
+        let mut hojas: Vec<ObjectId> = documento.page_iter().collect();
+        hojas.extend(paginas);
+        let elegidas: Vec<Eleccion> = paginas
+            .iter()
+            .map(|pagina| Eleccion {
+                archivo: 0,
+                pagina: 1 + hojas.iter().position(|hoja| hoja == pagina).unwrap(),
+                giro: 0,
+            })
+            .collect();
+        let fuente = Fuente::de_documento(documento.clone(), hojas).unwrap();
+        armar(&mut [Some(fuente)], &elegidas, |_| false).unwrap()
+    }
+
+    /// Como lo hace quien exporta: primero se copia y después se limpia.
+    fn copiado_y_limpio(documento: &mut Document, pagina: &mut ObjectId) -> Vec<u8> {
+        let armado = copiado(documento, &[*pagina]);
+        *documento = armado.documento;
+        *pagina = armado.paginas[0];
+        limpiar(documento, &armado.paginas, &armado.antes).unwrap();
+        guardado(documento, &armado.paginas)
+    }
+
+    /// El árbol y el catálogo como salen, para que `revisar` solo se queje de lo que se agregue.
+    fn con_el_arbol_que_sale(documento: &mut Document, hoja: ObjectId) {
+        let catalogo = nuevo_arbol(documento, &[hoja]).unwrap();
+        documento.trailer = dictionary! { "Root" => catalogo };
     }
 
     fn limpio(documento: &mut Document, paginas: &[ObjectId]) -> Vec<u8> {
@@ -963,7 +1009,7 @@ mod pruebas {
             dictionary! { "Subtype" => "Text", "Contents" => texto("SECRETO-RESPUESTA") },
         );
         let nota = d.add_object(dictionary! { "Subtype" => "Text", "IRT" => respuesta });
-        let quedada = pagina(
+        let mut quedada = pagina(
             &mut d,
             b"BT (se queda) Tj ET",
             dictionary! {
@@ -986,7 +1032,7 @@ mod pruebas {
         };
         cerrar(&mut d, &[quedada, quitada], catalogo);
 
-        let bytes = limpio(&mut d, &[quedada]);
+        let bytes = copiado_y_limpio(&mut d, &mut quedada);
 
         assert!(!tiene(&bytes, "SECRETO"));
         assert!(tiene(&bytes, "se queda") && tiene(&bytes, "VISIBLE"));
@@ -1078,7 +1124,7 @@ mod pruebas {
         let mut d = Document::with_version("1.7");
         let ajena = forma(&mut d, None, b"(SECRETO-HEREDADO)");
         let suya = forma(&mut d, None, b"(HEREDADO-VISIBLE)");
-        let quedada = pagina(&mut d, b"/A Do", Dictionary::new());
+        let mut quedada = pagina(&mut d, b"/A Do", Dictionary::new());
         cerrar(&mut d, &[quedada], Dictionary::new());
         let raiz = d
             .get_dictionary(quedada)
@@ -1092,7 +1138,7 @@ mod pruebas {
             dictionary! { "XObject" => dictionary! { "A" => suya, "B" => ajena } },
         );
 
-        let bytes = limpio(&mut d, &[quedada]);
+        let bytes = copiado_y_limpio(&mut d, &mut quedada);
 
         assert!(tiene(&bytes, "HEREDADO-VISIBLE") && !tiene(&bytes, "SECRETO"));
         let hoja = d.get_dictionary(quedada).unwrap();
@@ -1171,7 +1217,7 @@ mod pruebas {
             d.add_object(dictionary! { "Subtype" => "Widget", "Parent" => grupo, "AS" => "Off" });
         let mut annots = acciones;
         annots.extend([liga, adjunto, oculta, widget, boton].map(Object::from));
-        let quedada = pagina(
+        let mut quedada = pagina(
             &mut d,
             b"/Fm Do",
             dictionary! {
@@ -1198,7 +1244,7 @@ mod pruebas {
         d.trailer
             .set("ID", vec![texto("SECRETO-ID"), texto("SECRETO-ID")]);
 
-        let bytes = limpio(&mut d, &[quedada]);
+        let bytes = copiado_y_limpio(&mut d, &mut quedada);
 
         assert!(
             !tiene(&bytes, "SECRETO"),
@@ -1244,7 +1290,7 @@ mod pruebas {
             formas,
             dictionary! { "XObject" => dictionary! { "Gira" => gira, "Ida" => ida }, "ExtGState" => dictionary! { "G" => estado }, "Font" => ida }.into(),
         );
-        let quedada = pagina(
+        let mut quedada = pagina(
             &mut d,
             b"/Gira Do /Ida Do",
             dictionary! { "Annots" => vec![widget.into(), nota.into(), ida.into()], "Resources" => formas },
@@ -1264,9 +1310,7 @@ mod pruebas {
             .unwrap()
             .set("Parent", quedada);
 
-        limpiar(&mut d, &[quedada], &Antes::default()).unwrap();
-
-        assert_eq!(una_revision(&mut d, 1), Ok(()));
+        copiado_y_limpio(&mut d, &mut quedada);
     }
 
     #[test]
@@ -1432,6 +1476,7 @@ mod pruebas {
             dictionary! { "Resources" => dictionary! { "XObject" => dictionary! { "I" => imagen } } },
         );
         cerrar(&mut d, &[hoja], Dictionary::new());
+        con_el_arbol_que_sale(&mut d, hoja);
         (d, hoja, imagen)
     }
 
@@ -1530,6 +1575,7 @@ mod pruebas {
         let mut d = Document::with_version("1.7");
         let hoja = pagina(&mut d, b"", Dictionary::new());
         cerrar(&mut d, &[hoja], Dictionary::new());
+        con_el_arbol_que_sale(&mut d, hoja);
         (d, hoja)
     }
 

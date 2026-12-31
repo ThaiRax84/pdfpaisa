@@ -19,6 +19,7 @@ mod palabras;
 mod recorte;
 mod sellos;
 mod sobras;
+mod tabla;
 mod tablas;
 mod valor;
 mod visores;

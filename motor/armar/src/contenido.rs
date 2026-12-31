@@ -1,24 +1,33 @@
 use crate::incrustadas::{Certeza, Imagen};
 use crate::lectura::par;
 use crate::limpieza::FlujoLimpio;
-use crate::palabras::{Fin, Trozos, comentarios, en_blanco, es_operador, es_regular};
+use crate::palabras::{Fin, Trozos, comentarios, en_blanco, es_operador, es_regular, sin_escapes};
+use crate::tabla::{Hechura, Papel, cabe_en_el_contenido, papeles_en_el_contenido};
 use crate::visores::{COLORES, ESTADOS, FORMAS, LETRAS, PROPIEDADES, SOMBRAS, TRAMAS};
 use lopdf::Stream;
 use std::ops::Range;
 
 /// La mayoría no trae nada y se sabe sin separar sus palabras.
 pub fn por_limpiar(contenido: &[u8]) -> bool {
-    if !contenido.contains(&b'%') && !puede_traer_imagenes(contenido) {
+    let abre = |a, b| (a == b'<') & (b == b'<');
+    let sin_diccionarios = par(contenido, 0, abre).is_none();
+    if sin_diccionarios && !contenido.contains(&b'%') && !puede_traer_imagenes(contenido) {
         return false;
     }
     let mut visto = 0;
+    let mut escrito = Escrito::default();
     let mut trozos = Trozos::de(contenido);
     let trae_algo = trozos.by_ref().any(|trozo| {
         let entre = &contenido[visto..trozo.start];
         visto = trozo.end;
-        entre.contains(&b'%') || matches!(&contenido[trozo], b"BI" | b"ID")
+        entre.contains(&b'%')
+            || matches!(&contenido[trozo.clone()], b"BI" | b"ID")
+            || escrito.ver(contenido, &trozo).is_some()
     });
-    trae_algo || contenido[visto..].contains(&b'%') || trozos.fin() != Fin::Cerrado
+    trae_algo
+        || escrito.desde().is_some()
+        || contenido[visto..].contains(&b'%')
+        || trozos.fin() != Fin::Cerrado
 }
 
 fn puede_traer_imagenes(contenido: &[u8]) -> bool {
@@ -81,6 +90,203 @@ pub struct Limpio {
     pub fin: Fin,
 }
 
+/// Los diccionarios abiertos de una marca o de la descripción de una imagen.
+#[derive(Default)]
+struct Escrito {
+    abiertos: Vec<Abierto>,
+}
+
+struct Abierto {
+    papel: Papel,
+    desde: usize,
+    clave: Option<Range<usize>>,
+    /// Las listas y los diccionarios sin cerrar en el valor que se está leyendo, y cuánto lleva cada uno.
+    dentro: Vec<(&'static [u8], usize)>,
+    hechura: Hechura,
+    /// Si el valor está mal escrito: cada visor sigue a su modo y puede tragarse lo que va después.
+    enredado: bool,
+    /// Las claves que se quedan. Son pocas: solo las de la tabla.
+    salen: Vec<(Vec<u8>, Range<usize>)>,
+}
+
+impl Abierto {
+    fn nuevo(papel: Papel, desde: usize) -> Self {
+        Self {
+            papel,
+            desde,
+            clave: None,
+            dentro: Vec::new(),
+            hechura: Hechura::default(),
+            enredado: false,
+            salen: Vec::new(),
+        }
+    }
+
+    fn cierra(&self, palabra: &[u8]) -> bool {
+        self.dentro.is_empty()
+            && palabra
+                == match self.papel {
+                    Papel::Imagen => &b"ID"[..],
+                    _ => b">>",
+                }
+    }
+
+    fn anotar(&mut self, palabra: &[u8]) {
+        let cierra = match palabra {
+            b">>" => Some(&b"<<"[..]),
+            b"]" => Some(&b"["[..]),
+            _ => None,
+        };
+        if let Some(abre) = cierra {
+            let abierto = self.dentro.pop();
+            self.enredado |= abierto
+                .is_none_or(|(suyo, lleva)| suyo != abre || (suyo == b"<<" && lleva % 2 == 1));
+            return;
+        }
+        if let Some((abre, lleva)) = self.dentro.last_mut() {
+            let va_una_clave = *abre == b"<<" && *lleva % 2 == 0;
+            self.enredado |= va_una_clave && !palabra.starts_with(b"/");
+            *lleva += 1;
+        }
+        let hechura = &mut self.hechura;
+        let es_numero = |byte| b"+-.0123456789".contains(byte);
+        match palabra {
+            b"<<" => {
+                hechura.diccionarios = true;
+                self.dentro.push((b"<<", 0));
+            }
+            b"[" => {
+                hechura.en_lista |= self.dentro.is_empty();
+                self.dentro.push((b"[", 0));
+            }
+            b"true" | b"false" => hechura.logicos = true,
+            // Un nulo vale en cualquier lugar.
+            b"null" => {}
+            [b'(', ..] => hechura.textos = true,
+            [b'<', cifras @ .., _] => {
+                hechura.textos = true;
+                let es_cifra = |byte: &u8| byte.is_ascii_hexdigit() || en_blanco(&[*byte]);
+                self.enredado |= !cifras.iter().all(es_cifra);
+            }
+            [b'/', ..] => hechura.nombres = true,
+            _ if palabra.iter().all(es_numero) => hechura.numeros = true,
+            _ => {
+                hechura.palabras = true;
+                self.enredado = true;
+            }
+        }
+    }
+}
+
+/// Una parte que no sale.
+struct Sobra {
+    donde: Range<usize>,
+    /// Si algún visor podría haberla leído.
+    dudas: bool,
+}
+
+impl Escrito {
+    fn ver(&mut self, contenido: &[u8], trozo: &Range<usize>) -> Option<Sobra> {
+        let palabra = &contenido[trozo.clone()];
+        let Some(abierto) = self.abiertos.last_mut() else {
+            let papel = match palabra {
+                b"<<" => Papel::Marca,
+                b"BI" => Papel::Imagen,
+                _ => return None,
+            };
+            self.abiertos.push(Abierto::nuevo(papel, trozo.start));
+            return None;
+        };
+        if abierto.cierra(palabra) {
+            let sin_valor = self.abiertos.pop().and_then(|abierto| abierto.clave);
+            // El que lo tenía de valor sigue en su clave.
+            let fuera = self.valor_visto(contenido, trozo.end);
+            // A la que no tiene valor, hayro le da lo que la cierra.
+            return match (fuera, sin_valor) {
+                (Some(fuera), Some(_)) => Some(Sobra {
+                    dudas: true,
+                    ..fuera
+                }),
+                (None, Some(donde)) => Some(Sobra { donde, dudas: true }),
+                (fuera, None) => fuera,
+            };
+        }
+        let Some(clave) = &abierto.clave else {
+            if palabra.starts_with(b"/") {
+                abierto.clave = Some(trozo.clone());
+                return None;
+            }
+            if matches!(palabra, b"<<" | b"[") {
+                // Sale entero, para que lo que lo cierra no cierre otra cosa.
+                abierto.clave = Some(trozo.clone());
+                abierto.anotar(palabra);
+                return None;
+            }
+            return Some(Sobra {
+                donde: trozo.clone(),
+                // Aquí iba una clave: cada visor sigue a su modo.
+                dudas: true,
+            });
+        };
+        let nombre = sin_escapes(&contenido[clave.start + 1..clave.end]);
+        let papeles = papeles_en_el_contenido(abierto.papel, &nombre).unwrap_or(&[]);
+        if palabra == b"<<" && papeles.contains(&Papel::Parametros) {
+            abierto.hechura.diccionarios = true;
+            let nuevo = Abierto::nuevo(Papel::Parametros, trozo.start);
+            self.abiertos.push(nuevo);
+            return None;
+        }
+        abierto.anotar(palabra);
+        self.valor_visto(contenido, trozo.end)
+    }
+
+    /// Si con lo que se vio acaba el valor de la clave abierta, lo que no sale de ella.
+    fn valor_visto(&mut self, contenido: &[u8], hasta: usize) -> Option<Sobra> {
+        let abierto = self.abiertos.last_mut()?;
+        if !abierto.dentro.is_empty() {
+            return None;
+        }
+        let clave = abierto.clave.take()?;
+        let nombre = sin_escapes(&contenido[clave.start + 1..clave.end]);
+        let hechura = std::mem::take(&mut abierto.hechura);
+        let enredado = std::mem::take(&mut abierto.enredado);
+        let cabe = cabe_en_el_contenido(abierto.papel, &nombre, hechura);
+        let donde = clave.start..hasta;
+        if enredado || cabe != Some(true) {
+            let sin_clave = contenido[clave.start] != b'/';
+            return Some(Sobra {
+                donde,
+                dudas: cabe.is_some() || sin_clave || enredado,
+            });
+        }
+        // De las repetidas vale la última.
+        let repetida = abierto.salen.iter_mut().find(|(suya, _)| **suya == *nombre);
+        if let Some((_, antes)) = repetida {
+            return Some(Sobra {
+                donde: std::mem::replace(antes, donde),
+                dudas: true,
+            });
+        }
+        abierto.salen.push((nombre.to_vec(), donde));
+        None
+    }
+
+    fn desde(&self) -> Option<usize> {
+        Some(self.abiertos.first()?.desde)
+    }
+}
+
+/// Dónde empieza el diccionario que se queda sin cerrar: en una hoja, sigue en el contenido que va después.
+/// `None` si no hay o si además algo no se entiende.
+pub fn queda_abierto(contenido: &[u8]) -> Option<usize> {
+    let mut escrito = Escrito::default();
+    let mut trozos = Trozos::de(contenido);
+    for trozo in trozos.by_ref() {
+        escrito.ver(contenido, &trozo);
+    }
+    escrito.desde().filter(|_| trozos.fin() == Fin::Cerrado)
+}
+
 /// Ningún visor muestra los comentarios. `None` si no se sabe qué es imagen y qué no.
 pub fn limpio(
     contenido: &[u8],
@@ -90,13 +296,23 @@ pub fn limpio(
     let mut dudas = false;
     let mut abierta = None;
     let mut visto = 0;
+    let mut escrito = Escrito::default();
     let mut trozos = Trozos::de(contenido);
     while let Some(trozo) = trozos.next() {
         quitar_comentarios(contenido, visto..trozo.start, &mut cambios);
         visto = trozo.end;
+        if let Some(sobra) = escrito.ver(contenido, &trozo) {
+            dudas |= sobra.dudas;
+            let hasta = |lugar| cambios.partition_point(|(donde, _)| donde.start < lugar);
+            let dentro = hasta(sobra.donde.start)..hasta(sobra.donde.end);
+            // Un espacio, para que lo de antes y lo de después no se junten.
+            cambios.splice(dentro, [(sobra.donde, b" ".to_vec())]);
+        }
         match &contenido[trozo.clone()] {
             b"BI" => {
-                abierta.is_none().then_some(())?;
+                // Dentro de otro diccionario no se sabe qué es imagen y qué no.
+                let sola = abierta.is_none() && escrito.desde() == Some(trozo.start);
+                sola.then_some(())?;
                 abierta = Some(trozo.start);
             }
             b"ID" => {
@@ -106,9 +322,22 @@ pub fn limpio(
                 (cierre.certeza != Certeza::Ninguna).then_some(())?;
                 let datos = &contenido[cierre.datos.clone()];
                 let imagen = trozos.imagen.take();
+                let desde = inicio + b"BI".len();
+                let suyos: Vec<Cambio> = cambios
+                    .iter()
+                    .filter(|(donde, _)| donde.start >= desde)
+                    .map(|(donde, nuevo)| (donde.start - desde..donde.end - desde, nuevo.clone()))
+                    .collect();
                 // Quien toma como dato el segundo byte de un salto verá distinta la que se escriba.
                 let con_otro_dato = cierre.datos.start - trozo.end > 1
                     && imagen.as_ref().is_some_and(Imagen::empieza_justo);
+                // Si se escribe de nuevo, que sea ya sin lo que no sale.
+                let imagen = match imagen {
+                    Some(_) if !suyos.is_empty() => {
+                        Imagen::leer(&con_cambios(&contenido[desde..trozo.start], &suyos))
+                    }
+                    imagen => imagen,
+                };
                 let limpia = imagen.and_then(|imagen| imagen.limpia(datos, &mut limpiar));
                 dudas |= cierre.certeza == Certeza::SegunSusDatos || limpia.is_none();
                 if let Some(Some(nueva)) = limpia {
@@ -126,7 +355,8 @@ pub fn limpio(
         }
     }
     let fin = trozos.fin();
-    (fin != Fin::AMedias).then_some(())?;
+    // Uno partido entre dos contenidos: no se sabe qué trae.
+    (fin != Fin::AMedias && escrito.desde().is_none()).then_some(())?;
     quitar_comentarios(contenido, visto..contenido.len(), &mut cambios);
     Some(Limpio {
         nuevo: (!cambios.is_empty()).then(|| con_cambios(contenido, &cambios)),
@@ -166,7 +396,10 @@ mod pruebas {
             (b"(a)%S(\nTj", Some(b"(a)\nTj")),
             (b"[(a)% S ]\n-9]TJ", Some(b"[(a)\n-9]TJ")),
             (b"/Im% S\nDo", Some(b"/Im\nDo")),
-            (b"/Span <</A 1% S >>\n>>BDC", Some(b"/Span <</A 1\n>>BDC")),
+            (
+                b"/Span <</MCID 1% S >>\n>>BDC",
+                Some(b"/Span <</MCID 1\n>>BDC"),
+            ),
             (
                 b"BI /W 1 % S\n/H 1 /BPC 8 /CS /G ID % EI % S\n Q",
                 Some(b"BI /W 1 \n/H 1 /BPC 8 /CS /G ID % EI \n Q"),
@@ -188,6 +421,225 @@ mod pruebas {
             assert_eq!(hecho.nuevo.as_deref(), esperado, "{escrito}");
             assert!(!hecho.dudas, "{escrito}");
         }
+    }
+
+    #[test]
+    fn de_lo_escrito_en_el_contenido_solo_queda_lo_que_esta_en_la_tabla() {
+        type Caso = (&'static [u8], Option<&'static [u8]>, bool);
+        let casos: [Caso; 43] = [
+            (b"/P <</MCID ] /T (S)>> BDC", Some(b"/P <<   >> BDC"), true),
+            (b"/P <</MCID [null >> >> BDC", Some(b"/P <<  >> BDC"), true),
+            (b"/P <</ActualText <zz>>> BDC", Some(b"/P << >> BDC"), true),
+            // Mal escrito: hayro se traga lo que sigue, y ya limpio se vería.
+            (b"/P <</T <Q>>> BDC", Some(b"/P << >> BDC"), true),
+            (b"/P <</T ]>> BDC", Some(b"/P << >> BDC"), true),
+            (b"/P <</T Q>> BDC", Some(b"/P << >> BDC"), true),
+            (b"/P <</T [Q]>> BDC", Some(b"/P << >> BDC"), true),
+            (b"/P <</T <</A>> >> BDC", Some(b"/P <<  >> BDC"), true),
+            (b"/P <</T <<1 2>> >> BDC", Some(b"/P <<  >> BDC"), true),
+            (
+                b"BI /DP <</K>> /W 1 ID x\nEI",
+                Some(b"BI /DP << >> /W 1 ID x\nEI"),
+                true,
+            ),
+            (
+                b"/P <</T [<</A [<53 4>] /B null>> true]>> BDC",
+                Some(b"/P << >> BDC"),
+                false,
+            ),
+            (
+                b"/P <</MCID 0 <</A <<>>>> /T (S)>> BDC",
+                Some(b"/P <</MCID 0    >> BDC".as_slice()),
+                true,
+            ),
+            (
+                b"/P <<[/A [(S)]] /MCID 0>> DP",
+                Some(b"/P <<  /MCID 0>> DP"),
+                true,
+            ),
+            (
+                b"/P <</ActualText (S) /MCID 1 /Actual#54ext (a)>> BDC",
+                Some(b"/P <<  /MCID 1 /Actual#54ext (a)>> BDC"),
+                true,
+            ),
+            (
+                b"/P <</MCID 1 /T (S) % S\n/MCID 2 /T (S) /MCID 3>> BDC",
+                Some(b"/P <<    \n    /MCID 3>> BDC"),
+                true,
+            ),
+            (
+                b"BI /DP <</K 1 /S /S>> /W 1 /DP <</K 0>> ID x\nEI",
+                Some(b"BI   /W 1 /DP <</K 0>> ID x\nEI"),
+                true,
+            ),
+            (
+                b"BI /W 1 /H 1 /BPC 8 /CS /G /F /Fl /DP << /T /S /Predictor 1 >> ID x\nEI",
+                Some(b"BI /W 1 /H 1 /BPC 8 /CS /G /F /Fl /DP <<   /Predictor 1 >> ID x\nEI"),
+                false,
+            ),
+            (
+                b"BI /F [/AHx /Fl] /DP [null << /T [<</S 1>>] /K -1 /BlackIs1 true >>] ID x\nEI",
+                Some(b"BI /F [/AHx /Fl] /DP [null <<   /K -1 /BlackIs1 true >>] ID x\nEI"),
+                false,
+            ),
+            (
+                b"BI /W 1 /DP << /K /S >> ID x\nEI",
+                Some(b"BI /W 1 /DP <<   >> ID x\nEI"),
+                true,
+            ),
+            (
+                b"BI /W 1 /D [/S] ID x\nEI",
+                Some(b"BI /W 1   ID x\nEI"),
+                true,
+            ),
+            (
+                b"BI /W 1 /IM (S) ID x\nEI",
+                Some(b"BI /W 1   ID x\nEI"),
+                true,
+            ),
+            (
+                b"BI /IM true /I false /CS /Cs1 /Intent /P ID x\nEI",
+                None,
+                false,
+            ),
+            (b"/P <</MCID 0>>BDC", None, false),
+            (b"/P <</MCID 0/ActualText(a)>>BDC", None, false),
+            (b"/P <</ActualText <61> /MCID 0>> DP", None, false),
+            (b"/P <<>>BDC", None, false),
+            (
+                b"/P <</T(S)/MCID 0>>BDC",
+                Some(b"/P << /MCID 0>>BDC"),
+                false,
+            ),
+            (
+                b"/P <</MCID 0 /T <53>>>BDC",
+                Some(b"/P <</MCID 0  >>BDC"),
+                false,
+            ),
+            (
+                b"/P <</MCI#44 0/#54 /S>>DP",
+                Some(b"/P <</MCI#44 0 >>DP"),
+                false,
+            ),
+            (
+                b"/P <</A[/S(S)[<</MCID(S)>>]]/MCID 0>>BDC",
+                Some(b"/P << /MCID 0>>BDC"),
+                false,
+            ),
+            (b"/P <</A% S\n/S% S\n>>BDC", Some(b"/P << \n>>BDC"), false),
+            (b"/P <</T>>BDC", Some(b"/P << >>BDC"), true),
+            // Con otra forma no sale, y algún visor la podía leer.
+            (b"/P <</MCID(S)>>BDC", Some(b"/P << >>BDC"), true),
+            (b"/P <</MCID<53>>>BDC", Some(b"/P << >>BDC"), true),
+            (b"/P <</MCID<</S 1>>>>BDC", Some(b"/P << >>BDC"), true),
+            (b"/P <</ActualText/S>>BDC", Some(b"/P << >>BDC"), true),
+            (b"/P <<(S)/MCID 0>>BDC", Some(b"/P << /MCID 0>>BDC"), true),
+            (b"q (<</T(S)>>) Tj <3C3C> Tj Q", None, false),
+            (
+                b"BI /T (S) /W 1 /H 1 /BPC 8 /CS /G ID x\nEI",
+                Some(b"BI   /W 1 /H 1 /BPC 8 /CS /G ID x\nEI"),
+                false,
+            ),
+            (
+                b"BI /W 1 /H 1 /BPC 8 /CS [/I /RGB 0 (abc)] /D [0 1] /L 1 ID x\nEI",
+                None,
+                false,
+            ),
+            (
+                b"BI /W 1 /H 1 /BPC 8 /CS /G /Decode [(S)] ID x\nEI",
+                Some(b"BI /W 1 /H 1 /BPC 8 /CS /G   ID x\nEI"),
+                true,
+            ),
+            (
+                b"BI /W 1 /H 1 /BPC 8 /CS /G /DP <</S(S)>> ID x\nEI",
+                Some(b"BI /W 1 /H 1 /BPC 8 /CS /G /DP << >> ID x\nEI"),
+                false,
+            ),
+            (b"q", None, false),
+        ];
+        for (contenido, esperado, dudas) in casos {
+            let escrito = String::from_utf8_lossy(contenido);
+            let hecho = limpio(contenido, |_| Some(None)).unwrap();
+            let nuevo = hecho.nuevo.as_deref().map(String::from_utf8_lossy);
+            assert_eq!(nuevo, esperado.map(String::from_utf8_lossy), "{escrito}");
+            assert_eq!(hecho.dudas, dudas, "{escrito}");
+            if esperado.is_some() {
+                assert!(por_limpiar(contenido), "{escrito}");
+            }
+        }
+        for enredado in [
+            &b"/P << BI ID x\nEI >> BDC"[..],
+            b"/P << /T BI ID x\nEI >> BDC",
+            b"/P << /T BI >> BDC /W 1 ID x\nEI",
+            b"/P << BI /W 1 >> ID x\nEI",
+            b"1 0 0 rg << BI /W 4 /H 1 /BPC 8 /CS /G ID abcd\nEI",
+            b"BI /W 1 /DP << ID x\nEI",
+            b"BI /W 1 /DP << /K ID x\nEI",
+            b"BI /W 1 /D [ ID x\nEI",
+            b"BI /W 1 /DP [<< ID x\nEI",
+        ] {
+            let escrito = String::from_utf8_lossy(enredado);
+            assert!(por_limpiar(enredado), "{escrito}");
+            assert!(limpio(enredado, |_| Some(None)).is_none(), "{escrito}");
+        }
+        for partido in [&b"/P <</MCID 0"[..], b"/P <</T (S)", b"/P <</A [(S)"] {
+            assert!(por_limpiar(partido));
+            assert!(limpio(partido, |_| Some(None)).is_none());
+        }
+    }
+
+    #[test]
+    fn nada_de_lo_enredado_detiene_la_limpieza() {
+        const PIEZAS: [&str; 24] = [
+            "<<",
+            ">>",
+            "[",
+            "]",
+            "/MCID 1",
+            "/MCID",
+            "/T",
+            "/ActualText (a)",
+            "(S)",
+            "<53>",
+            "null",
+            "true",
+            "1",
+            "/DP",
+            "/DP <</K 1>>",
+            "/W 1",
+            "BDC",
+            "BI",
+            "ID",
+            "ID x\nEI",
+            "EI",
+            "% S\n",
+            "q",
+            "Q",
+        ];
+        let mut azar = 7_u64;
+        let mut limpios = 0;
+        for _ in 0..60_000 {
+            let mut contenido = Vec::new();
+            for _ in 0..12 {
+                azar = azar * 48_271 % 2_147_483_647;
+                let cual = usize::try_from(azar).unwrap() % PIEZAS.len();
+                contenido.extend_from_slice(PIEZAS[cual].as_bytes());
+                contenido.push(b' ');
+            }
+            let escrito = String::from_utf8_lossy(&contenido);
+            let _ = queda_abierto(&contenido);
+            let hecho = limpio(&contenido, |_| Some(None));
+            let Some(nuevo) = hecho.and_then(|hecho| hecho.nuevo) else {
+                continue;
+            };
+            assert!(por_limpiar(&contenido), "{escrito}");
+            // Ya limpio, no queda nada que quitar.
+            let otra = limpio(&nuevo, |_| Some(None)).and_then(|otra| otra.nuevo);
+            let otra = otra.as_deref().map(String::from_utf8_lossy);
+            assert_eq!(otra, None, "{escrito}\n{}", String::from_utf8_lossy(&nuevo));
+            limpios += 1;
+        }
+        assert!(limpios > 1_000, "{limpios}");
     }
 
     #[test]

@@ -47,6 +47,13 @@ fn exportar(pdf: &[u8], hojas: Hojas) -> Result<Document, i32> {
     siguiente()
 }
 
+/// Lo que sale de la primera hoja, todo lo que dice y si hay dudas.
+pub fn exportada(pdf: &[u8]) -> (Document, String, i32) {
+    let salida = exportar(pdf, &[(0, 1, 0)]).unwrap();
+    let dicho = todo(&salida);
+    (salida, dicho, crate::dudas())
+}
+
 /// Todo lo que dice un documento, también dentro de sus flujos.
 fn todo(documento: &Document) -> String {
     let objetos = documento.objects.values().map(|objeto| {
@@ -548,6 +555,234 @@ fn una_nota_sin_su_dibujo_da_dudas_si_algun_visor_la_pinta() {
 }
 
 #[test]
+fn si_una_hoja_no_se_puede_juntar_las_demas_salen_limpias() {
+    for al_reves in [false, true] {
+        let mut d = Document::with_version("1.7");
+        let mut hoja = |partes: [&str; 2]| {
+            let contenidos = partes.map(|parte| flujo(&mut d, Dictionary::new(), parte).into());
+            dictionary! { "Contents" => contenidos.to_vec() }
+        };
+        let buena = hoja(["/P <</MCID 0 /Autor (SECRETO)", ">> BDC 0 0 9 9 re f EMC"]);
+        let mala = hoja(["/P <</MCID 0", ">> BDC (abierto"]);
+        let hojas = if al_reves {
+            vec![mala, buena]
+        } else {
+            vec![buena, mala]
+        };
+        let salida = exportar(&pdf(d, hojas, Dictionary::new()), &[(0, 1, 0), (0, 2, 0)]).unwrap();
+        let hecho = todo(&salida);
+        assert!(!hecho.contains("SECRETO"), "{hecho}");
+        assert!(
+            hecho.contains("9 9 re f") && hecho.contains("(abierto"),
+            "{hecho}"
+        );
+        assert_eq!(crate::dudas(), 1);
+    }
+}
+
+#[test]
+fn un_diccionario_abierto_en_miles_de_contenidos_no_crece_sin_tope() {
+    for (partes, espacios) in [(4_000, 100), (300, 1_000_000)] {
+        let mut d = Document::with_version("1.7");
+        let abre = flujo(&mut d, Dictionary::new(), "/P <</T (a)");
+        let nada = flujo(&mut d, Dictionary::new(), &" ".repeat(espacios));
+        let cierra = flujo(&mut d, Dictionary::new(), ">> BDC EMC 0 0 9 9 re f");
+        let mut contenidos: Vec<Object> = vec![nada.into(); partes];
+        contenidos.insert(0, abre.into());
+        contenidos.push(cierra.into());
+        let hojas = (0..9).map(|_| dictionary! { "Contents" => contenidos.clone() });
+        let pdf = pdf(d, hojas.collect(), Dictionary::new());
+        let inicio = std::time::Instant::now();
+        let salida = exportar(&pdf, &[(0, 1, 0), (0, 2, 0), (0, 9, 0)]).unwrap();
+        assert!(inicio.elapsed().as_secs() < 20, "{:?}", inicio.elapsed());
+        assert!(todo(&salida).contains("9 9 re f"));
+        assert_eq!(crate::dudas(), 1);
+    }
+}
+
+#[test]
+fn un_contenido_que_sigue_a_muchos_distintos_no_se_repite_sin_tope() {
+    for (veces, espera) in [(300, 1), (3, 0)] {
+        let mut d = Document::with_version("1.7");
+        let grande = ">> BDC EMC ".to_owned() + &"0 0 9 9 re f\n".repeat(9_000);
+        let grande = flujo(&mut d, Dictionary::new(), &grande);
+        let mut contenidos = Vec::new();
+        for numero in 0..veces {
+            let abre = flujo(&mut d, Dictionary::new(), &format!("/P <</MCID {numero}"));
+            contenidos.extend([abre.into(), grande.into()]);
+        }
+        let hoja = dictionary! { "Contents" => contenidos };
+        let salida = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+        let flujos = salida
+            .objects
+            .values()
+            .filter_map(|uno| uno.as_stream().ok());
+        let largo: usize = flujos
+            .filter_map(|uno| Some(lectura::completo(&salida, uno)?.len()))
+            .sum();
+        assert!(largo < 10 << 20, "{largo}");
+        assert_eq!(crate::dudas(), espera);
+    }
+}
+
+#[test]
+fn un_contenido_grande_que_comparten_las_hojas_se_junta_una_vez() {
+    let mut d = Document::with_version("1.7");
+    let grande = "0 0 9 9 re f\n".repeat(9_000) + "/P <</MCID 0 /T (SECRETO)";
+    let grande = flujo(&mut d, Dictionary::new(), &grande);
+    let hojas: Vec<Dictionary> = (0..50)
+        .map(|numero| {
+            let cierre = format!(">> BDC ({numero}) Tj EMC");
+            let cierre = flujo(&mut d, Dictionary::new(), &cierre);
+            dictionary! { "Contents" => vec![grande.into(), cierre.into()] }
+        })
+        .collect();
+    let pedidas: Vec<_> = (1..=50).map(|numero| (0, numero, 0)).collect();
+    let salida = exportar(&pdf(d, hojas, Dictionary::new()), &pedidas).unwrap();
+    let grandes = salida
+        .objects
+        .values()
+        .filter_map(|uno| uno.as_stream().ok());
+    let grandes =
+        grandes.filter(|uno| lectura::completo(&salida, uno).is_some_and(|de| de.len() > 99_999));
+    assert_eq!(grandes.count(), 1);
+    assert!(!todo(&salida).contains("SECRETO"));
+    assert_eq!(crate::dudas(), 0);
+}
+
+#[test]
+fn una_imagen_incrustada_que_se_escribe_de_nuevo_no_lleva_lo_que_no_sale() {
+    // Lleva algo después de su final, y por eso se escribe otra vez.
+    let mut contenido =
+        b"BI /W 1 /H 1 /BPC 8 /CS /G /F /RL /T (SECRETO) /DP <</K 0 /S /SECRETO>> ID ".to_vec();
+    contenido.extend_from_slice(b"\x00a\x80SECRETO\nEI Q");
+    let mut d = Document::with_version("1.7");
+    let contenido = d.add_object(Stream::new(Dictionary::new(), contenido));
+    let hoja = dictionary! { "Contents" => contenido };
+    let salida = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+    let hecho = todo(&salida);
+    assert!(
+        hecho.contains("BI") && !hecho.contains("SECRETO"),
+        "{hecho}"
+    );
+}
+
+#[test]
+fn las_capas_nacen_apagadas_aunque_se_diga_en_otro_objeto() {
+    for base in ["/OFF", "7 0 R"] {
+        let catalogo = format!(
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /BaseState {base} /ON [6 0 R] >> >> >>\nendobj\n"
+        );
+        let hoja = HOJA[2].replace(
+            "/Annots [5 0 R]",
+            "/Resources << /Properties << /A 5 0 R /B 6 0 R >> >>",
+        );
+        let usa = "/OC /A BDC EMC /OC /B BDC EMC";
+        let usa = format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{usa}\nendstream\nendobj\n",
+            usa.len()
+        );
+        let capa =
+            |numero, nombre| format!("{numero} 0 obj\n<< /Type /OCG /Name ({nombre}) >>\nendobj\n");
+        let pdf = escribir(&[
+            &catalogo,
+            HOJA[1],
+            &hoja,
+            &usa,
+            &capa(5, "a"),
+            &capa(6, "b"),
+            "7 0 obj\n/OFF\nendobj\n",
+        ]);
+        let salida = exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap();
+        let capas = salida
+            .get_dict_in_dict(salida.catalog().unwrap(), b"OCProperties")
+            .unwrap();
+        let vista = salida.get_dict_in_dict(capas, b"D").unwrap();
+        let apagadas = vista.get(b"OFF").unwrap().as_array().unwrap();
+        assert_eq!(apagadas.len(), 1, "{base}");
+        let apagada = salida
+            .get_dictionary(apagadas[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(
+            apagada.get(b"Name").unwrap().as_str().unwrap(),
+            b"a",
+            "{base}"
+        );
+    }
+}
+
+#[test]
+fn un_contenido_de_hoja_con_sus_propios_recursos_da_dudas() {
+    for (suyos, espera) in [
+        ("", 0),
+        ("/Resources << >>", 0),
+        ("/Resources null", 0),
+        ("/Resources << /Font << /F << >> >> >>", 1),
+        ("/Resources 5 0 R", 1),
+    ] {
+        let contenido = format!("4 0 obj\n<< {suyos} /Length 1 >>\nstream\nq\nendstream\nendobj\n");
+        let aparte = "5 0 obj\n<< /Font << /F << >> >> >>\nendobj\n";
+        let pdf = escribir(&[HOJA[0], HOJA[1], HOJA[2], &contenido, aparte]);
+        exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap();
+        assert_eq!(crate::dudas(), espera, "{suyos}");
+    }
+}
+
+#[test]
+fn una_marca_partida_entre_dos_contenidos_se_limpia_y_no_da_dudas() {
+    let hacer = |partes: [&str; 3]| {
+        let mut d = Document::with_version("1.7");
+        let contenidos = partes.map(|parte| flujo(&mut d, Dictionary::new(), parte).into());
+        let hoja = dictionary! { "Contents" => contenidos.to_vec() };
+        let otra = dictionary! { "Contents" => contenidos.to_vec() };
+        let pdf = pdf(d, vec![hoja, otra], Dictionary::new());
+        let salida = exportar(&pdf, &[(0, 1, 0), (0, 2, 0)]).unwrap();
+        (todo(&salida), crate::dudas())
+    };
+    for (partes, espera) in [
+        (
+            ["q /P <<", "/T (SECRETO) /MCID 7 >> BDC (uno) Tj", "EMC Q"],
+            0,
+        ),
+        (
+            ["q /P <</MCID 7", "/T (SECRETO)", ">> BDC (uno) Tj EMC Q"],
+            0,
+        ),
+        (
+            [
+                "q /P <</MCID 7 /T",
+                "(SECRETO)>> BDC (uno) Tj",
+                "% SECRETO\nEMC Q",
+            ],
+            0,
+        ),
+        (["q /P <</MCID", "7>> BDC (uno) Tj", "EMC Q"], 0),
+    ] {
+        let (hecho, dudas) = hacer(partes);
+        assert!(!hecho.contains("SECRETO"), "{partes:?}\n{hecho}");
+        assert!(
+            hecho.contains("(uno) Tj") && hecho.contains("/MCID"),
+            "{partes:?}\n{hecho}"
+        );
+        assert_eq!(dudas, espera, "{partes:?}\n{hecho}");
+        // Las dos hojas comparten el que se juntó.
+        assert_eq!(hecho.matches("(uno) Tj").count(), 1, "{partes:?}\n{hecho}");
+    }
+    // Lo que no se cierra nunca, o con un texto también partido, se queda como estaba.
+    for partes in [
+        ["q /P <</MCID 7", "/T (a)", "(uno) Tj"],
+        ["q /P <</MCID 7", ">> BDC (u", "no) Tj EMC Q"],
+        [
+            "q /P <</MCID 7",
+            ">> BDC (uno) Tj % nota",
+            "(dos) Tj\nEMC Q",
+        ],
+    ] {
+        assert_eq!(hacer(partes).1, 1, "{partes:?}");
+    }
+}
+
+#[test]
 fn una_nota_con_un_dibujo_que_hayro_no_encuentra_da_dudas() {
     let forma = |resto: &str| {
         format!("6 0 obj\n<< /Subtype /Form {resto} /Length 1 >>\nstream\nf\nendstream\nendobj\n")
@@ -572,9 +807,15 @@ fn una_nota_con_un_dibujo_que_hayro_no_encuentra_da_dudas() {
             1,
         ),
         (
-            "/AS /On /AP << /N << /On 5 0 R /Off 13 0 R >> >>",
+            "/AS /On /AP << /N << /On null /Off 13 0 R >> >>",
             &forma(""),
             0,
+        ),
+        // Un estado que no es un dibujo no sale.
+        (
+            "/AS /On /AP << /N << /On 5 0 R /Off 13 0 R >> >>",
+            &forma(""),
+            1,
         ),
         ("/AP << /N 6 0 R >>", &forma("/BBox [0 0 9 /A]"), 1),
     ];
@@ -1395,12 +1636,12 @@ const MASCARA: (&str, &str) = ("ExtGState", "/Q << /SMask << /G 18 0 R >> >>");
 #[rustfmt::skip]
 const COSAS: [Cosa; 24] = [
     cosa(COLOR.0, "/R1 cs", COLOR.1),
-    cosa("ExtGState", "/R1 gs", "<< /MARCA 1 >>"),
+    cosa("ExtGState", "/R1 gs", "<< /RI /MARCA >>"),
     cosa(LETRA.0, "/R1 9 Tf", LETRA.1),
-    cosa("Pattern", "/Pattern cs /R1 scn", "<< /PatternType 2 /MARCA 1 >>"),
+    cosa("Pattern", "/Pattern cs /R1 scn", "<< /PatternType 2 /Type /MARCA >>"),
     cosa(CAPA.0, "/OC /R1 BDC EMC", CAPA.1),
-    cosa("Shading", "/R1 sh", "<< /ShadingType 2 /MARCA 1 >>"),
-    cosa("XObject", "/R1 Do", "<< /Subtype /Image /MARCA 1 /Length 1 >>\nstream\nF\nendstream"),
+    cosa("Shading", "/R1 sh", "<< /ShadingType 2 /ColorSpace [/Separation /MARCA /DeviceGray 5 0 R] >>"),
+    cosa("XObject", "/R1 Do", "<< /Subtype /Image /Intent /MARCA /Length 1 >>\nstream\nF\nendstream"),
     citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Form /Group << /S /Transparency /CS /R1 >>", "F"),
     citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Form /Group << /S /Transparency /CS [/Pattern /R1] >>", "F"),
     citada(COLOR, "/Q gs", MASCARA, "/Subtype /Form /Group << /S /Transparency /CS /R1 >>", "F"),

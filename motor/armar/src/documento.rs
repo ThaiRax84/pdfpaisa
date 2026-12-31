@@ -2,10 +2,12 @@ use crate::campos;
 use crate::carga::cargar;
 use crate::errores::{DEMASIADO_GRANDE, Resultado, SIN_ESA_PAGINA, SIN_PAGINAS};
 use crate::herencia::heredar;
-use crate::lectura::{diccionario, nombre};
+use crate::lectura::{completo, diccionario, nombre, resolver};
 use crate::limpieza::Antes;
-use crate::visores::{CATEGORIAS, Habia, Nombrados, nombrados};
+use crate::tabla::{Escogido, NUNCA_ES, Papel, Tabla};
+use crate::visores::{Habia, Nombrados, nombrados};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::rc::Rc;
@@ -13,7 +15,6 @@ use std::rc::Rc;
 // El mismo tope de profundidad con el que lopdf recorre el árbol de páginas.
 const NIVELES_DEL_ARBOL: usize = 256;
 const ESCAPES_DE_UNA_CADENA: usize = 32;
-const DE_PROCSET: [&[u8]; 5] = [b"PDF", b"Text", b"ImageB", b"ImageC", b"ImageI"];
 
 type Destinos = HashMap<Vec<u8>, Object>;
 
@@ -314,18 +315,24 @@ pub fn armar(
     })
 }
 
-/// Cada flujo que lista `copiar` se copió una sola vez: su contenido puede cambiar de dueño.
+/// El contenido de cada flujo que lista `copiar` cambia de dueño con la última de sus copias.
 fn llevar_contenidos(
     fuente: &mut Fuente,
     destino: &mut Document,
     flujos: Vec<(ObjectId, ObjectId)>,
     sigue: bool,
 ) {
+    let mut faltan: HashMap<ObjectId, usize> = HashMap::new();
+    for (origen, _) in &flujos {
+        *faltan.entry(*origen).or_default() += 1;
+    }
     for (origen, nuevo) in flujos {
+        let faltan = faltan.entry(origen).or_default();
+        *faltan -= 1;
         if let Some(Object::Stream(suyo)) = fuente.documento.objects.get_mut(&origen)
             && let Some(Object::Stream(copia)) = destino.objects.get_mut(&nuevo)
         {
-            copia.set_content(if sigue {
+            copia.set_content(if sigue || *faltan > 0 {
                 suyo.content.clone()
             } else {
                 std::mem::take(&mut suyo.content)
@@ -381,18 +388,11 @@ struct Hoja {
     giro: i64,
 }
 
-/// El mismo objeto puede ser hoja o nota de unos y recursos de otros, y en cada papel se copia distinto.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Papel {
-    Cualquiera,
-    Recursos,
-    Categoria,
-}
-
 // Lo que se lleva de un archivo: cada objeto suyo se copia una sola vez en cada papel.
 struct Copia<'a> {
     fuente: &'a Fuente,
     origen: &'a Document,
+    tabla: Tabla<'a>,
     destino: &'a mut Document,
     nuevos: HashMap<(ObjectId, Papel), ObjectId>,
     // Anotaciones de la página repetida que se está copiando: mandan sobre `nuevos`.
@@ -406,6 +406,10 @@ struct Copia<'a> {
     salen: HashSet<ObjectId>,
     fuera: ObjectId,
     ausente: ObjectId,
+    // Si a lo que se está copiando se le quitó algo que otro visor podría entender.
+    con_algo_ajeno: bool,
+    // Los recursos escritos dentro de otro objeto a los que se les quitó algo así.
+    recursos_dudosos: Vec<ObjectId>,
 }
 
 impl<'a> Copia<'a> {
@@ -418,13 +422,14 @@ impl<'a> Copia<'a> {
         let mut nuevos = HashMap::new();
         for hoja in hojas {
             nuevos
-                .entry((hoja.origen, Papel::Cualquiera))
+                .entry((hoja.origen, Papel::Hoja))
                 .or_insert(hoja.nueva);
         }
         let elegidas: Vec<ObjectId> = nuevos.keys().map(|&(id, _)| id).collect();
         Self {
             fuente,
             origen: &fuente.documento,
+            tabla: Tabla::de(&fuente.documento),
             destino,
             nuevos,
             propios: HashMap::new(),
@@ -436,13 +441,15 @@ impl<'a> Copia<'a> {
                 .collect(),
             fuera,
             ausente,
+            con_algo_ajeno: false,
+            recursos_dudosos: Vec::new(),
         }
     }
 
     // Antes de copiar, `nuevos` tiene solo las hojas elegidas.
     fn faltan_hojas(&self) -> bool {
         let mut paginas = self.fuente.paginas.iter();
-        paginas.any(|&pagina| !self.nuevos.contains_key(&(pagina, Papel::Cualquiera)))
+        paginas.any(|&pagina| !self.nuevos.contains_key(&(pagina, Papel::Hoja)))
     }
 
     /// Devuelve los flujos que dejó sin contenido, con su número de antes y el nuevo.
@@ -458,7 +465,7 @@ impl<'a> Copia<'a> {
         let suyas = hojas.iter().filter(|hoja| es_dudoso(hoja.origen));
         dudosos.extend(suyas.map(|hoja| hoja.nueva));
         for hoja in hojas {
-            self.copiar_pagina(hoja, raiz);
+            self.copiar_pagina(hoja, raiz, dudosos);
         }
         self.copiar_capas(capas);
         let mut flujos = Vec::new();
@@ -466,31 +473,45 @@ impl<'a> Copia<'a> {
             let Some(objeto) = self.origen.objects.get(&origen) else {
                 continue;
             };
-            dudosos.extend(self.fuente.dudosos.contains(&origen).then_some(nuevo));
-            let copia = match (papel, objeto) {
-                (Papel::Recursos, objeto) => self.recursos(objeto),
-                (Papel::Categoria, objeto) => self.categoria(objeto),
-                (Papel::Cualquiera, Object::Stream(flujo)) => {
-                    flujos.push((origen, nuevo));
-                    self.anotar_recursos(&flujo.dict, nuevo);
-                    self.flujo(flujo, Vec::new())
+            dudosos.extend(es_dudoso(origen).then_some(nuevo));
+            let copia = match objeto {
+                Object::Stream(flujo) if !solo_sus_claves(papel) => {
+                    if !self.tabla.no_usa_su_cuerpo(papel, &flujo.dict) {
+                        flujos.push((origen, nuevo));
+                    }
+                    if matches!(papel, Papel::Forma | Papel::Trama) {
+                        self.anotar_recursos(&flujo.dict, nuevo);
+                    }
+                    // Los que trae el contenido de una hoja solo los usa Firefox.
+                    let suyos = flujo.dict.get(b"Resources").ok();
+                    let suyos = suyos.map(|suyos| resolver(self.origen, suyos));
+                    self.con_algo_ajeno |= papel == Papel::Contenido
+                        && suyos.and_then(diccionario).is_some_and(|de| !de.is_empty());
+                    self.flujo(papel, flujo, Vec::new())
                 }
-                (Papel::Cualquiera, objeto) => {
+                objeto => {
                     if let Object::Dictionary(letra) = objeto
+                        && papel == Papel::Letra
                         && self.es_type3(letra)
                     {
                         self.anotar_recursos(letra, nuevo);
                     }
-                    self.copia_de(objeto)
+                    self.copia_de(papel, objeto)
                 }
             };
-            self.destino.objects.insert(nuevo, copia);
+            self.poner(nuevo, copia, dudosos);
         }
         habia.extend(self.habia);
+        dudosos.extend(self.recursos_dudosos);
         flujos
     }
 
-    fn copiar_pagina(&mut self, hoja: &Hoja, raiz: ObjectId) {
+    fn poner(&mut self, nuevo: ObjectId, copia: Object, dudosos: &mut HashSet<ObjectId>) {
+        dudosos.extend(std::mem::take(&mut self.con_algo_ajeno).then_some(nuevo));
+        self.destino.objects.insert(nuevo, copia);
+    }
+
+    fn copiar_pagina(&mut self, hoja: &Hoja, raiz: ObjectId, dudosos: &mut HashSet<ObjectId>) {
         let mut pagina = self
             .origen
             .get_dictionary(hoja.origen)
@@ -499,21 +520,28 @@ impl<'a> Copia<'a> {
         self.anotar_los_de_la_hoja(&pagina, hoja.nueva);
         pagina.remove(b"Parent");
         let rotacion = grados(self.origen, pagina.remove(b"Rotate"));
-        let primera = self.nuevos.get(&(hoja.origen, Papel::Cualquiera));
+        let primera = self.nuevos.get(&(hoja.origen, Papel::Hoja));
         let repetida = primera != Some(&hoja.nueva);
         let anotaciones = repetida.then(|| pagina.remove(b"Annots")).flatten();
-        let mut pagina = self.diccionario(&pagina);
+        let anotaciones =
+            anotaciones.map(|lista| self.anotaciones_propias(&lista, hoja.nueva, dudosos));
+        let mut pagina = self.diccionario(Papel::Hoja, &pagina);
         if let Some(lista) = anotaciones {
-            pagina.set("Annots", self.anotaciones_propias(&lista, hoja.nueva));
+            pagina.set("Annots", lista);
         }
         pagina.set("Type", "Page");
         pagina.set("Parent", raiz);
         pagina.set("Rotate", (rotacion + hoja.giro) % 360);
-        self.destino.objects.insert(hoja.nueva, pagina.into());
+        self.poner(hoja.nueva, pagina.into(), dudosos);
     }
 
     // Una página repetida lleva anotaciones suyas: se puede tocar las de una sin tocar la otra.
-    fn anotaciones_propias(&mut self, lista: &Object, pagina: ObjectId) -> Object {
+    fn anotaciones_propias(
+        &mut self,
+        lista: &Object,
+        pagina: ObjectId,
+        dudosos: &mut HashSet<ObjectId>,
+    ) -> Object {
         let elementos = match self.origen.dereference(lista) {
             Ok((_, Object::Array(elementos))) => elementos.as_slice(),
             _ => &[],
@@ -530,13 +558,19 @@ impl<'a> Copia<'a> {
         // El orden de un `HashMap` cambia con la memoria, y con él los números de los objetos.
         propios.sort_unstable();
         for (origen, nuevo) in propios {
-            if let Some(anotacion) = self.origen.objects.get(&origen) {
-                let mut anotacion = self.copia_de(anotacion);
+            let papel = self.tabla.escoger(&[Papel::Anotacion], &origen.into());
+            if let (Escogido::Papel(papel), Some(anotacion)) =
+                (papel, self.origen.objects.get(&origen))
+            {
+                let mut anotacion = self.copia_de(papel, anotacion);
                 cambiar_de_pagina(&mut anotacion, pagina);
-                self.destino.objects.insert(nuevo, anotacion);
+                self.poner(nuevo, anotacion, dudosos);
             }
         }
-        let mut copias: Vec<Object> = elementos.iter().map(|x| self.traducir(x)).collect();
+        let mut copias: Vec<Object> = elementos
+            .iter()
+            .filter_map(|x| self.parte(&[Papel::Anotacion], x))
+            .collect();
         for copia in &mut copias {
             cambiar_de_pagina(copia, pagina);
         }
@@ -558,13 +592,15 @@ impl<'a> Copia<'a> {
         let propio = self
             .propios
             .get(&origen)
-            .filter(|_| papel == Papel::Cualquiera);
+            .filter(|_| matches!(papel, Papel::Nota | Papel::Campo));
         if let Some(&nuevo) = propio.or_else(|| self.nuevos.get(&(origen, papel))) {
             return nuevo;
         }
         let existe = self.origen.objects.contains_key(&origen);
         // De unos recursos no sale nada más que sus categorías: pueden ser los de cualquiera.
-        let nuevo = if existe && (papel == Papel::Recursos || self.se_copia(origen)) {
+        let se_copia = papel == Papel::Recursos || self.se_copia(origen);
+        // Las hojas que salen ya están en `nuevos`.
+        let nuevo = if existe && papel != Papel::Hoja && se_copia {
             let nuevo = self.destino.new_object_id();
             self.pendientes.push((origen, papel, nuevo));
             nuevo
@@ -575,57 +611,6 @@ impl<'a> Copia<'a> {
         };
         self.nuevos.insert((origen, papel), nuevo);
         nuevo
-    }
-
-    fn copia_de(&mut self, objeto: &Object) -> Object {
-        match objeto {
-            // Las demás casillas pueden estar en páginas que no salen: solo usa `Kids` lo que alcanza una página.
-            Object::Dictionary(diccionario) => {
-                let mut diccionario = diccionario.clone();
-                diccionario.remove(b"Kids");
-                self.diccionario(&diccionario).into()
-            }
-            otro => self.traducir(otro),
-        }
-    }
-
-    fn recursos(&mut self, valor: &Object) -> Object {
-        if let Object::Reference(id) = valor {
-            return self.referencia(*id, Papel::Recursos).into();
-        }
-        let Some(de) = diccionario(valor) else {
-            return Object::Null;
-        };
-        let mut suyos = Dictionary::new();
-        for clave in CATEGORIAS {
-            if let Ok(valor) = de.get(clave) {
-                suyos.set(clave, self.categoria(valor));
-            }
-        }
-        let conjuntos = de
-            .get(b"ProcSet")
-            .and_then(|valor| self.origen.dereference(valor)?.1.as_array());
-        if let Ok(conjuntos) = conjuntos {
-            let es_uno = |uno: &&Object| uno.as_name().is_ok_and(|uno| DE_PROCSET.contains(&uno));
-            let conjuntos: Vec<Object> = conjuntos.iter().filter(es_uno).cloned().collect();
-            suyos.set("ProcSet", conjuntos);
-        }
-        suyos.into()
-    }
-
-    /// Sus claves son los nombres que usa el contenido: ninguna quiere decir otra cosa.
-    fn categoria(&mut self, valor: &Object) -> Object {
-        if let Object::Reference(id) = valor {
-            return self.referencia(*id, Papel::Categoria).into();
-        }
-        let Some(de) = diccionario(valor) else {
-            return Object::Null;
-        };
-        let suyos: Dictionary = de
-            .iter()
-            .map(|(nombre, uno)| (nombre.clone(), self.traducir(uno)))
-            .collect();
-        suyos.into()
     }
 
     fn anotar_recursos(&mut self, dueno: &Dictionary, nuevo: ObjectId) {
@@ -659,7 +644,7 @@ impl<'a> Copia<'a> {
         let aparte = recursos.as_reference().ok();
         let cual = aparte.map(|id| (id, Papel::Recursos));
         let leer = || Rc::new(nombrados(self.origen, dueno));
-        Some(match cual.or(id.map(|id| (id, Papel::Cualquiera))) {
+        Some(match cual.or(id.map(|id| (id, Papel::Arbol))) {
             Some(cual) => self.leidos.entry(cual).or_insert_with(leer).clone(),
             None => leer(),
         })
@@ -669,44 +654,127 @@ impl<'a> Copia<'a> {
         nombre(self.origen, letra, b"Subtype") == Some(b"Type3")
     }
 
-    // El lector ya limita la profundidad de lo escrito; las referencias esperan en `pendientes`.
-    fn traducir(&mut self, objeto: &Object) -> Object {
-        match objeto {
-            Object::Reference(id) => self.referencia(*id, Papel::Cualquiera).into(),
-            Object::Array(lista) => Object::Array(lista.iter().map(|x| self.traducir(x)).collect()),
-            // Aparte, porque a una letra Type3 se le quitan los glifos que nadie escribe.
-            Object::Dictionary(letra) if self.es_type3(letra) => {
-                let copia = self.diccionario(letra);
-                let nueva = self.destino.add_object(copia);
-                self.anotar_recursos(letra, nueva);
-                nueva.into()
+    /// `None` si no sale: el lugar no lo acepta.
+    fn valor(&mut self, papeles: &'static [Papel], valor: &Object) -> Option<Object> {
+        let papel = match self.tabla.escoger(papeles, valor) {
+            Escogido::Papel(papel) => papel,
+            Escogido::Nada => papeles[0],
+            Escogido::Fuera => return None,
+            Escogido::Ajeno => {
+                self.con_algo_ajeno = true;
+                return None;
             }
-            Object::Dictionary(diccionario) => Object::Dictionary(self.diccionario(diccionario)),
-            Object::Stream(flujo) => self.flujo(flujo, flujo.content.clone()),
-            Object::String(bytes, formato) => cadena(bytes, *formato),
-            otro => otro.clone(),
+        };
+        // Aparte, porque a una letra Type3 se le quitan los glifos que nadie escribe.
+        if let Object::Dictionary(letra) = valor
+            && papel == Papel::Letra
+            && self.es_type3(letra)
+        {
+            let copia = self.diccionario(papel, letra);
+            let nueva = self.destino.add_object(copia);
+            self.anotar_recursos(letra, nueva);
+            return Some(nueva.into());
+        }
+        Some(self.copia_de(papel, valor))
+    }
+
+    /// Lo que no acepta una lista deja su lugar vacío, para que lo demás no se recorra.
+    fn parte(&mut self, papeles: &'static [Papel], valor: &Object) -> Option<Object> {
+        match self.tabla.escoger(papeles, valor) {
+            Escogido::Fuera => None,
+            _ => Some(self.valor(papeles, valor).unwrap_or(Object::Null)),
         }
     }
 
-    fn flujo(&mut self, flujo: &Stream, contenido: Vec<u8>) -> Object {
-        let mut propiedades = flujo.dict.clone();
-        propiedades.remove(b"Length");
-        let propiedades = self.diccionario(&propiedades);
+    // El lector ya limita la profundidad de lo escrito; las referencias esperan en `pendientes`.
+    fn copia_de(&mut self, papel: Papel, objeto: &Object) -> Object {
+        match objeto {
+            Object::Reference(id) => self.referencia(*id, papel).into(),
+            Object::Array(partes) => {
+                let copias = partes.iter().enumerate().filter_map(|(cual, parte)| {
+                    let papeles = self.tabla.acepta_en_lista(papel, partes, cual)?;
+                    self.parte(papeles, parte)
+                });
+                Object::Array(copias.collect())
+            }
+            Object::Stream(flujo) if !solo_sus_claves(papel) => {
+                self.flujo(papel, flujo, flujo.content.clone())
+            }
+            Object::String(bytes, formato) => cadena(bytes, *formato),
+            objeto => match diccionario(objeto) {
+                Some(de) => self.diccionario(papel, de).into(),
+                None => objeto.clone(),
+            },
+        }
+    }
+
+    fn flujo(&mut self, papel: Papel, flujo: &Stream, contenido: Vec<u8>) -> Object {
+        let mut propiedades = Dictionary::new();
+        let vacio = self.tabla.no_usa_su_cuerpo(papel, &flujo.dict);
+        let del_cuerpo: [&[u8]; 3] = [b"Length", b"Filter", b"DecodeParms"];
+        for (clave, valor) in &flujo.dict {
+            // El largo lo escribe el que guarda.
+            let sobra = clave == b"Length" || (vacio && del_cuerpo.contains(&clave.as_slice()));
+            if !sobra
+                && let Some(papeles) = self.tabla.acepta_en_flujo(papel, &flujo.dict, clave)
+                && self.dice_lo_que_es(papel, clave, valor)
+                && let Some(copia) = self.valor(papeles, valor)
+            {
+                propiedades.set(clave.clone(), copia);
+            }
+        }
+        let contenido = if vacio { Vec::new() } else { contenido };
         Object::Stream(Stream::new(propiedades, contenido))
     }
 
-    fn diccionario(&mut self, origen: &Dictionary) -> Dictionary {
-        origen
-            .iter()
-            .map(|(clave, valor)| {
-                let copia = if clave == b"Resources" {
-                    self.recursos(valor)
-                } else {
-                    self.traducir(valor)
-                };
-                (clave.clone(), copia)
-            })
-            .collect()
+    fn diccionario(&mut self, papel: Papel, origen: &Dictionary) -> Dictionary {
+        let mut copia = Dictionary::new();
+        for (clave, valor) in origen {
+            let Some(papeles) = self.tabla.acepta(papel, origen, clave) else {
+                continue;
+            };
+            if !self.dice_lo_que_es(papel, clave, valor) {
+                continue;
+            }
+            let valor = if let Papel::Categoria(_) = papel {
+                self.recurso(papeles, valor)
+            } else {
+                self.valor(papeles, valor)
+            };
+            if let Some(valor) = valor {
+                copia.set(clave.clone(), valor);
+            }
+        }
+        if papel == Papel::Nota {
+            self.con_algo_ajeno |= pierde_su_texto(self.origen, origen);
+        }
+        copia
+    }
+
+    /// Un campo sí dice serlo: se pinta en la hoja y no sale.
+    fn dice_lo_que_es(&mut self, papel: Papel, clave: &[u8], valor: &Object) -> bool {
+        let dicho = (clave, resolver(self.origen, valor).as_name().unwrap_or(b""));
+        let es_otra_cosa = papel != Papel::Campo && NUNCA_ES.contains(&dicho);
+        self.con_algo_ajeno |= es_otra_cosa;
+        !es_otra_cosa
+    }
+
+    /// Si se le quitó algo va aparte, para que solo haya dudas donde se use. Del que no sale no se dice
+    /// nada: si alguien lo usa, se nota al recortar.
+    fn recurso(&mut self, papeles: &'static [Papel], valor: &Object) -> Option<Object> {
+        let ya_habia = std::mem::take(&mut self.con_algo_ajeno);
+        let copia = self.valor(papeles, valor);
+        let dudoso = std::mem::replace(&mut self.con_algo_ajeno, ya_habia);
+        let copia = copia?;
+        if !dudoso {
+            return Some(copia);
+        }
+        let aparte = match copia {
+            Object::Reference(id) => id,
+            copia => self.destino.add_object(copia),
+        };
+        self.recursos_dudosos.push(aparte);
+        Some(aparte.into())
     }
 
     fn copiar_capas(&mut self, capas: &mut Capas) {
@@ -722,7 +790,7 @@ impl<'a> Copia<'a> {
         let encendidas = referencias_en(origen, vista, b"ON");
         let mut apagadas = referencias_en(origen, vista, b"OFF");
         // Con `BaseState OFF` nace apagado lo que no está en `ON`, y el catálogo nuevo no lo dice.
-        if vista.is_some_and(|vista| vale(vista, b"BaseState", b"OFF")) {
+        if vista.is_some_and(|vista| nombre(origen, vista, b"BaseState") == Some(b"OFF")) {
             let listadas: HashSet<ObjectId> = encendidas.iter().chain(&apagadas).copied().collect();
             apagadas.extend(todas.iter().filter(|id| !listadas.contains(id)));
         }
@@ -735,11 +803,46 @@ impl<'a> Copia<'a> {
         let sin_nada = [self.fuera, self.ausente];
         origenes
             .iter()
-            .map(|&id| self.referencia(id, Papel::Cualquiera))
+            .map(|&id| self.referencia(id, Papel::Capa))
             .filter(|id| !sin_nada.contains(id))
             .map(Object::Reference)
             .collect()
     }
+}
+
+/// Aunque venga como flujo, de esto solo salen sus claves.
+fn solo_sus_claves(papel: Papel) -> bool {
+    matches!(
+        papel,
+        Papel::Recursos | Papel::Categoria(_) | Papel::Marca | Papel::Capa | Papel::GrupoDeCapas
+    )
+}
+
+/// El texto con formato de una nota no sale: si no trae el sencillo, se queda sin nada.
+fn pierde_su_texto(documento: &Document, nota: &Dictionary) -> bool {
+    let texto = |clave: &[u8]| Some(resolver(documento, nota.get(clave).ok()?));
+    let sencillo = texto(b"Contents").and_then(|sencillo| sencillo.as_str().ok());
+    let completo = match texto(b"RC") {
+        Some(Object::String(bytes, _)) => Some(Cow::Borrowed(bytes.as_slice())),
+        Some(Object::Stream(flujo)) => completo(documento, flujo),
+        _ => None,
+    };
+    sencillo.is_none_or(<[u8]>::is_empty) && completo.is_some_and(|completo| dice_algo(&completo))
+}
+
+/// Si hay algo que leer fuera de sus etiquetas.
+fn dice_algo(marcado: &[u8]) -> bool {
+    let mut en_etiqueta = false;
+    let sin_letras = |byte: u8| {
+        byte.is_ascii_whitespace() || matches!(byte, 0 | 0xEF | 0xBB | 0xBF | 0xFE | 0xFF)
+    };
+    marcado.iter().any(|&byte| {
+        let abre_o_cierra = matches!(byte, b'<' | b'>');
+        if abre_o_cierra {
+            en_etiqueta = byte == b'<';
+        }
+        !abre_o_cierra && !en_etiqueta && !sin_letras(byte)
+    })
 }
 
 fn referencias_en(
@@ -833,7 +936,7 @@ pub fn guardar(mut armado: Armado) -> Resultado<Vec<u8>> {
 pub mod pruebas {
     use super::*;
     use crate::errores::{CON_CONTRASENA, NO_ES_PDF};
-    use crate::lectura::completo;
+    use crate::lectura::hijo;
     use lopdf::{EncryptionState, EncryptionVersion, Permissions};
     use std::time::Instant;
 
@@ -1288,9 +1391,12 @@ pub mod pruebas {
     fn un_flujo_que_se_copia_varias_veces_no_se_queda_vacio() {
         let armado = |sigue: bool| {
             let (mut documento, paginas) = base(1);
-            let nota = documento.add_object(flujo("la nota"));
+            // Es el contenido de la hoja y también el dibujo de su nota.
+            let dibujo = documento.add_object(flujo("la nota"));
+            let nota = dictionary! { "Subtype" => "Stamp", "AP" => dictionary! { "N" => dibujo } };
+            let nota = documento.add_object(nota);
             poner(&mut documento, paginas[0], "Annots", vec![nota.into()]);
-            poner(&mut documento, paginas[0], "Contents", nota);
+            poner(&mut documento, paginas[0], "Contents", dibujo);
             let elegidas = [0, 90, 180].map(|giro| eleccion(0, 1, giro));
             super::armar(&mut [Some(fuente(documento))], &elegidas, |_| sigue).unwrap()
         };
@@ -1299,7 +1405,9 @@ pub mod pruebas {
             assert_eq!(textos(&armado), ["la nota"; 3]);
             for hoja in 0..3 {
                 let nota = armado.documento.get_object(anotaciones(&armado, hoja)[0]);
-                assert_eq!(nota.unwrap().as_stream().unwrap().content, b"la nota");
+                let dibujo = hijo(&armado.documento, nota.unwrap().as_dict().unwrap(), b"AP");
+                let dibujo = dibujo.unwrap().get_deref(b"N", &armado.documento).unwrap();
+                assert_eq!(dibujo.as_stream().unwrap().content, b"la nota");
             }
         }
     }
@@ -1395,16 +1503,19 @@ pub mod pruebas {
     #[test]
     fn los_circulos_y_las_cadenas_largas_de_referencias_terminan() {
         let (mut documento, paginas) = base(1);
-        let mut siguiente = documento.add_object(dictionary! {});
-        let ultimo = siguiente;
+        let respuesta = |a: ObjectId| dictionary! { "Subtype" => "Text", "IRT" => a };
+        let ultimo = documento.new_object_id();
+        let mut siguiente = ultimo;
         for _ in 0..100_000 {
-            siguiente = documento.add_object(dictionary! { "Sigue" => siguiente });
+            siguiente = documento.add_object(respuesta(siguiente));
         }
-        poner(&mut documento, ultimo, "Sigue", siguiente);
+        documento
+            .objects
+            .insert(ultimo, respuesta(siguiente).into());
         let consigo = documento.new_object_id();
         documento.objects.insert(consigo, consigo.into());
-        poner(&mut documento, paginas[0], "Cadena", siguiente);
-        poner(&mut documento, paginas[0], "Consigo", consigo);
+        poner(&mut documento, paginas[0], "Annots", vec![siguiente.into()]);
+        poner(&mut documento, paginas[0], "Group", consigo);
 
         let armado = armar_uno(documento, &[1]);
 
@@ -1416,19 +1527,22 @@ pub mod pruebas {
     fn guardar_escribe_en_hexadecimal_las_cadenas_que_lopdf_tardaria_en_escapar() {
         let (mut documento, paginas) = base(1);
         let larga = "\\(".repeat(100_000);
-        poner(&mut documento, paginas[0], "Larga", texto_de(&larga));
-        poner(&mut documento, paginas[0], "Corta", texto_de("(corta)"));
+        let notas = [larga.as_str(), "(corta)"]
+            .map(|texto| dictionary! { "Subtype" => "Text", "Contents" => texto_de(texto) }.into());
+        poner(&mut documento, paginas[0], "Annots", notas.to_vec());
 
         let salida = guardar(armar_uno(documento, &[1])).unwrap();
 
         let leido = Document::load_mem(&salida).unwrap();
         let id = leido.page_iter().next().unwrap();
         let pagina = leido.get_dictionary(id).unwrap();
+        let notas = pagina.get(b"Annots").unwrap().as_array().unwrap();
+        let escritos = [0, 1].map(|nota| notas[nota].as_dict().unwrap().get(b"Contents").unwrap());
         assert_eq!(
-            pagina.get(b"Larga").unwrap(),
+            escritos[0],
             &Object::String(larga.into_bytes(), StringFormat::Hexadecimal)
         );
-        assert_eq!(pagina.get(b"Corta").unwrap(), &texto_de("(corta)"));
+        assert_eq!(escritos[1], &texto_de("(corta)"));
     }
 
     // Lo mismo que genera `docs/pruebas-tecnicas/rust/archivos.mjs`.

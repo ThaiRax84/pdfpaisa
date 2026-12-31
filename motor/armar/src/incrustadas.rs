@@ -2,6 +2,7 @@ use crate::lectura::par;
 use crate::limpieza::FlujoLimpio;
 use crate::palabras::{en_blanco, es_regular};
 use crate::sobras::{donde_acaban, largo_de_suma};
+use crate::tabla::{Papel, papeles_en_el_contenido};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Object, Stream};
 use std::ops::Range;
@@ -314,7 +315,7 @@ impl Imagen {
                 b"DecodeParms" => &b"DP"[..],
                 clave => clave,
             };
-            if !valor.is_null() {
+            if !valor.is_null() && papeles_en_el_contenido(Papel::Imagen, clave).is_some() {
                 de.set(clave, valor.clone());
             }
         }
