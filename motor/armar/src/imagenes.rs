@@ -86,7 +86,6 @@ fn comprimida(mut flujo: Stream) -> Resultado<Stream> {
     Ok(flujo)
 }
 
-/// Documento de una sola página que es la imagen entera, ya derecha.
 fn pagina_con_imagen(
     mut documento: Document,
     imagen: Stream,
@@ -125,7 +124,6 @@ fn pagina_con_imagen(
     documento
 }
 
-/// La matriz que lleva el cuadro de la imagen a la hoja según la orientación Exif.
 fn colocacion(orientacion: u16, ancho: f64, alto: f64) -> [f64; 6] {
     let (w, h) = (ancho, alto);
     match orientacion {
@@ -222,8 +220,7 @@ fn orientacion_exif(tiff: &[u8]) -> Option<u16> {
     dos(entrada, 8).filter(|valor| (1..=8).contains(valor))
 }
 
-/// El perfil de color, juntando en orden sus partes. `None` si faltan partes, si no es un perfil del
-/// largo que él mismo dice o si no es de tantos colores como la imagen.
+/// `None` si faltan partes, si no mide lo que él mismo dice o si no es de tantos colores como la imagen.
 fn perfil_de_color(segmentos: &[Segmento], colores: u8) -> Option<Vec<u8>> {
     let mut partes: Vec<&[u8]> = datos_de(segmentos, APP2, FIRMA_DE_PERFIL).collect();
     partes.sort_by_key(|parte| parte.first().copied());

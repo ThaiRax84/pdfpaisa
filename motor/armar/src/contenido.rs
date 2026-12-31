@@ -6,8 +6,7 @@ use crate::visores::{COLORES, ESTADOS, FORMAS, LETRAS, PROPIEDADES, SOMBRAS, TRA
 use lopdf::Stream;
 use std::ops::Range;
 
-/// Si puede haber algo que limpiarle a un contenido: comentarios, imágenes o parte de una. La mayoría
-/// no trae nada y se sabe sin separar sus palabras.
+/// La mayoría no trae nada y se sabe sin separar sus palabras.
 pub fn por_limpiar(contenido: &[u8]) -> bool {
     if !contenido.contains(&b'%') && !puede_traer_imagenes(contenido) {
         return false;
@@ -39,8 +38,7 @@ fn puede_traer_imagenes(contenido: &[u8]) -> bool {
     false
 }
 
-/// Pasa a `con` cada operación de un contenido y lo escrito desde la anterior. `None` si el contenido
-/// acaba a medias o si `con` no entiende alguna.
+/// `None` si el contenido acaba a medias o si `con` no entiende alguna.
 pub fn operaciones(
     contenido: &[u8],
     mut con: impl FnMut(&[u8], &[u8]) -> Option<()>,
@@ -63,7 +61,6 @@ pub fn operaciones(
     (!trozos.a_medias).then_some(())
 }
 
-/// En qué categoría de los recursos busca una operación los nombres que lleva delante.
 pub fn categoria_de(operador: &[u8]) -> Option<usize> {
     Some(match operador {
         b"cs" | b"CS" | b"ID" => COLORES,
@@ -77,7 +74,6 @@ pub fn categoria_de(operador: &[u8]) -> Option<usize> {
     })
 }
 
-/// Un contenido que ya se miró.
 pub struct Limpio {
     /// Falta si no hubo nada que cambiarle.
     pub nuevo: Option<Vec<u8>>,
@@ -85,9 +81,7 @@ pub struct Limpio {
     pub fin: Fin,
 }
 
-/// El contenido sin sus comentarios, que ningún visor muestra, y con cada imagen que trae dentro
-/// pasada por `limpiar`, como cualquier otra. `None` si no se sabe qué es imagen y qué no: entonces no
-/// se puede tocar nada.
+/// Ningún visor muestra los comentarios. `None` si no se sabe qué es imagen y qué no.
 pub fn limpio(
     contenido: &[u8],
     mut limpiar: impl FnMut(&Stream) -> Option<Option<FlujoLimpio>>,

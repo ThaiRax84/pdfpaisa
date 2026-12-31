@@ -18,12 +18,10 @@ const LARGO: [&[u8]; 2] = [b"L", b"Length"];
 // Lo que se mira después de un `EI` para saber si ahí sigue texto o todavía es imagen.
 const TRAS_LA_IMAGEN: usize = 10;
 
-/// Dónde acaba una imagen que va dentro de un contenido.
 #[derive(Debug, PartialEq)]
 pub struct Cierre {
     /// Sus datos, sin el espacio que los separa del `ID`.
     pub datos: Range<usize>,
-    /// Lo que sigue a su `EI`.
     pub sigue: usize,
     pub certeza: Certeza,
 }
@@ -38,9 +36,7 @@ pub enum Certeza {
     Ninguna,
 }
 
-/// Dónde acaba `imagen`, que empieza en `contenido[desde..]`, justo después de su `ID`. Lo dicen sus
-/// datos y no el texto que sigue: pueden traer un `EI` puesto a propósito. `por_mirar` baja con lo que
-/// se busca en vano, para que muchas imágenes sin final no cuesten el contenido entero cada una.
+/// Lo dicen sus datos y no el texto: pueden traer un `EI` a propósito. `por_mirar` baja para no releer el contenido entero.
 pub fn cierre(
     imagen: Option<&Imagen>,
     contenido: &[u8],
@@ -126,7 +122,6 @@ pub fn cierre(
     hecho(inicio..fin, ei, certeza)
 }
 
-/// El `EI` que va en `desde`, o después de puro espacio.
 fn ei_pegado(cola: &[u8], desde: usize) -> Option<usize> {
     let resto = cola.get(desde..)?;
     let ei = desde + resto.iter().position(|&byte| !en_blanco(&[byte]))?;
@@ -146,8 +141,7 @@ fn ei_suelto(cola: &[u8], mut desde: usize) -> Option<usize> {
     }
 }
 
-/// Dónde está en `donde`, el principio de `cola`, el primer `EI` seguido de texto. Entre los bytes de
-/// la imagen puede haber uno por azar, pero casi nunca seguido de texto.
+/// Entre los bytes de la imagen casi nunca hay un `EI` seguido de texto.
 fn buscar_ei(donde: &[u8], cola: &[u8], mut desde: usize) -> Option<usize> {
     loop {
         let ei = par(donde, desde, |a, b| (a == b'E') & (b == b'I'))?;
@@ -173,7 +167,6 @@ fn abre_otra(entre: &[u8]) -> bool {
     palabras.any(|palabra| palabra == b"BI")
 }
 
-/// Lo que dice de sí misma una imagen que va dentro de un contenido.
 pub struct Imagen {
     de: Dictionary,
 }
@@ -204,7 +197,6 @@ impl Imagen {
         usize::try_from(self.valor(claves)?.as_i64().ok()?).ok()
     }
 
-    /// El primero de sus filtros.
     fn filtro(&self) -> Option<&[u8]> {
         let filtro = match self.valor(FILTRO)? {
             Object::Array(filtros) => filtros.first()?,
@@ -227,7 +219,6 @@ impl Imagen {
             .is_some_and(|filtro| !lo_saltan.contains(&filtro))
     }
 
-    /// Los de su primer filtro.
     fn parametros(&self) -> Option<&Dictionary> {
         let suyos = match self.valor(PARAMETROS)? {
             Object::Array(partes) => partes.first()?,
@@ -236,7 +227,6 @@ impl Imagen {
         suyos.as_dict().ok()
     }
 
-    /// Dónde acaban sus datos, si se sabe.
     fn fin(&self, datos: &[u8], por_mirar: &mut usize) -> Option<usize> {
         let Some(filtro) = self.filtro() else {
             let mide = self.sin_filtro().then(|| self.renglones(self.bits()?))??;
@@ -252,8 +242,7 @@ impl Imagen {
         fin
     }
 
-    /// Si unos datos sin filtro pueden medir `largo`: aunque no se sepa su color, llevan por lo menos
-    /// un valor por punto.
+    /// Aunque no se sepa su color, llevan por lo menos un valor por punto.
     fn caben_en(&self, largo: usize) -> bool {
         let bits = self.bits().or_else(|| self.entero(BITS));
         let bits = bits.filter(|_| self.sin_filtro());

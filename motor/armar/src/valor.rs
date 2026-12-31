@@ -12,8 +12,7 @@ const DESPLEGABLE: i64 = 1 << 17;
 /// La letra de cada código de una fuente; `None` si no se sabe cuál es.
 type Codigos = [Option<char>; 256];
 
-/// Si lo que dice un campo no se ve en el dibujo que trae. `dibujo` falta cuando no se puede usar;
-/// `por_redibujar`, si su archivo pide que los visores lo vuelvan a dibujar.
+/// `dibujo` falta cuando no se puede usar; `por_redibujar`, si el archivo pide que los visores lo vuelvan a dibujar.
 pub fn se_pierde(
     documento: &Document,
     campo: &Dictionary,
@@ -45,7 +44,6 @@ pub fn se_pierde(
         || (por_redibujar && dice_otra_cosa(documento, campo, &valores, dibujo, &operations))
 }
 
-/// Si se le podía poner algo a un campo: un texto, una opción, una marca o una firma que no tenía.
 pub fn se_llena(documento: &Document, campo: &Dictionary) -> bool {
     let banderas = banderas(documento, campo);
     let clase = valor_heredado(documento, campo, b"FT").and_then(|clase| clase.as_name().ok());
@@ -90,7 +88,6 @@ fn en_blanco(valor: &Object) -> bool {
         || decode_text_string(valor).is_ok_and(|texto| texto.chars().all(char::is_whitespace))
 }
 
-/// Si es una casilla o un botón de opción encendido.
 fn marcado(documento: &Document, campo: &Dictionary) -> bool {
     let encendido = match nombre(documento, campo, b"AS") {
         Some(estado) => estado != b"Off",
@@ -232,7 +229,6 @@ fn letras(documento: &Document, dibujo: &Stream, operaciones: &[Operation]) -> O
     Some(letras_y_cifras(&escrito))
 }
 
-/// Los códigos de una fuente simple que no usa los suyos propios.
 fn codigos_de(documento: &Document, fuente: &Dictionary) -> Option<Codigos> {
     let clase = nombre(documento, fuente, b"Subtype")?;
     if !matches!(clase, b"Type1" | b"MMType1" | b"TrueType") || fuente.has(b"ToUnicode") {
@@ -284,7 +280,6 @@ fn letra_de(nombre: &[u8]) -> Option<char> {
     en(CIFRAS, b'0').or_else(|| en(CON_ACENTO, 0xC0))
 }
 
-/// Si los códigos de la fuente son los de su propio archivo o los de sus dibujitos.
 fn trae_los_suyos(documento: &Document, fuente: &Dictionary) -> bool {
     let familia = nombre(documento, fuente, b"BaseFont").unwrap_or_default();
     let descrita = fuente

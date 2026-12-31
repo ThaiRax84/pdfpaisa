@@ -154,8 +154,7 @@ pub fn decodificar<'a>(
         .map(Cow::Owned)
 }
 
-/// El contenido sin ningún filtro; `None` si no se puede leer. lopdf también contesta vacío
-/// cuando no entendió los bytes: eso no es haberlo leído.
+/// lopdf también contesta vacío cuando no entendió los bytes: eso no es haberlo leído.
 pub fn completo<'a>(documento: &Document, flujo: &'a Stream) -> Option<Cow<'a, [u8]>> {
     let filtros = filtros(documento, flujo)?;
     let leido = decodificar(documento, flujo, filtros.len())?;
@@ -207,9 +206,7 @@ pub fn buscar(datos: &[u8], buscado: &[u8]) -> Option<usize> {
     None
 }
 
-/// Dónde está, a partir de `desde`, el primer par de bytes seguidos que cumple. Descarta bloques
-/// enteros, de largo fijo y sin saltos, para que el compilador los revise de a varios bytes: hay
-/// imágenes de cientos de MB.
+/// Descarta bloques fijos para que el compilador los revise de a varios bytes: hay imágenes de cientos de MB.
 pub fn par(datos: &[u8], desde: usize, cumple: impl Fn(u8, u8) -> bool) -> Option<usize> {
     const BLOQUE: usize = 64;
     let primeros = datos.get(desde..datos.len().checked_sub(1)?)?;

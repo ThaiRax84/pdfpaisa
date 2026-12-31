@@ -175,8 +175,7 @@ export function paraExportar(salidas) {
   };
 }
 
-// Los números que lleva cada salida: siguen de un archivo al siguiente. Para que cada uno empiece de
-// nuevo, basta con devolver `salidas.map((hojas) => ({ hojas, inicio, total: inicio + hojas.length - 1 }))`.
+// Siguen de un archivo al siguiente: si cada uno empezara de nuevo, los números se repetirían.
 export function conNumeros(salidas, inicio = 1) {
   const total = inicio + salidas.flat().length - 1;
   let siguiente = inicio;

@@ -1,7 +1,4 @@
-//! Dónde busca cada visor los recursos que nombra un contenido. Cuando a un contenido le faltan,
-//! Chrome, Firefox y nuestro dibujo no miran en los mismos lugares, y lo que uno encuentra otro no lo
-//! muestra. De aquí sale todo lo que depende de eso: qué recursos se conservan, qué se revisa al final
-//! y qué glifos quedan en cada letra.
+//! Chrome, Firefox y nuestro dibujo no buscan en los mismos lugares un recurso que al contenido le falta.
 
 use crate::lectura::{diccionario, hijo, lista, nombre, resolver};
 use crate::limpieza::se_dibuja;
@@ -29,11 +26,9 @@ pub const PROPIEDADES: usize = 4;
 pub const SOMBRAS: usize = 5;
 pub const FORMAS: usize = 6;
 
-/// Los nombres de unos recursos que llevan a algo, por categoría; `None` si no la traen.
 pub type Nombrados = [Option<BTreeSet<Vec<u8>>>; CATEGORIAS.len()];
 
-/// Los recursos que tenía cada dueño en su archivo: hojas, formas, tramas y letras. A los de una hoja
-/// les siguen los de cada uno de sus padres.
+/// A los de una hoja les siguen los de cada uno de sus padres.
 pub type Habia = HashMap<ObjectId, Vec<Rc<Nombrados>>>;
 
 const CHROME: usize = 0;
@@ -60,7 +55,6 @@ const DE_APARATO: [&[u8]; 7] = [
 ];
 const COLORES_ANIDADOS: usize = 64;
 
-/// Lo que nombra recursos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Clase {
     Forma,
@@ -75,15 +69,13 @@ pub enum Clase {
     Citado,
 }
 
-/// Unos recursos: cuáles son, entre los que ya se vieron, y qué categorías traen.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Capa {
     cual: usize,
     trae: [bool; CATEGORIAS.len()],
 }
 
-/// Los de la hoja que sea, mientras no importa cuál: casi nunca tienen lo que se busca en ellos, y así
-/// lo que dibujan muchas hojas se recorre una sola vez.
+/// Casi nunca tienen lo que se busca: así lo de muchas hojas se recorre una sola vez.
 const LOS_DE_LA_HOJA: Capa = Capa {
     cual: usize::MAX,
     trae: [true; CATEGORIAS.len()],
@@ -92,14 +84,12 @@ const LOS_DE_LA_HOJA: Capa = Capa {
 /// Los recursos en que se busca cada categoría. Si el nombre no está ahí, no se busca en otros.
 type Manda = [Option<usize>; CATEGORIAS.len()];
 
-/// Dónde busca un visor lo que nombra un contenido.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Lugar {
     manda: Manda,
     /// Los suyos o, si no los trae, los que recibe.
     primeros: Option<Capa>,
-    /// A cuáles vuelve Chrome por una categoría que no traen los suyos; en cuáles busca además una
-    /// máscara, que son los de la hoja si no se usa desde una trama; y en cuáles, una foto.
+    /// A cuáles vuelve Chrome si los suyos no traen la categoría, y dónde busca además una máscara o una foto.
     vuelve: Option<Capa>,
     de_mascaras: Option<Capa>,
     de_fotos: Option<Capa>,
@@ -114,8 +104,7 @@ impl Hash for Lugar {
 }
 
 impl Lugar {
-    /// La regla de cada visor: dónde busca algo de `clase` que se usa desde aquí y que trae los
-    /// recursos `suyos`. Se comprobó con un PDF por cada caso en los tres.
+    /// Se comprobó con un PDF por cada caso en los tres visores.
     fn dentro(self, visor: usize, clase: Clase, suyos: Option<Capa>) -> Self {
         let en = |capas: &[Option<Capa>]| Self {
             manda: juntar(capas),
@@ -157,7 +146,6 @@ impl Lugar {
     }
 }
 
-/// Para cada categoría, los primeros que la traen.
 fn juntar(capas: &[Option<Capa>]) -> Manda {
     array::from_fn(|una| {
         let mut capas = capas.iter().flatten();
@@ -172,7 +160,6 @@ type Lugares = [Option<Lugar>; VISORES];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sitio(usize);
 
-/// Algo que un nombre encuentra en unos recursos.
 pub struct Hallazgo<'a> {
     pub quienes: Quienes,
     pub dueno: ObjectId,
@@ -204,7 +191,6 @@ pub struct Visores<'a> {
     habia: &'a Habia,
     recursos: Vec<Recursos<'a>>,
     suyos: HashMap<ObjectId, Option<Capa>>,
-    /// Lo que se buscó en los recursos de la hoja sin saber de cuál.
     por_buscar: [BTreeSet<Vec<u8>>; CATEGORIAS.len()],
     revisados: HashMap<(usize, Option<*const Dictionary>, Option<*const Nombrados>), bool>,
     sitios: Vec<Lugares>,
@@ -227,13 +213,11 @@ impl<'a> Visores<'a> {
         }
     }
 
-    /// Desde dónde busca lo que nombran los contenidos de una hoja. Lo que Chrome busque en ella desde
-    /// otros contenidos queda para `otra_vez`.
+    /// Lo que Chrome busque en la hoja desde otros contenidos queda para `otra_vez`.
     pub fn hoja(&mut self, hoja: ObjectId) -> Sitio {
         self.empezar(hoja, LOS_DE_LA_HOJA)
     }
 
-    /// Lo mismo, y con lo que sí tiene de lo que quedó por buscar en las hojas; `None` si no tiene nada.
     /// Los sitios de antes dejan de valer.
     pub fn otra_vez(&mut self, hoja: ObjectId) -> Option<Sitio> {
         let suyos = self.suyos(hoja)?;
@@ -246,8 +230,7 @@ impl<'a> Visores<'a> {
         })
     }
 
-    /// Si en esa categoría de unos recursos está algo de lo que quedó por buscar. Se averigua una vez
-    /// para todas las hojas que los comparten.
+    /// Se averigua una vez para todas las hojas que los comparten.
     fn tiene_alguno(&mut self, cual: usize, una: usize) -> bool {
         if self.por_buscar[una].is_empty() {
             return false;
@@ -292,19 +275,16 @@ impl<'a> Visores<'a> {
         Sitio(self.sitios.len() - 1)
     }
 
-    /// Desde dónde busca algo que ninguna hoja usa y que trae sus recursos.
     pub fn suelto(&mut self, dueno: ObjectId) -> Sitio {
         let suyos = self.suyos(dueno);
         let lugar = Lugar::default().dentro(NUESTRO, Clase::Forma, suyos);
         self.numerar([Some(lugar); VISORES])
     }
 
-    /// Si ya se buscó en los recursos de `dueno`.
     pub fn conoce(&self, dueno: ObjectId) -> bool {
         self.suyos.contains_key(&dueno)
     }
 
-    /// Desde dónde busca lo que nombra algo que se usa en `sitio` y que solo hallaron `quienes`.
     pub fn dentro(
         &mut self,
         sitio: Sitio,
@@ -326,8 +306,7 @@ impl<'a> Visores<'a> {
         dentro
     }
 
-    /// Desde dónde se busca un nombre citado por algo que se usa en `sitio` y que solo hallaron
-    /// `quienes`; `None` si ninguno de ellos lo busca.
+    /// `None` si ninguno de los que lo hallaron lo busca.
     pub fn citado(&mut self, sitio: Sitio, quienes: Quienes, cita: &Cita) -> Option<Sitio> {
         let quienes = array::from_fn(|visor| quienes[visor] && cita.quienes[visor]);
         quienes
@@ -335,7 +314,6 @@ impl<'a> Visores<'a> {
             .then(|| self.dentro(sitio, quienes, cita.clase, None))
     }
 
-    /// Lo que encuentra cada visor que busca `nombre` desde `sitio`.
     pub fn hallar(&mut self, sitio: Sitio, categoria: usize, nombre: &[u8]) -> Vec<Hallazgo<'a>> {
         let lugares = &self.sitios[sitio.0];
         let manda: [_; VISORES] = array::from_fn(|visor| lugares[visor].as_ref()?.manda[categoria]);
@@ -363,7 +341,6 @@ impl<'a> Visores<'a> {
         hallazgos
     }
 
-    /// De quién son los primeros recursos en que se busca desde `sitio`.
     pub fn primeros(&self, sitio: Sitio) -> impl Iterator<Item = ObjectId> {
         let lugares = self.sitios[sitio.0].iter().flatten();
         lugares.filter_map(|lugar| Some(self.recursos.get(lugar.primeros?.cual)?.dueno))
@@ -408,7 +385,6 @@ impl<'a> Visores<'a> {
     }
 }
 
-/// Los recursos de `dueno` que llevan a algo.
 pub fn nombrados(documento: &Document, dueno: &Dictionary) -> Nombrados {
     let recursos = hijo(documento, dueno, b"Resources");
     array::from_fn(|una| {
@@ -430,8 +406,6 @@ pub fn lleva_a_algo(
         .is_ok_and(|entrada| categoria == PROPIEDADES || !resolver(documento, entrada).is_null())
 }
 
-/// Lo que se dibuja al usar una entrada de unos recursos: ella misma, si es una forma, una trama o una
-/// letra, o las máscaras y la letra que pone un estado gráfico, que también puede traer una trama.
 pub fn dibujados(documento: &Document, entrada: &Object) -> Vec<(Clase, ObjectId)> {
     match documento.dereference(entrada) {
         Ok((Some(id), Object::Stream(flujo))) if se_dibuja(documento, flujo) => {
@@ -460,15 +434,13 @@ pub fn dibujados(documento: &Document, entrada: &Object) -> Vec<(Clase, ObjectId
 
 /// Un nombre que está en un diccionario y no en un contenido.
 pub struct Cita<'a> {
-    /// Los visores que lo buscan.
     pub quienes: Quienes,
     pub clase: Clase,
     pub categoria: usize,
     pub nombre: &'a [u8],
 }
 
-/// Los nombres que hay que buscar para usar una entrada de unos recursos. Son todos los lugares en que
-/// Firefox y nuestro dibujo lo hacen según su código, y Chrome según un PDF por cada uno.
+/// Firefox y nuestro dibujo, según su código; Chrome, según un PDF por cada caso.
 pub fn citados<'a>(
     documento: &'a Document,
     categoria: usize,
@@ -516,7 +488,6 @@ fn de_firefox(categoria: usize, nombre: Option<&[u8]>) -> impl Iterator<Item = C
     })
 }
 
-/// La capa de una forma y el color de su grupo.
 fn de_una_forma<'a>(documento: &'a Document, forma: &'a Dictionary) -> Vec<Cita<'a>> {
     let grupo = hijo(documento, forma, b"Group");
     let grupo = grupo.filter(|de| nombre(documento, de, b"S") == Some(b"Transparency"));
@@ -527,8 +498,7 @@ fn de_una_forma<'a>(documento: &'a Document, forma: &'a Dictionary) -> Vec<Cita<
         .collect()
 }
 
-/// La capa de una foto y su color, que Chrome también busca si va solo en una lista. Nuestro dibujo
-/// mira antes la clave que se usa en las que van dentro de un contenido.
+/// Chrome también busca el color si va solo en una lista; nuestro dibujo mira antes la clave del contenido.
 fn de_una_foto<'a>(documento: &'a Document, foto: &'a Dictionary) -> Vec<Cita<'a>> {
     let color = |clave: &[u8]| Some(resolver(documento, foto.get(clave).ok()?));
     let nuestro = color(b"CS").filter(|color| !color.is_null());

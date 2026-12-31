@@ -70,8 +70,7 @@ impl Agregador {
         Ok(())
     }
 
-    /// Los contenidos sin los `Q` que ningún `q` abrió, que los visores ignoran, y cuántos `q`
-    /// dejan abiertos. `None` si alguno no se puede leer.
+    /// Los visores ignoran los `Q` que ningún `q` abrió. `None` si alguno no se puede leer.
     fn sin_sobrantes(
         &mut self,
         documento: &mut Document,
@@ -128,7 +127,6 @@ pub fn crear(documento: &mut Document, objeto: impl Into<Object>) -> Resultado<O
         .map_err(|_| DEMASIADO_GRANDE)
 }
 
-/// Copia un diccionario que puede faltar; si hay otra cosa en su lugar, es como si faltara.
 pub fn copia_de(documento: &Document, valor: Option<&Object>) -> Dictionary {
     valor
         .and_then(|valor| resolver(documento, valor).as_dict().ok())
@@ -136,7 +134,6 @@ pub fn copia_de(documento: &Document, valor: Option<&Object>) -> Dictionary {
         .unwrap_or_default()
 }
 
-/// Agrega los objetos a una clase de recursos y devuelve los nombres libres que les tocaron.
 pub fn agregar_recursos(
     documento: &Document,
     recursos: &mut Dictionary,

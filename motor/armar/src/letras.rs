@@ -14,8 +14,7 @@ use std::rc::Rc;
 // Una forma se recorre otra vez por cada quien que la usa: sin tope, un archivo chico pediría horas.
 const TOPE_DE_PASOS: usize = 1 << 23;
 
-/// Deja en cada letra Type3 solo los glifos que escriben las `paginas`. Devuelve si alguna se quedó
-/// completa porque no se supo cuáles eran.
+/// Devuelve si alguna se quedó completa porque no se supo cuáles glifos eran.
 pub fn recortar(documento: &mut Document, paginas: &[ObjectId], habia: &Habia) -> bool {
     let letras: Vec<ObjectId> = documento
         .objects
@@ -43,14 +42,12 @@ pub fn recortar(documento: &mut Document, paginas: &[ObjectId], habia: &Habia) -
     hay_completas
 }
 
-/// Una letra Type3 y lo que se ha escrito con ella.
 struct Letra<'a> {
     documento: &'a Document,
     diccionario: &'a Dictionary,
     glifos: Option<&'a Dictionary>,
     /// Los nombres que da su `Differences`.
     diferencias: BTreeMap<u8, &'a [u8]>,
-    /// El nombre del glifo de cada código escrito, si se sabe.
     escritos: BTreeMap<u8, Option<&'a [u8]>>,
 }
 
@@ -80,7 +77,6 @@ impl<'a> Letra<'a> {
         }
     }
 
-    /// Anota un código escrito y devuelve el glifo que dibuja.
     fn escribir(&mut self, codigo: u8) -> Option<ObjectId> {
         let nombre = self.nombre(codigo);
         self.escritos.insert(codigo, nombre);
@@ -128,11 +124,9 @@ impl<'a> Letra<'a> {
     }
 }
 
-/// Lo que un contenido hace con las letras, en orden.
 enum Paso {
     Guarda,
     Repone,
-    /// Los códigos que escribe con la misma letra.
     Escribe(Vec<u8>),
     Nombra(usize, Vec<u8>),
 }
@@ -140,7 +134,6 @@ enum Paso {
 /// La letra puesta según cada visor.
 type Puestas = [Option<ObjectId>; 3];
 
-/// Un dibujo que hay que leer, dónde busca cada visor sus recursos y la letra que ya estaba puesta.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Dibujo {
     contenido: ObjectId,
