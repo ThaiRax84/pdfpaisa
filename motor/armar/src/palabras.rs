@@ -7,18 +7,14 @@ const REGULARES: [bool; 256] = regulares();
 // Cuántas veces lo que mide un contenido se puede leer buscando dónde acaban sus imágenes.
 const VUELTAS: usize = 16;
 
-/// Los trozos de un contenido o de un objeto: palabras, nombres con su `/`, textos enteros y los
-/// `<<`, `>>`, `[` y `]`. Se salta los comentarios y las imágenes incrustadas.
+/// Se salta los comentarios y las imágenes incrustadas.
 pub struct Trozos<'a> {
     datos: &'a [u8],
     lugar: usize,
-    /// Dónde empezó la descripción de la imagen incrustada.
     descripcion: Option<usize>,
-    /// La última que se vio, si se entiende lo que dice de sí misma, y dónde acaba.
     pub imagen: Option<Imagen>,
     pub cierre: Option<Cierre>,
     por_mirar: usize,
-    /// Si acaba a medio texto o a media imagen.
     pub a_medias: bool,
     /// Si acaba en un `<` sin su `>` o en un comentario sin su salto.
     sin_cerrar: Option<Fin>,
@@ -30,7 +26,6 @@ pub enum Fin {
     Cerrado,
     /// Lo que siga en el mismo renglón también es comentario.
     EnComentario,
-    /// A medio texto o a media imagen.
     AMedias,
 }
 
@@ -48,7 +43,6 @@ impl<'a> Trozos<'a> {
         }
     }
 
-    /// Cómo acabó, después del último trozo.
     pub fn fin(&self) -> Fin {
         if self.a_medias || self.descripcion.is_some() {
             return Fin::AMedias;
@@ -120,7 +114,6 @@ impl Iterator for Trozos<'_> {
     }
 }
 
-/// Dónde están los comentarios de lo que hay entre dos trozos, sin el salto que los acaba.
 pub fn comentarios(contenido: &[u8], entre: Range<usize>) -> impl Iterator<Item = Range<usize>> {
     let mut desde = entre.start;
     std::iter::from_fn(move || {

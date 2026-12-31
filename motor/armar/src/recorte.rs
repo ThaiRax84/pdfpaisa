@@ -21,7 +21,6 @@ type Nombre<'a> = (usize, &'a [u8]);
 /// Los nombres que se piden de cada categoría de unos recursos.
 type Pedidos = [BTreeSet<Vec<u8>>; CATEGORIAS.len()];
 
-/// Con qué categoría usa cada nombre un contenido.
 #[derive(Default)]
 struct Usos {
     de: Pedidos,
@@ -30,32 +29,27 @@ struct Usos {
     capas_de_fotos: BTreeSet<Vec<u8>>,
 }
 
-/// Lo que hay que saber de un contenido.
 #[derive(Default)]
 pub struct Lectura {
     /// Los nombres que usa y con cuáles categorías parece, un bit por cada una.
     nombres: Rc<BTreeMap<Vec<u8>, u8>>,
-    /// Si puede haber algo que limpiarle dentro.
     pub por_limpiar: bool,
 }
 
 /// Lo que dice cada flujo de contenido; `None` si no se pudo leer.
 pub type Lecturas = HashMap<ObjectId, Option<Lectura>>;
 
-/// Lo que se decidió de los recursos de un documento.
 #[derive(Default)]
 pub struct Recorte {
     pub lecturas: Lecturas,
     /// Los que se quedaron con todos sus recursos porque algo que los usa no se pudo leer.
     pub ilegibles: HashSet<ObjectId>,
-    /// Lo que algún visor encuentra en los recursos de cada dueño.
     pedidos: HashMap<ObjectId, Pedidos>,
     /// Los contenidos en que otro visor encuentra algo que nuestro dibujo no muestra o que no sale.
     distintos: HashSet<ObjectId>,
 }
 
-/// Un diccionario de recursos compartido alcanza imágenes y letras de páginas que no salen: a cada
-/// dueño le queda una copia de solo lo que algún visor encuentra ahí.
+/// Un diccionario compartido alcanza imágenes y letras de páginas que no salen: a cada dueño le queda solo lo que algún visor encuentra.
 pub fn recortar(documento: &mut Document, paginas: &[ObjectId], habia: &Habia) -> Recorte {
     let duenos = con_recursos_propios(documento);
     let mut recorte = Busqueda::de(documento, habia).todo(paginas, &duenos);
@@ -86,8 +80,7 @@ pub fn recortar(documento: &mut Document, paginas: &[ObjectId], habia: &Habia) -
 }
 
 impl Recorte {
-    /// Si a algo de lo que sale le falta lo que un visor encontraba en su archivo, o si lo que se ve
-    /// depende del visor. Se mira al final, sin confiar en lo que lo copió ni en lo que lo limpió.
+    /// Se mira al final, sin confiar en lo que lo copió ni en lo que lo limpió.
     pub fn deja_dudas(&self, documento: &Document, habia: &Habia) -> bool {
         let vive = |id: &ObjectId| documento.objects.contains_key(id);
         self.distintos.iter().any(vive)
@@ -98,7 +91,6 @@ impl Recorte {
     }
 }
 
-/// Si en los recursos de `dueno` ya no está algo de lo pedido que `habia`.
 fn le_falta(documento: &Document, dueno: ObjectId, habia: &Nombrados, pedidos: &Pedidos) -> bool {
     let Some(de) = documento.objects.get(&dueno).and_then(diccionario) else {
         return false;
@@ -114,7 +106,6 @@ fn le_falta(documento: &Document, dueno: ObjectId, habia: &Nombrados, pedidos: &
     })
 }
 
-/// Recorre lo que se dibuja en cada hoja y anota de qué recursos sale cada nombre en cada visor.
 struct Busqueda<'a> {
     documento: &'a Document,
     visores: Visores<'a>,
@@ -123,7 +114,6 @@ struct Busqueda<'a> {
     usos: HashMap<ObjectId, Option<Usos>>,
     vistos: HashSet<(ObjectId, Sitio)>,
     pendientes: Vec<(ObjectId, Sitio)>,
-    /// Lo que un contenido usa porque lo nombra otra entrada.
     citados: HashSet<(ObjectId, Nombre<'a>, Sitio)>,
     por_citar: Vec<(ObjectId, Nombre<'a>, Sitio)>,
     mirados: usize,
@@ -242,8 +232,7 @@ impl<'a> Busqueda<'a> {
         }
     }
 
-    /// Lo que encuentra nuestro dibujo se queda aunque el nombre solo esté en un texto: así nunca falta
-    /// uno que sí se usa. Lo que solo encuentra otro visor, nada más si de veras se usa.
+    /// Lo de nuestro dibujo se queda aunque el nombre solo esté en un texto; lo de otro visor, nada más si de veras se usa.
     fn buscar(
         &mut self,
         contenido: ObjectId,
@@ -262,8 +251,7 @@ impl<'a> Busqueda<'a> {
         self.anotar(contenido, sitio, (categoria, nombre), hallazgos, nuestra);
     }
 
-    /// Lo que nombra una foto que va dentro de un contenido también se busca como en las que van aparte:
-    /// Chrome, su color en la hoja; Firefox, su capa.
+    /// Chrome busca su color en la hoja; Firefox, su capa.
     fn buscar_de_fotos(&mut self, contenido: ObjectId, sitio: Sitio, nombre: &[u8]) {
         let de_foto = self.visores.dentro(sitio, SOLO_CHROME, Clase::Foto, None);
         let hallazgos = self.visores.hallar(de_foto, COLORES, nombre);
@@ -308,7 +296,6 @@ impl<'a> Busqueda<'a> {
         }
     }
 
-    /// Sigue lo que dibuja una entrada y lo que nombra.
     fn usar(
         &mut self,
         contenido: ObjectId,
@@ -337,13 +324,11 @@ impl<'a> Busqueda<'a> {
     }
 }
 
-/// Lo que encuentra nuestro dibujo.
 fn nuestra<'a>(hallazgos: &[Hallazgo<'a>]) -> Option<Option<&'a Object>> {
     let nuestro = hallazgos.iter().find(|uno| uno.quienes[NUESTRO]);
     nuestro.map(|uno| uno.entrada)
 }
 
-/// Formas, tramas, apariencias y letras Type3 que traen su propio diccionario de recursos.
 fn con_recursos_propios(documento: &Document) -> Vec<ObjectId> {
     documento
         .objects
@@ -447,8 +432,7 @@ fn usos_en(documento: &Document, contenido: ObjectId) -> Option<Usos> {
     Some(usos)
 }
 
-/// Junta de más a propósito (también lo que hay en textos): así nunca falta uno que sí se usa. Con cada
-/// nombre, las categorías que lo pueden usar según la operación que le sigue.
+/// Junta de más a propósito, también lo que hay en textos: así nunca falta uno que sí se usa.
 fn nombres_en(contenido: &[u8]) -> BTreeMap<Vec<u8>, u8> {
     let mut nombres = BTreeMap::new();
     for resto in contenido.split(|&byte| byte == b'/').skip(1) {

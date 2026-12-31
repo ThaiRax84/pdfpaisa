@@ -10,7 +10,6 @@ use std::collections::HashSet;
 const OCULTO: i64 = 1 << 1;
 const NO_SE_VE: i64 = 1 << 5;
 
-/// Cómo se ve una anotación y dónde.
 struct Pintura {
     apariencia: ObjectId,
     caja: [f64; 4],
@@ -21,13 +20,11 @@ struct Pintura {
 
 #[derive(Default)]
 pub struct Pintado {
-    /// Cuántos campos decían algo que su dibujo no muestra.
     pub sin_dibujo: usize,
     /// Si algo que se veía puede quedar escondido por su capa.
     pub se_esconde: bool,
 }
 
-/// Vuelve parte de la hoja lo que se ve de cada campo y quita los campos, con su nombre y su valor.
 /// Sin el `AcroForm`, que lleva a las demás páginas, algunos visores no los muestran.
 pub fn pintar(
     documento: &mut Document,
@@ -63,8 +60,7 @@ pub fn pintar(
     Ok(pintado)
 }
 
-/// Una apariencia se dibuja sin mirar lo que nombra su `OC` ni el color de su grupo. En una forma,
-/// Firefox sí los mira: la escondería o la pondría en gris.
+/// Firefox mira el `OC` y el color del grupo de una forma: la escondería o la pondría en gris.
 fn volver_forma(documento: &mut Document, apariencia: ObjectId) {
     let Ok(Object::Stream(flujo)) = documento.get_object(apariencia) else {
         return;
@@ -84,8 +80,7 @@ fn volver_forma(documento: &mut Document, apariencia: ObjectId) {
     }
 }
 
-/// Si una capa esconde ya pintado algo que se veía: la de una anotación solo la mira Firefox, y la de
-/// su dibujo, nada más el nuestro. En la hoja las miran todos.
+/// La capa de una anotación solo la mira Firefox; la de su dibujo, nada más el nuestro. En la hoja las miran todos.
 fn se_esconde(documento: &Document, pintura: &Pintura) -> bool {
     let Ok(Object::Stream(dibujo)) = documento.get_object(pintura.apariencia) else {
         return false;
@@ -110,7 +105,6 @@ fn esta_encendida(documento: &Document, capa: &Object) -> bool {
         })
 }
 
-/// Si en una hoja había a la vista un campo que se podía llenar.
 pub fn se_podia_llenar(documento: &Document, hoja: &Dictionary) -> bool {
     lista(documento, hoja, b"Annots")
         .iter()
@@ -123,8 +117,7 @@ fn campo_de<'a>(documento: &'a Document, anotacion: &'a Object) -> Option<&'a Di
     (nombre(documento, anotacion, b"Subtype") == Some(b"Widget")).then_some(anotacion)
 }
 
-/// Lo que se pinta, de abajo arriba; las anotaciones que quedan, si alguna se va, y cuántos campos
-/// a la vista dicen algo que su dibujo no muestra.
+/// De abajo arriba.
 fn separar(
     documento: &Document,
     hoja: &Dictionary,
@@ -210,7 +203,6 @@ fn pintura(documento: &Document, anotacion: &Dictionary) -> Option<Pintura> {
     })
 }
 
-/// El rectángulo que ocupa la apariencia después de su propia matriz.
 fn caja_dibujada(documento: &Document, forma: &Dictionary) -> Option<[f64; 4]> {
     let [izquierda, abajo, derecha, arriba] = caja(documento, forma.get(b"BBox").ok())?;
     let [a, b, c, d, e, f] = matriz(documento, forma)?;

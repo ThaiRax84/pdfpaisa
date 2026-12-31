@@ -1,4 +1,3 @@
-// Lo que sale de la mesa: descargas, imágenes de las páginas y nombres de archivo.
 const TOPE_PIXELES = 12_000_000;
 const LADO_MAXIMO = 65_535;
 const TIPOS = {

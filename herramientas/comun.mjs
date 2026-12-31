@@ -20,8 +20,7 @@ export const archivos = (carpeta) =>
 
 const sha256 = (datos) => createHash('sha256').update(datos);
 
-// Como Cloudflare con `auto-trailing-slash`: cada archivo tiene una sola dirección, sin
-// `index.html` ni `.html`.
+// Como Cloudflare con `auto-trailing-slash`: una sola dirección, sin `index.html` ni `.html`.
 export const publicados = (carpeta) =>
   new Map(
     archivos(carpeta)

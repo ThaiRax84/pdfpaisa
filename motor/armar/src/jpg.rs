@@ -32,12 +32,10 @@ pub struct Jpg<'a> {
     pub segmentos: Vec<Segmento<'a>>,
     /// Si trae su marca de final; sin ella los visores lo muestran igual.
     pub termina: bool,
-    /// Lo que mide hasta su final.
     pub largo: usize,
 }
 
-/// Los segmentos hasta el fin de la imagen, según el largo que declara cada uno. Lo que venga
-/// después del fin (otra foto, un video) no se toma. `None` si algo no cuadra.
+/// Lo que venga después del fin no se toma. `None` si algo no cuadra.
 pub fn leer(jpg: &[u8]) -> Option<Jpg<'_>> {
     let mut resto = jpg.strip_prefix(&[0xFF, INICIO])?;
     let mut segmentos = Vec::new();
@@ -90,14 +88,12 @@ fn marca(datos: &[u8]) -> Option<(u8, &[u8])> {
     Some((datos[relleno], &datos[relleno + 1..]))
 }
 
-/// Dentro de la imagen comprimida, un `FF` solo va antes de `00`, de un reinicio o de más relleno;
-/// si no, abre la marca que la cierra.
+/// Un `FF` solo va antes de `00`, de un reinicio o de más relleno; si no, cierra la imagen.
 fn fin_de_comprimido(datos: &[u8]) -> usize {
     let es_marca = |a, b| (a == 0xFF) & (b != 0x00) & (b != 0xFF) & !(0xD0..=0xD7).contains(&b);
     par(datos, 0, es_marca).unwrap_or(datos.len())
 }
 
-/// Las medidas y los componentes de una imagen.
 pub struct Marco<'a> {
     pub ancho: u32,
     pub alto: u32,
@@ -106,8 +102,7 @@ pub struct Marco<'a> {
     progresivo: bool,
 }
 
-/// `None` si no es un JPG de los que `DCTDecode` sabe leer: con un solo marco, antes de la imagen, de
-/// Huffman y de 8 bits.
+/// `None` si no es un JPG que `DCTDecode` sabe leer: un marco, antes de la imagen, Huffman y 8 bits.
 pub fn marco<'a>(segmentos: &[Segmento<'a>]) -> Option<Marco<'a>> {
     let es_marco = |uno: &&Segmento| {
         matches!(uno.codigo, 0xC0..=0xCF) && !matches!(uno.codigo, HUFFMAN | 0xC8 | 0xCC)
@@ -135,14 +130,12 @@ pub fn marco<'a>(segmentos: &[Segmento<'a>]) -> Option<Marco<'a>> {
 /// Lo que un barrido puede pedir: el segmento donde va y su clase y número.
 type Clave = (u8, u8);
 
-/// Una tabla, o el intervalo entre reinicios, y si algún barrido la usa.
 struct Tabla<'a> {
     segmento: usize,
     datos: &'a [u8],
     se_usa: bool,
 }
 
-/// El mismo JPG, sin recomprimir, con solo lo que hace falta para verlo.
 pub fn jpg_sin_datos(jpg: &[u8]) -> Resultado<Vec<u8>> {
     let leido = leer(jpg).ok_or(NO_ES_IMAGEN)?;
     let marco = marco(&leido.segmentos).ok_or(NO_ES_IMAGEN)?;
@@ -186,8 +179,7 @@ fn escribir(jpg: &mut Vec<u8>, codigo: u8, datos: &[u8]) -> Resultado<()> {
     Ok(())
 }
 
-/// Las tablas de la imagen y si se usan: la que se vuelve a definir antes de usarse no hace falta.
-/// `None` si un segmento no cuadra.
+/// La que se redefine antes de usarse no hace falta. `None` si un segmento no cuadra.
 fn tablas<'a>(segmentos: &[Segmento<'a>], marco: &Marco) -> Option<Vec<Tabla<'a>>> {
     let mut tablas = Vec::new();
     let mut vigentes: HashMap<Clave, usize> = HashMap::new();
@@ -275,8 +267,7 @@ fn usadas(barrido: &[u8], marco: &Marco) -> Option<Vec<Clave>> {
     Some(usadas)
 }
 
-/// Lo que dice cómo se guardaron los colores, escrito de nuevo sin nada más. `JFIF` solo hace falta
-/// si contradice a lo demás: hay visores que le hacen más caso.
+/// `JFIF` solo hace falta si contradice a lo demás: hay visores que le hacen más caso.
 fn de_los_colores(segmentos: &[Segmento], marco: &Marco) -> Vec<(u8, Vec<u8>)> {
     let antes = segmentos.iter().take_while(|uno| uno.codigo != BARRIDO);
     let (mut jfif, mut adobe) = (false, None);

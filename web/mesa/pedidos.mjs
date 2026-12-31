@@ -162,7 +162,6 @@ async function aPdf(tipo, bytes, cortes) {
   return ok ? { ok, bytes: salidas[0] } : { ok, error };
 }
 
-// Lo que se suelta entero al vaciar: los bytes, los workers y lo que esté pendiente.
 function crearTaller() {
   const control = new AbortController();
   const corte = control.signal;

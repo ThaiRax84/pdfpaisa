@@ -1,5 +1,4 @@
-// Cuántos bits se miran de una vez: caben casi todos los códigos, y de los cortos, varios. Con más, en
-// los bloques chicos se tarda más en hacer la tabla que en usarla.
+// Cuántos bits se miran de una vez. Con más, en los bloques chicos se tarda más en hacer la tabla que en usarla.
 const JUNTOS: u32 = 10;
 const JUNTOS_DE_DISTANCIA: u32 = 8;
 const JUNTOS_DE_LARGOS: u32 = 7;
@@ -13,11 +12,11 @@ const ORDEN: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-/// Lo que se supo de unos datos comprimidos con Deflate.
 #[derive(Debug, PartialEq)]
 pub enum Recorrido {
-    /// Cuántos bytes hay que leer para inflarlos.
-    Entero { leidos: usize },
+    Entero {
+        leidos: usize,
+    },
     /// Se acaban antes de su final: se leen todos.
     Cortado,
 }
@@ -29,8 +28,7 @@ enum Tropiezo {
 
 use Tropiezo::{MalEscrito, SeAcabo};
 
-/// Busca dónde acaban sin escribir lo que inflan: en una foto grande eso cuesta diez veces más. `None`
-/// si están mal escritos, con las mismas reglas de zlib.
+/// Sin escribir lo que inflan: en una foto grande eso cuesta diez veces más. `None` si están mal escritos, como zlib.
 pub fn recorrer(datos: &[u8]) -> Option<Recorrido> {
     let mut lector = Lector::de(datos);
     match lector.bloques() {
@@ -139,7 +137,6 @@ impl<'a> Lector<'a> {
         Ok(largo.into())
     }
 
-    /// Los códigos de un bloque que trae los suyos.
     fn descripcion(&mut self) -> Result<(Codigos, Codigos), Tropiezo> {
         let de_datos = self.tomar(5)? as usize + 257;
         let de_distancia = self.tomar(5)? as usize + 1;
@@ -255,8 +252,6 @@ impl<'a> Lector<'a> {
     }
 }
 
-/// Lo que dicen los próximos bits: cuántos se gastan, cuántos bytes sueltos traen y el código que
-/// sigue después de ellos.
 #[derive(Clone, Copy)]
 struct Entrada {
     bits: u8,
@@ -264,8 +259,6 @@ struct Entrada {
     sigue: u16,
 }
 
-/// Unos códigos de Huffman: con una tabla para los cortos y, para los largos, cuántos hay de cada
-/// medida y en qué orden van.
 struct Codigos {
     ancho: u32,
     cortos: Vec<(u8, u16)>,
@@ -274,8 +267,7 @@ struct Codigos {
 }
 
 impl Codigos {
-    /// `uno_basta` si se aceptan incompletos cuando solo hay uno, de un bit; en la tabla caben los de
-    /// hasta `juntos` bits.
+    /// `uno_basta` acepta un código incompleto de un bit cuando es el único.
     fn de(largos: &[u8], uno_basta: bool, juntos: u32) -> Result<Self, Tropiezo> {
         let mut cuantos = [0_u16; MAS_LARGO + 1];
         for &largo in largos {
@@ -332,7 +324,6 @@ impl Codigos {
         })
     }
 
-    /// Junta en cada entrada todos los bytes sueltos que quepan.
     fn con_varios(&self) -> Vec<Entrada> {
         (0..self.cortos.len())
             .map(|indice| {

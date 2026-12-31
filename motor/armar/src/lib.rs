@@ -47,7 +47,6 @@ struct Estado {
     /// `None` si ninguna salida que falte la usa.
     fuentes: Vec<Option<Fuente>>,
     salidas: Vec<Salida>,
-    /// La última salida que usa cada archivo.
     ultimas: HashMap<usize, usize>,
     hechas: usize,
     numeracion: Option<Numeracion>,
@@ -55,7 +54,6 @@ struct Estado {
     nombre: Option<String>,
     archivos: Vec<(String, Vec<u8>)>,
     lista: Vec<u8>,
-    /// Lo que hay que avisar de la última salida.
     avisos: Limpieza,
 }
 
@@ -63,8 +61,7 @@ thread_local! {
     static ESTADO: RefCell<Estado> = RefCell::default();
 }
 
-// Sin importaciones no hay azar: se entregan ceros. lopdf lo pide al comprobar contraseñas, para
-// unos bytes que no compara, y este motor nunca cifra. Para cifrar haría falta azar de verdad.
+// Sin importaciones no hay azar: ceros. lopdf los pide al comprobar contraseñas, en bytes que no compara, y este motor nunca cifra.
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(
     destino: *mut u8,
@@ -137,8 +134,7 @@ pub extern "C" fn agregar_pixeles(puntero: *const u8, largo: usize, ancho: u32, 
     })
 }
 
-/// Si alguna de las hojas elegidas trae un campo que se podía llenar. Se pregunta antes de exportar,
-/// que suelta los archivos.
+/// Se pregunta antes de exportar, que suelta los archivos.
 #[unsafe(no_mangle)]
 pub extern "C" fn formularios() -> i32 {
     con_estado(|estado| {
@@ -239,7 +235,6 @@ pub extern "C" fn dudas() -> i32 {
     con_estado(|estado| Ok(usize::from(estado.avisos.dudas)))
 }
 
-/// Cuántos campos de la última salida decían algo que su dibujo no muestra.
 #[unsafe(no_mangle)]
 pub extern "C" fn campos_sin_dibujo() -> i32 {
     con_estado(|estado| Ok(estado.avisos.campos_sin_dibujo))
@@ -278,7 +273,6 @@ fn una_salida(estado: &mut Estado, esta: usize) -> Resultado<(Vec<u8>, Limpieza)
     Ok((bytes, avisos))
 }
 
-/// Lo último que se exportó o empacó.
 #[unsafe(no_mangle)]
 pub extern "C" fn salida() -> *const u8 {
     ESTADO.with_borrow(|estado| estado.lista.as_ptr())

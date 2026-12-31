@@ -71,28 +71,22 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
     b"<?xpacket",
 ];
 
-/// Lo que se sabe de los archivos de donde salió un documento.
 #[derive(Default)]
 pub struct Antes {
-    /// Las hojas de los que piden volver a dibujar sus campos.
     pub por_redibujar: HashSet<ObjectId>,
     pub recursos: Habia,
 }
 
-/// Lo que hay que saber de un documento ya limpio.
 #[derive(Debug, Default, PartialEq)]
 pub struct Limpieza {
-    /// Si quedó un contenido que no se pudo leer y que conserva todos sus recursos, porque no se
-    /// sabe cuáles usa.
+    /// Conserva todos sus recursos porque no se sabe cuáles usa.
     pub conserva_de_mas: bool,
     /// Si quedó un contenido, una forma, una letra o una foto que no se pudo leer.
     pub dudas: bool,
-    /// Campos que decían algo que su dibujo no muestra.
     pub campos_sin_dibujo: usize,
 }
 
-/// Deja en el documento solo lo que se ve en `paginas`. De las que estaban `por_redibujar` se avisa
-/// si sus campos muestran algo distinto de lo que dicen.
+/// De las que estaban `por_redibujar` se avisa si sus campos muestran algo distinto de lo que dicen.
 pub fn limpiar(
     documento: &mut Document,
     paginas: &[ObjectId],
@@ -142,8 +136,7 @@ pub fn limpiar(
     })
 }
 
-/// Si lo que se dibuja en una hoja lleva a un objeto que no existe, o si donde va un contenido o una
-/// forma hay un diccionario: así deja lopdf un flujo mal escrito.
+/// Así deja lopdf un flujo mal escrito: un diccionario donde va un contenido o una forma.
 pub fn falta_algo(documento: &Document, paginas: &[ObjectId], fuera: ObjectId) -> bool {
     let sin_dibujo = |objeto: &Object| resolver(documento, objeto).as_dict().is_ok();
     let mut vistos: HashSet<ObjectId> = paginas.iter().copied().chain([fuera]).collect();
@@ -185,8 +178,7 @@ pub fn falta_algo(documento: &Document, paginas: &[ObjectId], fuera: ObjectId) -
     false
 }
 
-/// Si algo de `objetos` apunta a `fuera`, que es a donde lleva lo que no salió. Las propiedades de un
-/// contenido no cuentan: no se dibujan.
+/// Las propiedades de un contenido no cuentan: no se dibujan.
 fn lleva_fuera(objetos: &[&Object], fuera: ObjectId) -> bool {
     let es_fuera = |objeto: &Object| objeto.as_reference().is_ok_and(|id| id == fuera);
     let (mut todas, mut de_propiedades) = (0, 0);
@@ -397,7 +389,6 @@ pub fn se_dibuja(documento: &Document, flujo: &Stream) -> bool {
     flujo.dict.has(b"PatternType") || nombre(documento, &flujo.dict, b"Subtype") == Some(b"Form")
 }
 
-/// Los dibujos de las anotaciones de una hoja, en todos sus estados.
 pub fn apariencias(documento: &Document, pagina: ObjectId) -> Vec<ObjectId> {
     let Ok(hoja) = documento.get_dictionary(pagina) else {
         return Vec::new();
@@ -445,7 +436,7 @@ fn nuevo_arbol(documento: &mut Document, paginas: &[ObjectId]) -> Option<ObjectI
         .ok()
 }
 
-/// Deja en `documento` solo lo que se alcanza desde `raiz`, con pila y sin recursión.
+/// Con pila y sin recursión.
 fn barrer(documento: &mut Document, raiz: ObjectId, sobrantes: &HashSet<ObjectId>) {
     let mut vivos = BTreeMap::new();
     let mut pendientes = vec![raiz];
@@ -525,8 +516,7 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-/// Limpia lo que cada contenido trae dentro: sus comentarios y sus imágenes. Dice si hubo algo que no
-/// se entendió.
+/// Dice si hubo algo que no se entendió.
 fn limpiar_contenidos(documento: &mut Document, paginas: &[ObjectId], lecturas: &Lecturas) -> bool {
     let leidos = lecturas
         .iter()
@@ -610,8 +600,7 @@ fn van_partidos(
     })
 }
 
-/// Quita los datos de las fotos y los bytes que siguen al final de cada flujo; dice si alguno no se
-/// entendió y quedó como estaba.
+/// Dice si alguno no se entendió y quedó como estaba.
 fn limpiar_flujos(documento: &mut Document) -> bool {
     let ids: Vec<ObjectId> = documento.objects.keys().copied().collect();
     let de_jbig2 = compartidos_de_jbig2(documento);
@@ -721,8 +710,7 @@ fn foto_limpia(
     }
 }
 
-/// Busca las firmas en toda la imagen, sin leer segmentos ni cajas: un error de los que la limpian
-/// no la engaña.
+/// Sin leer segmentos ni cajas: un error de los que la limpian no la engaña.
 fn imagen_con_datos(documento: &Document, flujo: &Stream) -> bool {
     let Some(filtros) = filtros(documento, flujo) else {
         return true;

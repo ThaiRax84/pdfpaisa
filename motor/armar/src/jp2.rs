@@ -2,8 +2,7 @@ use crate::lectura::par;
 use crate::palabras::en_blanco;
 use std::collections::HashMap;
 
-// Una caja: su largo en cuatro bytes, su tipo en otros cuatro y, si el largo es 1, el de verdad en
-// los ocho que siguen.
+// Largo en cuatro bytes, tipo en cuatro y, si el largo es 1, el de verdad en los ocho que siguen.
 const TIPO: usize = 4;
 const CORTA: usize = 8;
 const LARGA: usize = 16;
@@ -38,8 +37,7 @@ const PARTE: u16 = 0xFF90;
 const DATOS: u16 = 0xFF93;
 const FIN: u16 = 0xFFD9;
 
-/// El JPEG 2000 con solo lo que hace falta para verlo: su cabecera y la imagen comprimida, sin
-/// comentarios. `None` si no se entiende.
+/// `None` si no se entiende.
 pub fn jp2_sin_datos(jp2: &[u8]) -> Option<Vec<u8>> {
     if jp2.starts_with(SIN_CAJAS) {
         return imagen_limpia(jp2);
@@ -64,7 +62,6 @@ pub fn jp2_sin_datos(jp2: &[u8]) -> Option<Vec<u8>> {
     Some(partes.concat())
 }
 
-/// El tipo y los datos de cada caja.
 fn cajas(datos: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     let mut cajas = Vec::new();
     let mut resto = datos;
@@ -77,7 +74,6 @@ fn cajas(datos: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     Some(cajas)
 }
 
-/// Lo que mide el encabezado de la primera caja y lo que mide toda.
 fn medida(datos: &[u8]) -> Option<(usize, usize)> {
     let escrito = u32::from_be_bytes(*datos.first_chunk()?);
     datos.get(TIPO..CORTA)?;
@@ -138,8 +134,7 @@ fn largo_de_paleta(datos: &[u8]) -> Option<usize> {
     Some(3 + columnas + en_dos(datos, 0)? * de_cada_color.sum::<usize>())
 }
 
-/// Un espacio por su número o un perfil de color. `Some(None)` si es de otra clase, que solo entiende
-/// quien la hizo.
+/// `Some(None)` si es de otra clase, que solo entiende quien la hizo.
 fn color_limpio(datos: &[u8]) -> Option<Option<&[u8]>> {
     const ANTES: usize = 3;
     const LAB: usize = 14;
@@ -165,7 +160,6 @@ struct Segmento<'a> {
 }
 
 impl<'a> Segmento<'a> {
-    /// El que está al principio de `datos` y lo que sigue.
     fn primero(datos: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let largo = en_dos(datos, 2)?.checked_add(2)?;
         let (suyo, cola) = datos.split_at_checked(largo)?;
@@ -182,14 +176,11 @@ impl<'a> Segmento<'a> {
     }
 }
 
-/// Lo que dice la cabecera de la imagen y hace falta para saber si lo demás cuadra.
 #[derive(Default)]
 struct Medidas {
     componentes: usize,
     pedazos: usize,
-    /// El mayor número de niveles de los que se han dicho.
     niveles: usize,
-    /// El mayor número de pasos de cuantización.
     pasos: usize,
 }
 
@@ -294,8 +285,7 @@ fn imagen_limpia(datos: &[u8]) -> Option<Vec<u8>> {
     Some(limpia)
 }
 
-/// Copia la parte con la que empieza `datos` y entrega lo que sigue. `partes` lleva la cuenta de las
-/// que ya salieron de cada pedazo de la imagen.
+/// `partes` lleva la cuenta de las que ya salieron de cada pedazo.
 fn parte_limpia<'a>(
     datos: &'a [u8],
     medidas: &mut Medidas,
@@ -325,8 +315,7 @@ fn parte_limpia<'a>(
     let cabeza = datos.len() - resto.len();
     let quitados = cabeza - (limpia.len() - inicio);
     let dicho = en_cuatro(datos, SU_LARGO)?;
-    // Entre los datos nunca aparece la marca del final. Sin un largo que sirva, porque dice que llega
-    // hasta el final o porque la imagen está cortada, acaban en ella o donde se acabe todo.
+    // Sin un largo que sirva, los datos acaban en la marca del final o donde se acabe todo: esa marca no aparece entre ellos.
     let hasta = Some(dicho).filter(|dicho| (cabeza..=datos.len()).contains(dicho));
     let es_el_final = |a, b| (a == FIN.to_be_bytes()[0]) & (b == FIN.to_be_bytes()[1]);
     let marca = par(&datos[..hasta.unwrap_or(datos.len())], cabeza, es_el_final);

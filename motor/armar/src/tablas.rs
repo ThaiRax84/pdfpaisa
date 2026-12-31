@@ -18,7 +18,7 @@ const TRAS_LAS_CIFRAS: &str = "\
     U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e \
     f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde";
 
-/// Tramos de códigos seguidos: desde cuál y los nombres. Gana el primero que tenga el código.
+/// Gana el primero que tenga el código.
 type Tabla = &'static [(u8, &'static str)];
 
 const STANDARD: Tabla = &[

@@ -172,12 +172,10 @@ fn lugar(numeracion: &Numeracion, hoja: &Hoja, largo: f64) -> (f64, f64) {
     (x, y)
 }
 
-/// Una línea de texto ya colocada sobre la hoja vista.
 struct Trazo {
     texto: Vec<u8>,
     tamano: f64,
     gris: f64,
-    /// Dónde empieza la línea y hacia dónde corre.
     matriz: [f64; 6],
 }
 
@@ -201,7 +199,6 @@ fn en_diagonal(texto: Vec<u8>, pedido: f64, hoja: &Hoja) -> Trazo {
     }
 }
 
-/// El largo de la línea con letra de un punto.
 fn ancho_de(texto: &[u8]) -> f64 {
     let milesimas = texto
         .iter()
@@ -248,13 +245,11 @@ fn byte_winansi(letra: char) -> Resultado<u8> {
     })
 }
 
-/// Con qué nombres quedaron la letra y la transparencia, si la hay, en los recursos de una hoja.
 struct Nombres {
     letra: Vec<Vec<u8>>,
     transparencia: Vec<Vec<u8>>,
 }
 
-/// Los objetos que todas las hojas de una pasada usan en común.
 struct Sellador {
     agregador: Agregador,
     letra: ObjectId,
@@ -292,7 +287,6 @@ impl Sellador {
         self.agregador.agregar(documento, pagina, dibujo, recursos)
     }
 
-    /// Una copia de los recursos de la hoja, con la letra y la transparencia agregadas.
     fn recursos_para(
         &self,
         documento: &Document,

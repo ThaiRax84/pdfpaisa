@@ -20,8 +20,7 @@ type Destinos = HashMap<Vec<u8>, Object>;
 pub struct Fuente {
     documento: Document,
     paginas: Vec<ObjectId>,
-    /// Sus hojas y las anotaciones de todas: en cada salida solo pasan las de las hojas elegidas.
-    /// Se juntan una vez porque un archivo puede dividirse en miles de salidas.
+    /// Se juntan una vez: un archivo puede dividirse en miles de salidas.
     apartables: HashSet<ObjectId>,
     /// Los flujos que no se pudo comprobar dónde acaban.
     dudosos: HashSet<ObjectId>,
@@ -36,7 +35,6 @@ pub struct Eleccion {
 pub struct Armado {
     pub documento: Document,
     pub paginas: Vec<ObjectId>,
-    /// Si dejó fuera alguna hoja de un archivo que sí usa.
     pub faltan_hojas: bool,
     /// Si una hoja elegida no está en su archivo: sale en blanco.
     pub faltan_en_el_archivo: bool,
@@ -309,8 +307,7 @@ pub fn armar(
     validar(fuentes, elegidas)?;
     let mut documento = Document::with_version("1.7");
     let raiz = documento.new_object_id();
-    // Números que nunca se definen: a uno apunta lo que llevaba a una página que no sale, y al otro
-    // lo que ya no estaba en su archivo.
+    // Uno apunta a una página que no sale y el otro a lo que ya no estaba en su archivo.
     let fuera = documento.new_object_id();
     let ausente = documento.new_object_id();
     let paginas: Vec<ObjectId> = elegidas.iter().map(|_| documento.new_object_id()).collect();
@@ -433,8 +430,7 @@ struct Hoja {
     giro: i64,
 }
 
-/// Lo que un objeto es para quien lo cita. El mismo puede ser la hoja o la nota de unos y los
-/// recursos de otros, y en cada papel se copia y se limpia distinto: cada uno lleva su copia.
+/// El mismo objeto puede ser hoja o nota de unos y recursos de otros, y en cada papel se copia distinto.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Papel {
     Cualquiera,
@@ -627,8 +623,7 @@ impl<'a> Copia<'a> {
 
     fn copia_de(&mut self, objeto: &Object) -> Object {
         match objeto {
-            // Un campo trae en `Kids` sus demás casillas, que pueden estar en páginas que no
-            // salen. Nada más de lo que alcanza una página usa esa clave.
+            // Las demás casillas pueden estar en páginas que no salen: solo usa `Kids` lo que alcanza una página.
             Object::Dictionary(diccionario) => {
                 let mut diccionario = diccionario.clone();
                 diccionario.remove(b"Kids");
@@ -638,7 +633,6 @@ impl<'a> Copia<'a> {
         }
     }
 
-    /// De lo que sirve de recursos salen solo sus categorías, sea lo que sea además.
     fn recursos(&mut self, valor: &Object) -> Object {
         if let Object::Reference(id) = valor {
             return self.referencia(*id, Papel::Recursos).into();
@@ -683,7 +677,6 @@ impl<'a> Copia<'a> {
         self.habia.extend(suyos.map(|suyos| (nuevo, vec![suyos])));
     }
 
-    /// Los de una hoja y, después, los de cada uno de sus padres.
     fn anotar_los_de_la_hoja(&mut self, hoja: &Dictionary, nueva: ObjectId) {
         let mut todos = vec![self.nombrados(hoja, None).unwrap_or_default()];
         let mut nodo = hoja;
@@ -704,8 +697,7 @@ impl<'a> Copia<'a> {
         Some((id, self.origen.get_dictionary(id).ok()?))
     }
 
-    /// Los recursos de `dueno`, que se leen una vez si vienen en un objeto aparte o si se dice cuál es
-    /// el suyo.
+    /// Se leen una vez si vienen en un objeto aparte.
     fn nombrados(&mut self, dueno: &Dictionary, id: Option<ObjectId>) -> Option<Rc<Nombrados>> {
         let recursos = dueno.get(b"Resources").ok()?;
         let aparte = recursos.as_reference().ok();
@@ -721,8 +713,7 @@ impl<'a> Copia<'a> {
         nombre(self.origen, letra, b"Subtype") == Some(b"Type3")
     }
 
-    // Solo baja por lo que está escrito dentro del objeto, que el lector ya limita en profundidad;
-    // las referencias esperan su turno en `pendientes`.
+    // El lector ya limita la profundidad de lo escrito; las referencias esperan en `pendientes`.
     fn traducir(&mut self, objeto: &Object) -> Object {
         match objeto {
             Object::Reference(id) => self.referencia(*id, Papel::Cualquiera).into(),
@@ -848,8 +839,7 @@ fn cambiar_de_pagina(anotacion: &mut Object, pagina: ObjectId) {
     }
 }
 
-// lopdf compara cada byte de una cadena literal contra todos los que escapa: con muchos, guardar
-// se vuelve cuadrático. En hexadecimal no escapa nada.
+// lopdf compara cada byte de una cadena literal con todos los que escapa: en hexadecimal no escapa nada.
 fn cadena(bytes: &[u8], formato: StringFormat) -> Object {
     let escapes = bytes
         .iter()

@@ -14,8 +14,7 @@ const CABEZA: &[u8] = b"%PDF-1.7\n";
 const LARGO_DE_UN_VALOR: usize = 4096;
 // Donde se busca el `startxref`: después puede venir basura.
 const COLA: usize = 1024;
-// Lo que llegó a ocupar cada objeto en el PDF con más objetos que se probó, y un tope por si el
-// archivo miente al decir cuántos tiene.
+// Tope por si el archivo miente al decir cuántos objetos tiene.
 const BYTES_POR_OBJETO: usize = 3300;
 const VECES_LO_QUE_PESA: usize = 150;
 // Para que muchos archivos chicos no pidan cada uno lo suyo.
@@ -27,8 +26,7 @@ pub struct Cargado {
     pub dudosos: HashSet<ObjectId>,
 }
 
-/// Abre un PDF. lopdf deja fuera, sin avisar, lo que no encuentra donde dice el índice: si algo
-/// citado falta y sí está en los bytes, se abre de nuevo con un índice hecho aquí.
+/// lopdf deja fuera, sin avisar, lo que el índice no encuentra: si está en los bytes, se abre con un índice hecho aquí.
 pub fn cargar(bytes: &[u8]) -> Resultado<Cargado> {
     apartar(bytes);
     let mut primera = abrir(bytes);
@@ -87,8 +85,7 @@ fn clasificar(error: Error) -> i32 {
     }
 }
 
-/// lopdf no sigue las referencias del diccionario de cifrado ni entiende el filtro `Crypt`: en vez
-/// de fallar entrega basura.
+/// lopdf no sigue las referencias del diccionario de cifrado ni entiende el filtro `Crypt`: entrega basura.
 fn mal_descifrado(documento: &Document, bytes: &[u8]) -> bool {
     let con_su_filtro = documento.objects.values().any(|objeto| {
         objeto.as_stream().is_ok_and(|flujo| {
@@ -124,7 +121,6 @@ fn sin_largo(documento: &Document, objeto: &Object) -> bool {
     })
 }
 
-/// Un flujo como está escrito: dónde empieza su contenido y qué largo dice tener.
 struct Escrito {
     inicio: usize,
     largo: Option<usize>,
@@ -143,7 +139,6 @@ impl Escrito {
         }
     }
 
-    /// El flujo del objeto que sigue en `desde`, si es uno.
     fn en(bytes: &[u8], desde: usize, numero: impl Fn(ObjectId) -> Option<usize>) -> Option<Self> {
         let resto = &bytes[desde..];
         let palabra = Trozos::de(resto)
@@ -152,15 +147,13 @@ impl Escrito {
             .then(|| Self::tras(bytes, desde..desde + palabra.end, numero))
     }
 
-    /// Dónde acaba según su largo, si ahí está su final.
     fn fin_dicho(&self, bytes: &[u8]) -> Option<usize> {
         let fin = self.inicio.checked_add(self.largo?)?;
         let sigue = bytes.get(tras_renglon(bytes, fin)..)?;
         sigue.starts_with(b"endstream").then_some(fin)
     }
 
-    /// Si dice un largo que se queda antes de `fin` y lo que sigue no es solo espacio: un lector que
-    /// le crea no ve esos bytes.
+    /// Un lector que cree un largo corto no ve los bytes que siguen, si no son solo espacio.
     fn dice_menos(&self, bytes: &[u8], fin: usize) -> bool {
         let sobra = self
             .largo
@@ -168,8 +161,7 @@ impl Escrito {
         sobra.is_some_and(|sobra| !en_blanco(sobra))
     }
 
-    /// Dónde acaba sin contar con su largo: en lo primero que lo cierre o que empiece otro objeto. Es
-    /// seguro si lo que encontró es su propio final.
+    /// Es seguro solo si lo que encontró es su propio final.
     fn fin_a_la_vista(&self, bytes: &[u8]) -> (usize, bool) {
         let inicio = self.inicio;
         let mut desde = inicio;
@@ -222,17 +214,16 @@ fn largo_dicho(diccionario: &[u8], numero: impl Fn(ObjectId) -> Option<usize>) -
     }
     match dicho.as_slice() {
         [id, generacion, b"R", ..] => numero((
-            natural(id)?.try_into().ok()?,
-            natural(generacion)?.try_into().ok()?,
+            numero_inicial(id)?.try_into().ok()?,
+            numero_inicial(generacion)?.try_into().ok()?,
         )),
         dicho => {
             let escrito = dicho.first()?;
-            natural(escrito.strip_prefix(b"+").unwrap_or(escrito))
+            numero_inicial(escrito.strip_prefix(b"+").unwrap_or(escrito))
         }
     }
 }
 
-/// Lo que sigue al fin de renglón que hay en `desde`; si no hay, el mismo lugar.
 fn tras_renglon(bytes: &[u8], desde: usize) -> usize {
     let resto = bytes.get(desde..).unwrap_or_default();
     let espacios = resto
@@ -246,16 +237,13 @@ fn tras_renglon(bytes: &[u8], desde: usize) -> usize {
     }
 }
 
-/// Dónde acaba `datos` sin su último fin de renglón, sin pasar de `inicio`.
 fn antes_del_renglon(datos: &[u8], inicio: usize) -> usize {
     let datos = datos.strip_suffix(b"\n").unwrap_or(datos);
     let datos = datos.strip_suffix(b"\r").unwrap_or(datos);
     datos.len().max(inicio)
 }
 
-/// Deja en cada flujo solo lo que hay hasta su final. lopdf cree el largo que dice cada uno aunque
-/// pase por encima de otro objeto, y lo deja vacío si no lo sabe. Devuelve los que no se pudo
-/// comprobar dónde acaban.
+/// lopdf cree el largo aunque pase por encima de otro objeto, y deja el flujo vacío si no lo sabe.
 fn revisar_flujos(documento: &mut Document, bytes: &[u8]) -> HashSet<ObjectId> {
     let lugares = lugares_del_indice(&documento.reference_table);
     let mut dudosos = HashSet::new();
@@ -285,7 +273,6 @@ fn revisar_flujos(documento: &mut Document, bytes: &[u8]) -> HashSet<ObjectId> {
     dudosos
 }
 
-/// Dónde dice el índice que empieza cada objeto.
 fn lugares_del_indice(indice: &Xref) -> BTreeSet<usize> {
     let entradas = indice.entries.values();
     entradas
@@ -308,12 +295,11 @@ fn largo_aparte(documento: &Document, id: ObjectId) -> Option<usize> {
     usize::try_from(documento.get_object(id).ok()?.as_i64().ok()?).ok()
 }
 
-/// El objeto que empieza en `lugar` y dónde sigue lo que trae.
 fn objeto_en(bytes: &[u8], lugar: usize) -> Option<(ObjectId, usize)> {
     let resto = bytes.get(lugar..)?;
     let mut trozos = Trozos::de(resto);
-    let numero = natural(&resto[trozos.next()?])?.try_into().ok()?;
-    let generacion = natural(&resto[trozos.next()?])?.try_into().ok()?;
+    let numero = numero_inicial(&resto[trozos.next()?])?.try_into().ok()?;
+    let generacion = numero_inicial(&resto[trozos.next()?])?.try_into().ok()?;
     let palabra = trozos.next()?;
     (resto[palabra.clone()] == *b"obj").then_some(((numero, generacion), lugar + palabra.end))
 }
@@ -326,15 +312,14 @@ fn poner_contenido(documento: &mut Document, id: ObjectId, contenido: &[u8]) {
         }
         _ => return,
     }
-    for (miembro, objeto) in miembros(documento, id) {
+    for (miembro, objeto) in objetos_comprimidos(documento, id) {
         if !borrado(&documento.reference_table, miembro) {
             documento.objects.entry(miembro).or_insert(objeto);
         }
     }
 }
 
-/// Los objetos que trae comprimidos un flujo de objetos.
-fn miembros(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object> {
+fn objetos_comprimidos(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object> {
     match documento.get_object(flujo) {
         Ok(Object::Stream(flujo)) if flujo.dict.has_type(b"ObjStm") => {
             ObjectStream::new_with_limit(flujo, Some(DEFAULT_MAX_DECOMPRESSED_SIZE))
@@ -345,13 +330,11 @@ fn miembros(documento: &Document, flujo: ObjectId) -> BTreeMap<ObjectId, Object>
     }
 }
 
-/// Pide de una vez al navegador lo que el PDF ocupará ya abierto y armado, según los objetos que dice
-/// tener. El reparto lo pide de 64 KB en 64 KB, y cada pedido cuesta más mientras más hay: con miles
-/// de objetos se iba casi todo el tiempo en eso. Lo que aquí se suelta queda libre para lo que sigue.
+/// El navegador entrega la memoria de 64 KB en 64 KB: con miles de objetos se iba el tiempo en eso.
 fn apartar(bytes: &[u8]) {
     let objetos = indice_anunciado(bytes).and_then(|indice| {
         let dicho = &indice[buscar(indice, b"/Size")? + 5..];
-        natural(dicho.trim_ascii_start())
+        numero_inicial(dicho.trim_ascii_start())
     });
     let de_objetos = objetos.unwrap_or(0).saturating_mul(BYTES_POR_OBJETO);
     let tope = bytes.len().saturating_mul(VECES_LO_QUE_PESA);
@@ -372,24 +355,21 @@ fn indice_en_su_lugar(bytes: &[u8]) -> bool {
     })
 }
 
-/// Lo que hay donde el PDF dice que está su índice.
 fn indice_anunciado(bytes: &[u8]) -> Option<&[u8]> {
     let bytes = &bytes[buscar(bytes, b"%PDF-")?..];
     let cola = &bytes[bytes.len().saturating_sub(COLA)..];
     let anuncio = cola.windows(9).rposition(|nueve| nueve == b"startxref")?;
-    let lugar = natural(cola[anuncio + 9..].trim_ascii_start())?;
+    let lugar = numero_inicial(cola[anuncio + 9..].trim_ascii_start())?;
     Some(bytes.get(lugar..)?.trim_ascii_start())
 }
 
-/// El número con el que empieza `datos`.
-fn natural(datos: &[u8]) -> Option<usize> {
+fn numero_inicial(datos: &[u8]) -> Option<usize> {
     let fin = datos.iter().position(|byte| !byte.is_ascii_digit());
     let cifras = &datos[..fin.unwrap_or(datos.len())];
     std::str::from_utf8(cifras).ok()?.parse().ok()
 }
 
-/// Lo que da por borrado el último índice que hay en los bytes, sin contar lo que se volvió a definir
-/// después de él.
+/// Sin contar lo que se volvió a definir después del último índice.
 fn borrados_en(bytes: &[u8], definiciones: &[Definicion]) -> HashSet<u32> {
     let mut lugar = None;
     let mut desde = 0;
@@ -430,8 +410,7 @@ fn borrado(indice: &Xref, id: ObjectId) -> bool {
     }
 }
 
-/// Lo que se citó y no se cargó, sin contar lo borrado ni el diccionario de cifrado, que lopdf quita
-/// después de usarlo.
+/// lopdf quita el diccionario de cifrado después de usarlo.
 fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
     let cifrado = documento.encryption_state.as_ref();
     let cifrado = cifrado.and_then(|estado| estado.encrypt_object_id());
@@ -448,7 +427,6 @@ fn faltan(documento: &Document) -> BTreeSet<ObjectId> {
     faltan
 }
 
-/// Lo que se supo del PDF con el índice que traía.
 #[derive(Default)]
 struct Anterior {
     hojas: usize,
@@ -484,7 +462,6 @@ impl Anterior {
     }
 }
 
-/// Dónde está escrito `N G obj` y lo que sigue, hasta la definición siguiente.
 struct Definicion {
     id: ObjectId,
     lugar: usize,
@@ -530,15 +507,14 @@ fn definiciones(bytes: &[u8]) -> Vec<Definicion> {
 fn numeros_sueltos(bytes: &[u8]) -> HashMap<ObjectId, usize> {
     lugares_de_objeto(bytes)
         .filter_map(|aqui| {
-            let numero = natural(bytes[aqui + 3..].trim_ascii_start())?;
+            let numero = numero_inicial(bytes[aqui + 3..].trim_ascii_start())?;
             let (id, _) = encabezado(&bytes[..aqui])?;
             Some((id, numero))
         })
         .collect()
 }
 
-/// El número y la generación con los que acaba `antes`, y dónde empiezan. Solo valen al principio
-/// de un renglón o después de otro objeto o flujo: en medio de un texto no definen nada.
+/// Solo valen al principio de un renglón o después de otro objeto: en medio de un texto no definen nada.
 fn encabezado(antes: &[u8]) -> Option<(ObjectId, usize)> {
     let (id, resto) = identidad(antes)?;
     let margen = resto.trim_ascii_end();
@@ -550,7 +526,6 @@ fn encabezado(antes: &[u8]) -> Option<(ObjectId, usize)> {
     en_su_lugar.then_some((id, resto.len()))
 }
 
-/// El número y la generación con los que acaba `antes`, y lo que hay antes de ellos.
 fn identidad(antes: &[u8]) -> Option<(ObjectId, &[u8])> {
     let (generacion, resto) = numero_al_final(antes.trim_ascii_end())?;
     let sin_espacio = resto.trim_ascii_end();
@@ -571,8 +546,7 @@ fn numero_al_final(datos: &[u8]) -> Option<(u32, &[u8])> {
     Some((numero, resto))
 }
 
-/// Una copia con un índice nuevo al final, donde manda la última definición de cada objeto. `None`
-/// si no quedó mejor que lo que había.
+/// `None` si la copia no quedó mejor que lo que había.
 fn reconstruir(
     bytes: &[u8],
     anterior: &Anterior,
@@ -615,8 +589,7 @@ fn reconstruir(
         .collect();
     let faltan_aun = faltan(documento);
     if sin_cargar.iter().any(|una| faltan_aun.contains(&una.id)) {
-        // Están donde dice el índice nuevo: lo que lopdf no entiende es cómo están escritos. Enmendar
-        // borra el largo de cada flujo: antes se compara con lo que trae.
+        // Enmendar borra el largo de cada flujo: antes se compara con lo que trae.
         let dice_menos = |una: &Definicion| {
             let desde = CABEZA.len() + una.cuerpo.start;
             Escrito::en(&copia, desde, |id| largo_aparte(documento, id)).is_some_and(|escrito| {
@@ -658,8 +631,7 @@ fn reconstruir(
     None
 }
 
-/// Los flujos que traen dentro un objeto que se cita y no está: sin un índice que diga dónde empieza
-/// cada uno, el largo de ese flujo pudo pasarle por encima.
+/// Sin un índice, el largo de ese flujo pudo pasarle por encima al objeto citado que no está.
 fn con_un_perdido(documento: &Document) -> Vec<ObjectId> {
     let perdidos = faltan(documento);
     if perdidos.is_empty() {
@@ -692,7 +664,6 @@ fn lugares_de_objeto(bytes: &[u8]) -> impl Iterator<Item = usize> {
     })
 }
 
-/// El índice y el `trailer` que van al final de la copia.
 fn indice(
     copia: &[u8],
     anterior: &Anterior,
@@ -763,8 +734,7 @@ fn referencia(escrita: &[u8]) -> Option<ObjectId> {
     (partes.next() == Some("R")).then_some(id)
 }
 
-/// Borra de un objeto lo que hace que lopdf lo deje fuera entero y los visores se saltan: palabras
-/// sueltas entre sus claves y el largo de su flujo, que se vuelve a medir.
+/// lopdf lo deja fuera entero, y los visores se lo saltan, si hay palabras sueltas entre las claves o el largo no cuadra.
 fn enmendar(cuerpo: &mut [u8]) {
     let mut borrar: Vec<Range<usize>> = Vec::new();
     let mut largo: Vec<Range<usize>> = Vec::new();
@@ -804,7 +774,7 @@ fn poner_los_mas_nuevos(
     let mut por_lugar: Vec<&Definicion> = ultimas.values().collect();
     por_lugar.sort_by_key(|una| una.lugar);
     for flujo in por_lugar {
-        for (id, objeto) in miembros(documento, flujo.id) {
+        for (id, objeto) in objetos_comprimidos(documento, flujo.id) {
             let hay_otro = ultimas
                 .get(&id.0)
                 .is_some_and(|otra| otra.lugar > flujo.lugar);

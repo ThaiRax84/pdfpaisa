@@ -31,9 +31,7 @@ pub struct Limpio {
     pub desde: usize,
 }
 
-/// El flujo sin los bytes que siguen al final de sus datos, que ningún lector muestra: `Some(None)`
-/// si no trae ninguno y `None` si no se pudo saber. Lo que sobra en un filtro de adentro solo se
-/// quita soltando los de afuera.
+/// `Some(None)` si no sobra nada y `None` si no se pudo saber. Lo de un filtro de adentro se quita soltando los de afuera.
 pub fn sin_sobras(
     documento: &Document,
     flujo: &Stream,
@@ -63,7 +61,6 @@ pub fn sin_sobras(
     Some(limpio)
 }
 
-/// Dónde acaban los datos que lee un filtro.
 enum Final {
     /// Donde lo dicen ellos mismos.
     Dicho(usize),
@@ -73,8 +70,7 @@ enum Final {
 
 use Final::{Dicho, SinDecir};
 
-/// Dónde acaban los datos con los que empieza `datos`, si lo dicen ellos mismos, aunque siga otra
-/// cosa.
+/// Aunque después siga otra cosa.
 pub fn donde_acaban(filtro: &[u8], parametros: Option<&Dictionary>, datos: &[u8]) -> Option<usize> {
     match filtro {
         b"FlateDecode" | b"Fl" => match recorrer(datos.get(CABEZA_DE_ZLIB..)?)? {
@@ -91,7 +87,6 @@ pub fn donde_acaban(filtro: &[u8], parametros: Option<&Dictionary>, datos: &[u8]
     }
 }
 
-/// Lo que mide la suma que va detrás de los datos de un filtro.
 pub fn largo_de_suma(filtro: &[u8]) -> usize {
     if es_flate(filtro) { LARGO_DE_SUMA } else { 0 }
 }
@@ -129,8 +124,7 @@ fn final_de(filtro: &[u8], parametros: Option<&Dictionary>, datos: &[u8]) -> Opt
     }
 }
 
-/// Comprobar la suma del final pide inflar todo, que tarda el doble que buscarlo: si después de los
-/// datos va justo lo que mide, se deja.
+/// Comprobar la suma pide inflar todo y tarda el doble: si después va justo lo que mide, se deja.
 fn inflados(datos: &[u8]) -> Option<Cow<'_, [u8]>> {
     if datos.len() <= CABEZA_DE_ZLIB {
         return Some(Cow::Borrowed(datos));
@@ -251,8 +245,7 @@ fn fin_de_brotli(datos: &[u8]) -> Option<usize> {
     (se_lee(datos) && !se_lee(sin_uno)).then_some(datos.len())
 }
 
-/// Un fax acaba con dos cierres seguidos en el modo de dos dimensiones y con seis en los otros, que
-/// con K positiva traen además un uno cada uno. Sin ellos solo se sabría leyendo sus renglones.
+/// Dos cierres seguidos en dos dimensiones y seis en los otros; con K positiva, un uno en cada uno.
 fn fin_de_fax(datos: &[u8], k: i64) -> Option<usize> {
     let al_final = if k < 0 { 2 } else { 6 };
     let de_mas = usize::from(k > 0);
@@ -278,7 +271,6 @@ fn fin_de_fax(datos: &[u8], k: i64) -> Option<usize> {
     None
 }
 
-/// Una imagen JBIG2 sin comentarios ni nada después de su último segmento.
 fn segmentos(datos: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut quedan: Vec<&[u8]> = Vec::new();
     let mut pagina = None;
@@ -307,12 +299,10 @@ fn segmentos(datos: &[u8]) -> Option<Cow<'_, [u8]>> {
 struct Segmento {
     tipo: u8,
     pagina: usize,
-    /// Con su encabezado.
     largo: usize,
 }
 
 impl Segmento {
-    /// El que está al principio de `datos`.
     fn primero(datos: &[u8]) -> Option<Self> {
         let numero = en_cuatro(datos, 0)?;
         let banderas = *datos.get(4)?;
