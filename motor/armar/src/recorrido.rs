@@ -4,6 +4,7 @@ use crate::errores::QUEDO_ALGO;
 use crate::{comun, lectura};
 use flate2::{Compression, write::ZlibEncoder};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use std::collections::BTreeMap;
 use std::io::Write;
 
 type Hojas<'a> = &'a [(usize, usize, i32)];
@@ -1215,31 +1216,87 @@ fn avisa_de_un_formulario_solo_si_sale_un_campo_que_se_podia_llenar() {
     }
 }
 
-/// Cada categoría con lo que la usa y un recurso que se reconoce por su marca.
-const COSAS: [(&str, &str, &str); 7] = [
-    (
-        "ColorSpace",
-        "/R1 cs",
-        "[/Separation /MARCA /DeviceGray 5 0 R]",
-    ),
-    ("ExtGState", "/R1 gs", "<< /MARCA 1 >>"),
-    ("Font", "/R1 9 Tf", "<< /Subtype /Type1 /BaseFont /MARCA >>"),
-    (
-        "Pattern",
-        "/Pattern cs /R1 scn",
-        "<< /PatternType 2 /MARCA 1 >>",
-    ),
-    (
-        "Properties",
-        "/OC /R1 BDC EMC",
-        "<< /Type /OCG /Name (MARCA) >>",
-    ),
-    ("Shading", "/R1 sh", "<< /ShadingType 2 /MARCA 1 >>"),
-    (
-        "XObject",
-        "/R1 Do",
-        "<< /Subtype /Image /MARCA 1 /Length 1 >>\nstream\nF\nendstream",
-    ),
+/// Un recurso que se reconoce por su marca y lo que lo usa.
+#[derive(Clone, Copy)]
+struct Cosa {
+    categoria: &'static str,
+    usa: &'static str,
+    recurso: &'static str,
+    cita: Option<Cita>,
+}
+
+/// Lo que se usa cuando el recurso no lo nombra el contenido, sino un diccionario.
+#[derive(Clone, Copy)]
+struct Cita {
+    /// Dónde va en los recursos y qué es. `18 0 R` es un flujo que lleva `flujo` en su diccionario.
+    pone: (&'static str, &'static str),
+    flujo: &'static str,
+    /// Los visores que buscan ese nombre: en los recursos de quien lo usa, salvo Chrome (`c`) el color
+    /// de una foto, que lo busca en los de la hoja.
+    buscan: &'static str,
+}
+
+const fn cosa(categoria: &'static str, usa: &'static str, recurso: &'static str) -> Cosa {
+    Cosa {
+        categoria,
+        usa,
+        recurso,
+        cita: None,
+    }
+}
+
+const fn citada(
+    (categoria, recurso): (&'static str, &'static str),
+    usa: &'static str,
+    pone: (&'static str, &'static str),
+    flujo: &'static str,
+    buscan: &'static str,
+) -> Cosa {
+    Cosa {
+        categoria,
+        usa,
+        recurso,
+        cita: Some(Cita {
+            pone,
+            flujo,
+            buscan,
+        }),
+    }
+}
+
+const COLOR: (&str, &str) = ("ColorSpace", "[/Separation /MARCA /DeviceGray 5 0 R]");
+const LETRA: (&str, &str) = ("Font", "<< /Subtype /Type1 /BaseFont /MARCA >>");
+const CAPA: (&str, &str) = ("Properties", "<< /Type /OCG /Name (MARCA) >>");
+const DIBUJO: (&str, &str) = ("XObject", "/Q 18 0 R");
+const MASCARA: (&str, &str) = ("ExtGState", "/Q << /SMask << /G 18 0 R >> >>");
+
+/// Todas las categorías y todos los lugares en que un diccionario nombra un recurso.
+#[rustfmt::skip]
+const COSAS: [Cosa; 24] = [
+    cosa(COLOR.0, "/R1 cs", COLOR.1),
+    cosa("ExtGState", "/R1 gs", "<< /MARCA 1 >>"),
+    cosa(LETRA.0, "/R1 9 Tf", LETRA.1),
+    cosa("Pattern", "/Pattern cs /R1 scn", "<< /PatternType 2 /MARCA 1 >>"),
+    cosa(CAPA.0, "/OC /R1 BDC EMC", CAPA.1),
+    cosa("Shading", "/R1 sh", "<< /ShadingType 2 /MARCA 1 >>"),
+    cosa("XObject", "/R1 Do", "<< /Subtype /Image /MARCA 1 /Length 1 >>\nstream\nF\nendstream"),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Form /Group << /S /Transparency /CS /R1 >>", "F"),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Form /Group << /S /Transparency /CS [/Pattern /R1] >>", "F"),
+    citada(COLOR, "/Q gs", MASCARA, "/Subtype /Form /Group << /S /Transparency /CS /R1 >>", "F"),
+    citada(CAPA, "/Q Do", DIBUJO, "/Subtype /Form /OC /R1", "F"),
+    citada(CAPA, "/Q gs", MASCARA, "/Subtype /Form /OC /R1", "F"),
+    citada(CAPA, "/Q Do", DIBUJO, "/Subtype /Image /OC /R1", "F"),
+    citada(CAPA, "BI /W 1 /H 1 /BPC 8 /CS /G /OC /R1 ID x\nEI", ("", ""), "", "F"),
+    citada(COLOR, "/Q sh", ("Shading", "/Q << /ShadingType 2 /ColorSpace /R1 >>"), "", "F"),
+    citada(COLOR, "/Q sh", ("Shading", "/Q << /ShadingType 2 /ColorSpace /DeviceGray /CS /R1 >>"), "", "F"),
+    citada(COLOR, "/Q sh", ("Shading", "/Q << /ShadingType 2 /ColorSpace [/ICCBased 18 0 R] >>"), "/N 1 /Alternate /R1", "F"),
+    citada(COLOR, "/Pattern cs /Q scn", ("Pattern", "/Q << /PatternType 2 /Shading << /CS /R1 >> >>"), "", "F"),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Image /ColorSpace /R1", "cN"),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Image /ColorSpace [[/R1]]", "c"),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Image /ColorSpace /DeviceGray /CS /R1", "N"),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Image /ColorSpace [/Indexed /R1 0 <00>]", ""),
+    citada(COLOR, "/Q Do", DIBUJO, "/Subtype /Form /Group << /S /Transparency /CS [/R1] >>", ""),
+    citada(LETRA, "/Q gs", ("ExtGState", "/Q << /Font [/R1 1] >>"), "", "C"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1333,8 +1390,18 @@ const TABLA: [(Dueno, Desde, Falta, [&str; 3]); 42] = [
 fn en_dos_hojas(
     (dueno, desde, falta, _): (Dueno, Desde, Falta, [&str; 3]),
     tiene: Tiene,
-    (categoria, usa, recurso): (&str, &str, &str),
+    cosa: Cosa,
 ) -> Option<Vec<u8>> {
+    let Cosa {
+        categoria,
+        usa,
+        recurso,
+        ..
+    } = cosa;
+    // Lo que nombra al recurso va en todos los recursos que haya: así solo se prueba su nombre.
+    let (cita, del_flujo) = cosa
+        .cita
+        .map_or((("", ""), ""), |una| (una.pone, una.flujo));
     let (clase, pone, valor) = match dueno {
         Dueno::Hoja | Dueno::Apariencia => ("", "", ""),
         Dueno::Forma => ("XObject", "/D Do", "3 0 R"),
@@ -1347,8 +1414,13 @@ fn en_dos_hojas(
         return None;
     }
     let recursos = |partes: &[(&str, &str)]| {
-        let partes = partes.iter().filter(|(clase, _)| !clase.is_empty());
-        let partes = partes.map(|(clase, uno)| format!("/{clase} << {uno} >> "));
+        let mut de: BTreeMap<&str, String> = BTreeMap::new();
+        for (clase, uno) in partes.iter().filter(|(clase, _)| !clase.is_empty()) {
+            *de.entry(clase).or_default() += &format!("{uno} ");
+        }
+        let partes = de
+            .iter()
+            .map(|(clase, van)| format!("/{clase} << {van}>> "));
         format!("/Resources << {}>>", partes.collect::<String>())
     };
     let flujo = |numero: usize, de: &str, contenido: &str| {
@@ -1359,8 +1431,8 @@ fn en_dos_hojas(
     };
     let suyos = match falta {
         Todo => String::new(),
-        LaCategoria => recursos(&[]),
-        ElNombre => recursos(&[(categoria, "/Otra 5 0 R")]),
+        LaCategoria => recursos(&[cita]),
+        ElNombre => recursos(&[(categoria, "/Otra 5 0 R"), cita]),
     };
     let mut objetos = vec![
         "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
@@ -1389,31 +1461,18 @@ fn en_dos_hojas(
         };
         let pone_al_dueno = format!("/D {valor}");
         let del_dueno = (clase, pone_al_dueno.as_str());
-        let a_la_forma = format!(
-            "/Fo {forma} 0 R {}",
-            if clase == "XObject" {
-                &pone_al_dueno
-            } else {
-                ""
+        let a_la_forma = format!("/Fo {forma} 0 R");
+        let a_la_forma = ("XObject", a_la_forma.as_str());
+        let de_la_hoja = match (dueno, desde) {
+            (Dueno::Hoja, _) => suyos.clone(),
+            (_, LaHoja) => recursos(&[del_dueno, con(Tiene::LaHoja), cita]),
+            (_, UnaFormaConLosSuyos) => recursos(&[a_la_forma, con(Tiene::LaHoja), cita]),
+            (_, UnaFormaSinRecursos) => {
+                recursos(&[a_la_forma, del_dueno, con(Tiene::LaHoja), cita])
             }
-        );
-        let de_la_hoja = match desde {
-            LaHoja => recursos(&[del_dueno, con(Tiene::LaHoja)]),
-            UnaFormaConLosSuyos => recursos(&[("XObject", &a_la_forma), con(Tiene::LaHoja)]),
-            UnaFormaSinRecursos if clase == "XObject" => {
-                recursos(&[("XObject", &a_la_forma), con(Tiene::LaHoja)])
-            }
-            UnaFormaSinRecursos => {
-                recursos(&[("XObject", &a_la_forma), del_dueno, con(Tiene::LaHoja)])
-            }
-        };
-        let de_la_hoja = if dueno == Dueno::Hoja {
-            &suyos
-        } else {
-            &de_la_hoja
         };
         let de_la_forma = match desde {
-            UnaFormaConLosSuyos => recursos(&[del_dueno, con(Tiene::LaForma)]),
+            UnaFormaConLosSuyos => recursos(&[del_dueno, con(Tiene::LaForma), cita]),
             _ => String::new(),
         };
         let nota = match dueno {
@@ -1427,7 +1486,9 @@ fn en_dos_hojas(
             _ if por_una_forma => "/Fo Do",
             _ => pone,
         };
-        let del_nodo = recursos(&[con(Tiene::ElNodo)]);
+        let sin_nada = dueno == Dueno::Hoja && falta == Todo;
+        let cita = if sin_nada { cita } else { ("", "") };
+        let del_nodo = recursos(&[con(Tiene::ElNodo), cita]);
         let (callada, cuantas) = if una == 0 { ("16 0 R", 2) } else { ("", 1) };
         objetos.extend([
             format!(
@@ -1452,26 +1513,78 @@ fn en_dos_hojas(
         }
     }
     objetos.push(flujo(17, "", "q Q"));
+    objetos.push(flujo(18, del_flujo, ""));
     let objetos: Vec<&str> = objetos.iter().map(String::as_str).collect();
     Some(escribir(&objetos).into_bytes())
 }
 
+struct Caso {
+    nombre: String,
+    tiene: Tiene,
+    sale: bool,
+    dudas: bool,
+    pdf: Vec<u8>,
+}
+
 /// Cada caso de la tabla con lo que se espera de él y su archivo.
-fn casos_de_la_tabla() -> impl Iterator<Item = (String, &'static str, Tiene, Vec<u8>)> {
+fn casos_de_la_tabla() -> impl Iterator<Item = Caso> {
     TABLA.into_iter().flat_map(|fila| {
         let (dueno, desde, falta, hallan) = fila;
         let tienen = [Tiene::LaHoja, Tiene::LaForma, Tiene::ElNodo];
         tienen
             .into_iter()
             .zip(hallan)
-            .flat_map(move |(tiene, hallan)| {
+            .flat_map(move |(tiene, hallan_ahi)| {
                 COSAS.into_iter().filter_map(move |cosa| {
                     let pdf = en_dos_hojas(fila, tiene, cosa)?;
-                    let caso = format!("{} {dueno:?} {desde:?} {falta:?} {tiene:?}", cosa.0);
-                    Some((caso, hallan, tiene, pdf))
+                    let nombra = cosa.cita.map_or("", |cita| cita.flujo);
+                    let que = format!("{} {} {nombra}", cosa.categoria, cosa.usa);
+                    let por_otra = cosa.cita.is_some_and(|una| !una.pone.0.is_empty());
+                    // Sin recursos propios, solo Firefox llega a lo que hay en una trama.
+                    let sin_llegar = dueno == Dueno::Trama && falta == Todo && por_otra;
+                    let busca =
+                        |visor: char| cosa.cita.is_none_or(|una| una.buscan.contains(visor));
+                    // La hoja sin recursos usa los del nodo como suyos; si no, no se le agregan.
+                    let son_suyos = dueno == Dueno::Hoja && falta == Todo;
+                    let de_la_hoja = match dueno {
+                        Dueno::Hoja => son_suyos && tiene == Tiene::ElNodo,
+                        _ => tiene == Tiene::LaHoja,
+                    };
+                    let mut hallan: String =
+                        hallan_ahi.chars().filter(|&visor| busca(visor)).collect();
+                    if cosa.cita.is_some() && busca('c') && de_la_hoja && !sin_llegar {
+                        hallan.push('C');
+                    }
+                    let lo_vemos = hallan.contains('N');
+                    // Un nombre escrito en un contenido se queda si ahí nuestro dibujo lo encuentra.
+                    let escrito = !por_otra && hallan_ahi.contains('N');
+                    let agregado = tiene == Tiene::ElNodo && !son_suyos;
+                    Some(Caso {
+                        nombre: format!("{que} · {dueno:?} {desde:?} {falta:?} {tiene:?}"),
+                        tiene,
+                        sale: lo_vemos || escrito || !hallan.is_empty() && !agregado,
+                        dudas: !hallan.is_empty() && !lo_vemos || sin_llegar,
+                        pdf,
+                    })
                 })
             })
     })
+}
+
+/// Son miles: se reparten entre varios hilos, que no comparten el motor.
+fn con_cada_caso(comprobar: impl Fn(Caso) + Sync) {
+    const HILOS: usize = 4;
+    std::thread::scope(|hilos| {
+        for hilo in 0..HILOS {
+            let comprobar = &comprobar;
+            hilos.spawn(move || {
+                casos_de_la_tabla()
+                    .skip(hilo)
+                    .step_by(HILOS)
+                    .for_each(comprobar)
+            });
+        }
+    });
 }
 
 #[test]
@@ -1481,42 +1594,46 @@ fn lo_que_algun_visor_encuentra_sigue_en_su_lugar_o_da_dudas() {
         let mut suyos = recursos.into_iter().flat_map(Dictionary::iter);
         suyos.any(|(_, una)| una.as_dict().is_ok_and(|una| una.has(b"R1")))
     };
-    for (caso, hallan, tiene, pdf) in casos_de_la_tabla() {
+    con_cada_caso(|caso| {
+        let Caso {
+            nombre,
+            tiene,
+            sale,
+            dudas,
+            pdf,
+        } = caso;
         let documento = exportar(&pdf, &[(0, 1, 0)]).unwrap();
         let hecho = todo(&documento);
-        let lo_vemos = hallan.contains('N');
-        let sale = lo_vemos || !hallan.is_empty() && tiene != Tiene::ElNodo;
-        assert_eq!(hecho.contains("MARCA0"), sale, "{caso}\n{hecho}");
+        assert_eq!(hecho.contains("MARCA0"), sale, "{nombre}\n{hecho}");
         let hoja = documento.page_iter().next().unwrap();
         let en_la_hoja = lo_tiene(&documento, documento.get_dictionary(hoja).unwrap());
         assert_eq!(
             en_la_hoja,
             sale && tiene != Tiene::LaForma,
-            "{caso}\n{hecho}"
+            "{nombre}\n{hecho}"
         );
-        let dudas = !hallan.is_empty() && !lo_vemos;
-        assert_eq!(crate::dudas(), i32::from(dudas), "{caso}\n{hecho}");
+        assert_eq!(crate::dudas(), i32::from(dudas), "{nombre}\n{hecho}");
         // El mismo dueño, desde dos hojas a la vez.
         let hecho = todo(&exportar(&pdf, &[(0, 1, 0), (0, 3, 0)]).unwrap());
         for marca in ["MARCA0", "MARCA1"] {
-            assert_eq!(hecho.contains(marca), sale, "{caso} {marca}\n{hecho}");
+            assert_eq!(hecho.contains(marca), sale, "{nombre} {marca}\n{hecho}");
         }
-        assert_eq!(crate::dudas(), i32::from(dudas), "{caso}\n{hecho}");
-    }
+        assert_eq!(crate::dudas(), i32::from(dudas), "{nombre}\n{hecho}");
+    });
 }
 
 #[test]
 fn lo_que_solo_encuentra_la_hoja_quitada_no_sale() {
-    for (caso, .., pdf) in casos_de_la_tabla() {
+    con_cada_caso(|Caso { nombre, pdf, .. }| {
         for (hoja, ajena) in [(1, "MARCA1"), (3, "MARCA0")] {
             let hecho = todo(&exportar(&pdf, &[(0, hoja, 0)]).unwrap());
-            assert!(!hecho.contains(ajena), "{caso} {hoja}\n{hecho}");
+            assert!(!hecho.contains(ajena), "{nombre} {hoja}\n{hecho}");
         }
         // La que comparte los recursos de la primera y no usa ninguno.
         let hecho = todo(&exportar(&pdf, &[(0, 2, 0)]).unwrap());
-        assert!(!hecho.contains("MARCA"), "{caso}\n{hecho}");
-        assert_eq!(crate::dudas(), 0, "{caso}");
-    }
+        assert!(!hecho.contains("MARCA"), "{nombre}\n{hecho}");
+        assert_eq!(crate::dudas(), 0, "{nombre}");
+    });
 }
 
 /// Una hoja que dibuja una forma, con los recursos y el contenido de cada una. En los recursos puede
@@ -1637,6 +1754,44 @@ fn quedan_los_glifos_que_escribe_cualquier_visor() {
         assert!(!hecho.contains("GLIFO-B"), "{hecho}");
         assert_eq!(crate::dudas(), dudas);
     }
+}
+
+#[test]
+fn la_letra_que_pone_un_estado_con_un_nombre_se_recorta() {
+    // Solo Chrome la encuentra; los demás siguen con la que había.
+    let de_la_hoja = "/ExtGState << /G << /Font [/T 9] >> >> /Font << /T 5 0 R >>";
+    let pdf = con_una_forma([de_la_hoja, "/G gs (a) Tj", "", ""]);
+    let hecho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+    assert!(hecho.contains("GLIFO-A"), "{hecho}");
+    assert!(!hecho.contains("GLIFO-B"), "{hecho}");
+    assert_eq!(crate::dudas(), 1);
+}
+
+#[test]
+fn un_campo_pintado_no_busca_lo_que_su_dibujo_nombraba() {
+    let mut d = Document::with_version("1.7");
+    let suya = forma(&mut d, "(CAMPO) Tj");
+    let dibujo = d.get_object_mut(suya).unwrap().as_stream_mut().unwrap();
+    let grupo = dictionary! { "S" => "Transparency", "CS" => "R1" };
+    dibujo.dict.set("OC", "R1");
+    dibujo.dict.set("Group", grupo);
+    let apariencia = dictionary! { "N" => suya };
+    let campo = dictionary! { "Subtype" => "Widget", "Rect" => caja(), "AP" => apariencia };
+    let recursos = dictionary! {
+        "ColorSpace" => dictionary! { "R1" => vec!["Separation".into(), "TINTA".into()] },
+        "Properties" => dictionary! { "R1" => dictionary! { "Name" => "CAPA" } },
+    };
+    let hoja = dictionary! { "Annots" => vec![campo.into()], "Resources" => recursos };
+    let salida = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+    let hecho = todo(&salida);
+    assert!(
+        hecho.contains("CAMPO") && hecho.contains("/Transparency"),
+        "{hecho}"
+    );
+    for uno in ["R1", "TINTA", "CAPA"] {
+        assert!(!hecho.contains(uno), "{uno}\n{hecho}");
+    }
+    assert_eq!(crate::dudas(), 0);
 }
 
 #[test]
