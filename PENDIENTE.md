@@ -7,8 +7,9 @@ Rama `avance/motor-7`, 31 de diciembre de 2026. Todavía no se publica ni se usa
 - **Pantalla:** las once herramientas, en computadora y celular, con el fondo verde petróleo. Falta el visto bueno final.
 - **Motor:** une, divide, gira, numera, marca, limpia y dibuja. Corregido hasta `604970a` y sin comentarios de más.
 - **A, una sola lista de hojas:** la descarga usa la lista que entrega el que dibuja y cada hoja hereda por el camino del árbol que llega a ella. En la muestra, las primeras tres hojas de cada PDF se ven igual en la miniatura y en la descarga, salvo dos a las que se les quita un anexo.
-- **Pasa todo:** 208 pruebas de Rust, 218 de JavaScript, `fmt`, `clippy` y `verificar`. En la HP las de pantalla corrieron con Edge, porque no tiene Chrome: falta repetirlas con Chrome.
-- **En curso:** C, y después B.
+- **C, aviso en notas sin dibujo propio:** si una nota de las que Chrome o Firefox pintan solos se queda sin un dibujo que hayro sepa mostrar, hay `dudas`. En la muestra son 25 PDF más: los 24 que se esperaban y `issue14438.pdf`, con trazos vacíos en una caja de 0×0.
+- **Pasa todo:** 210 pruebas de Rust, 218 de JavaScript, `fmt`, `clippy` y `verificar`. En la HP las de pantalla corrieron con Edge, porque no tiene Chrome: falta repetirlas con Chrome.
+- **En curso:** B.
 
 ### Lo que se sabe de A
 
@@ -23,10 +24,9 @@ Rama `avance/motor-7`, 31 de diciembre de 2026. Todavía no se publica ni se usa
 
 ## Por qué
 
-Una revisión independiente rechazó el motor por dos causas y un aviso que falta. La primera, A, ya está corregida:
+Una revisión independiente rechazó el motor por dos causas y un aviso que faltaba. A y C ya están corregidas. Falta:
 
 - **B.** Se quita lo conocido y pasa lo demás: autor y fechas en `PTEX.InfoDict`, datos de `AAPL:AKExtras`, o una clave inventada que lleva al texto de una hoja quitada.
-- **C.** Hay notas sin dibujo propio que Chrome o Firefox sí muestran y la miniatura no, sin avisar.
 
 ## Qué sigue
 
@@ -47,16 +47,12 @@ Una tabla única, en su propio archivo, dice qué claves pasan en cada tipo de o
 
 La tabla está al final. Si algo de ella contradice estos puntos, mandan estos puntos.
 
-### C. Aviso en notas sin dibujo propio
-
-Resaltado, subrayado, tachado, ondulado, recuadro, círculo, trazo, línea, polígono, texto libre y nota: si una sin apariencia se queda en la descarga, `dudas`. Las ligas no cuentan.
-
 ### Terminado cuando
 
-- Hay pruebas de una clave desconocida en cada tipo, con dato directo y con referencia a una hoja quitada; y de cada nota sin dibujo. Cada una falla si se quita su arreglo.
+- Hay pruebas de una clave desconocida en cada tipo, con dato directo y con referencia a una hoja quitada. Cada una falla si se quita su arreglo.
 - De los 1,136 PDF de la muestra, ninguno saca autor, fecha, programa ni ruta fuera de lo que se ve o se abre (hoy, 21).
 - La primera hoja se ve igual antes y después en PDFium y pdf.js, o hay dudas.
-- Las dudas de más no suben: hoy 19 al sacar la primera hoja y 21 al sacar hasta 40. Se cuentan aparte las de C, unas 24, y las que nacen de estos puntos.
+- Las dudas de más no suben: hoy 19 al sacar la primera hoja y 21 al sacar hasta 40. Se cuentan aparte las de C, 25, y las que nacen de estos puntos.
 - Exportar no tarda más de 10 % que hoy en los PDF más grandes.
 
 No cambian `herramientas/verificar.mjs`, `permitido.json`, `deny.toml`, `web/_headers`, `web/sw.js`, los topes, los códigos de error que ya existen ni la pantalla.

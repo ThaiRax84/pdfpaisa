@@ -1,12 +1,13 @@
 use crate::campos;
 use crate::contenido::{Limpio, limpio};
 use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
+use crate::herencia::a_un_paso;
 use crate::hoja::Agregador;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
-    completo, decodificar, diccionario, filtros, heredado, hijo, lista, nombre, par, parametros,
-    recorrer, resolver,
+    caja, completo, decodificar, diccionario, filtros, heredado, hijo, lista, nombre, par,
+    parametros, recorrer, resolver,
 };
 use crate::letras;
 use crate::palabras::{Fin, Trozos, es_salto};
@@ -40,6 +41,21 @@ const ANOTACIONES_CON_ANEXOS: [&[u8]; 6] = [
     b"RichMedia",
     b"Screen",
     b"Sound",
+];
+// Chrome o Firefox las pintan aunque no traigan su dibujo; hayro no.
+const LAS_PINTA_EL_VISOR: [&[u8]; 12] = [
+    b"Circle",
+    b"FreeText",
+    b"Highlight",
+    b"Ink",
+    b"Line",
+    b"PolyLine",
+    b"Polygon",
+    b"Square",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Text",
+    b"Underline",
 ];
 const ACCIONES_PERMITIDAS: [&[u8]; 4] = [b"GoTo", b"Named", b"SetOCGState", b"URI"];
 const DE_ANOTACION: [&[u8]; 6] = [b"AA", b"AF", b"CreationDate", b"M", b"NM", b"StructParent"];
@@ -81,7 +97,7 @@ pub struct Antes {
 pub struct Limpieza {
     /// Conserva todos sus recursos porque no se sabe cuáles usa.
     pub conserva_de_mas: bool,
-    /// Si quedó un contenido, una forma, una letra o una foto que no se pudo leer.
+    /// Si quedó un contenido, una forma, una letra o una foto que no se pudo leer, o una nota sin su dibujo.
     pub dudas: bool,
     pub campos_sin_dibujo: usize,
 }
@@ -98,6 +114,7 @@ pub fn limpiar(
     let mut agregador = Agregador::default();
     let mut campos_sin_dibujo = 0;
     let mut algo_se_esconde = false;
+    let mut notas_sin_dibujo = false;
     for &pagina in paginas {
         limpiar_pagina(documento, pagina);
         let pintado = campos::pintar(
@@ -109,7 +126,7 @@ pub fn limpiar(
         )?;
         campos_sin_dibujo += pintado.sin_dibujo;
         algo_se_esconde |= pintado.se_esconde;
-        limpiar_anotaciones(documento, pagina, &conservadas);
+        notas_sin_dibujo |= limpiar_anotaciones(documento, pagina, &conservadas);
     }
     // Antes que los recursos: los de un glifo que se va también sobran.
     let letras_completas = letras::recortar(documento, paginas, &antes.recursos);
@@ -127,6 +144,7 @@ pub fn limpiar(
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
         dudas: algo_se_esconde
+            || notas_sin_dibujo
             || letras_completas
             || contenidos_sin_entender
             || flujos_sin_entender
@@ -276,13 +294,14 @@ fn limpiar_pagina(documento: &mut Document, pagina: ObjectId) {
     documento.objects.insert(pagina, Object::Dictionary(limpia));
 }
 
+/// Dice si queda alguna que cada visor pinta a su modo.
 fn limpiar_anotaciones(
     documento: &mut Document,
     pagina: ObjectId,
     conservadas: &HashSet<ObjectId>,
-) {
+) -> bool {
     let Ok(hoja) = documento.get_dictionary(pagina) else {
-        return;
+        return false;
     };
     let quedan: Vec<(Object, Dictionary)> = lista(documento, hoja, b"Annots")
         .iter()
@@ -292,6 +311,9 @@ fn limpiar_anotaciones(
                 .then(|| (entrada.clone(), anotacion.clone()))
         })
         .collect();
+    let sin_dibujo = quedan
+        .iter()
+        .any(|(_, anotacion)| sin_su_dibujo(documento, anotacion));
     let vecinas: HashSet<ObjectId> = quedan
         .iter()
         .filter_map(|(entrada, _)| entrada.as_reference().ok())
@@ -310,6 +332,37 @@ fn limpiar_anotaciones(
     if let Ok(hoja) = documento.get_dictionary_mut(pagina) {
         hoja.set("Annots", anotaciones);
     }
+    sin_dibujo
+}
+
+fn valor<'a>(documento: &'a Document, de: &'a Dictionary, clave: &[u8]) -> Option<&'a Object> {
+    Some(a_un_paso(documento, de.get(clave).ok()?))
+}
+
+fn sin_su_dibujo(documento: &Document, anotacion: &Dictionary) -> bool {
+    let clase = nombre(documento, anotacion, b"Subtype");
+    if !clase.is_some_and(|clase| LAS_PINTA_EL_VISOR.contains(&clase))
+        || campos::no_se_ve(documento, anotacion)
+    {
+        return false;
+    }
+    let dibujos = valor(documento, anotacion, b"AP").and_then(|dibujos| dibujos.as_dict().ok());
+    let normal = dibujos.and_then(|dibujos| valor(documento, dibujos, b"N"));
+    // hayro no dibuja una forma sin su caja.
+    let es_dibujo = |forma: &Object| {
+        let suya = forma.as_stream().ok();
+        let suya = suya.and_then(|forma| valor(documento, &forma.dict, b"BBox"));
+        let suya = suya.filter(|suya| suya.as_array().is_ok());
+        caja(documento, suya).is_some()
+    };
+    let Some(Object::Dictionary(estados)) = normal else {
+        return !normal.is_some_and(es_dibujo);
+    };
+    let actual = nombre(documento, anotacion, b"AS");
+    let posibles = actual.into_iter().chain([b"Off".as_slice()]);
+    let mut dibujos = posibles.filter_map(|estado| valor(documento, estados, estado));
+    let elegido = dibujos.find(|dibujo| dibujo.as_stream().is_ok());
+    !elegido.is_some_and(es_dibujo)
 }
 
 /// Si una anotación sale: a la vista, sin anexos y sin llevar a una hoja que no sale.

@@ -167,7 +167,7 @@ pub fn heredar(
 }
 
 /// Como hayro, que no sigue una referencia que lleva a otra.
-fn a_un_paso<'a>(documento: &'a Document, valor: &'a Object) -> &'a Object {
+pub fn a_un_paso<'a>(documento: &'a Document, valor: &'a Object) -> &'a Object {
     match valor {
         Object::Reference(id) => documento.objects.get(id).unwrap_or(&Object::Null),
         directo => directo,

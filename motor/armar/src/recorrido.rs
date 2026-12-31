@@ -484,6 +484,125 @@ fn una_nota_borrada_y_todavia_citada_no_vuelve_aunque_se_rehaga_el_indice() {
 }
 
 #[test]
+fn una_nota_sin_su_dibujo_da_dudas_si_algun_visor_la_pinta() {
+    let dudas = |clase: &str, demas: &dyn Fn(&mut Document) -> Dictionary| {
+        let mut d = Document::with_version("1.7");
+        let mut nota = demas(&mut d);
+        nota.set("Subtype", clase);
+        nota.set("Rect", caja());
+        let hojas = vec![
+            dictionary! { "Annots" => vec![nota.into()] },
+            Dictionary::new(),
+        ];
+        let pdf = pdf(d, hojas, Dictionary::new());
+        let hechas = [1, 2].map(|hoja| {
+            exportar(&pdf, &[(0, hoja, 0)]).unwrap();
+            crate::dudas()
+        });
+        exportar(&pdf, &[(0, 1, 0), (0, 2, 0)]).unwrap();
+        assert_eq!(crate::dudas(), hechas[0], "las dos juntas");
+        hechas
+    };
+    let sin_nada = |_: &mut Document| Dictionary::new();
+    let clases = "Highlight Underline StrikeOut Squiggly Square Circle Ink Line Polygon PolyLine FreeText Text";
+    for clase in clases.split(' ') {
+        assert_eq!(dudas(clase, &sin_nada), [1, 0], "{clase}");
+        let con_dibujo =
+            |d: &mut Document| dictionary! { "AP" => dictionary! { "N" => forma(d, "f") } };
+        assert_eq!(dudas(clase, &con_dibujo), [0, 0], "{clase}");
+    }
+    for clase in ["Link", "Popup", "Stamp", "Caret", "Watermark"] {
+        assert_eq!(dudas(clase, &sin_nada), [0, 0], "{clase}");
+    }
+    for (banderas, espera) in [(2, 0), (32, 0), (4, 1), (1, 1)] {
+        let con_banderas = |_: &mut Document| dictionary! { "F" => banderas };
+        assert_eq!(dudas("Square", &con_banderas), [espera, 0], "{banderas}");
+    }
+    let casos: [(&dyn Fn(ObjectId) -> Dictionary, i32); 6] = [
+        (
+            &|uno| dictionary! { "AS" => "Uno", "AP" => dictionary! { "N" => dictionary! { "Uno" => uno } } },
+            0,
+        ),
+        (
+            &|uno| dictionary! { "AS" => "Dos", "AP" => dictionary! { "N" => dictionary! { "Uno" => uno } } },
+            1,
+        ),
+        (
+            &|uno| dictionary! { "AP" => dictionary! { "N" => dictionary! { "Uno" => uno } } },
+            1,
+        ),
+        (
+            &|uno| dictionary! { "AS" => "Dos", "AP" => dictionary! { "N" => dictionary! { "Off" => uno } } },
+            0,
+        ),
+        (&|uno| dictionary! { "AP" => dictionary! { "D" => uno } }, 1),
+        (
+            &|_| dictionary! { "AP" => dictionary! { "N" => Object::Null } },
+            1,
+        ),
+    ];
+    for (numero, (nota, espera)) in casos.into_iter().enumerate() {
+        let con_estados = |d: &mut Document| nota(forma(d, "f"));
+        assert_eq!(dudas("Text", &con_estados), [espera, 0], "{numero}");
+    }
+}
+
+#[test]
+fn una_nota_con_un_dibujo_que_hayro_no_encuentra_da_dudas() {
+    let forma = |resto: &str| {
+        format!("6 0 obj\n<< /Subtype /Form {resto} /Length 1 >>\nstream\nf\nendstream\nendobj\n")
+    };
+    let buena = forma("/BBox [0 0 9 9]");
+    let casos = [
+        ("/AP << /N 6 0 R >>", &buena, 0),
+        ("/AP << /N << /Off 6 0 R >> >>", &buena, 0),
+        ("/AP 7 0 R", &buena, 0),
+        ("/AP 8 0 R", &buena, 1),
+        ("/AP << /N 9 0 R >>", &buena, 1),
+        ("/AP << /N << /Off 9 0 R >> >>", &buena, 1),
+        ("/AP << /N 6 0 R >>", &forma("/BBox [10 0 R 0 9 9]"), 0),
+        ("/AP << /N 6 0 R >>", &forma(""), 1),
+        ("/AP << /N << /Off 6 0 R >> >>", &forma(""), 1),
+        ("/AP << /N 6 0 R >>", &forma("/BBox [0 0 9]"), 1),
+        ("/AP << /N 6 0 R >>", &forma("/BBox 11 0 R"), 0),
+        ("/AP << /N 6 0 R >>", &forma("/BBox 12 0 R"), 1),
+        (
+            "/AS /On /AP << /N << /On 6 0 R /Off 13 0 R >> >>",
+            &forma(""),
+            1,
+        ),
+        (
+            "/AS /On /AP << /N << /On 5 0 R /Off 13 0 R >> >>",
+            &forma(""),
+            0,
+        ),
+        ("/AP << /N 6 0 R >>", &forma("/BBox [0 0 9 /A]"), 1),
+    ];
+    let hoja = HOJA[2].replace("/Type /Page", "/Type /Page /Annots [5 0 R]");
+    assert_ne!(hoja, HOJA[2]);
+    for (dibujo, forma, espera) in casos {
+        let nota = format!("5 0 obj\n<< /Subtype /Square /Rect [0 0 9 9] {dibujo} >>\nendobj\n");
+        let pdf = escribir(&[
+            HOJA[0],
+            HOJA[1],
+            &hoja,
+            CONTENIDO,
+            &nota,
+            forma,
+            "7 0 obj\n<< /N 6 0 R >>\nendobj\n",
+            "8 0 obj\n7 0 R\nendobj\n",
+            "9 0 obj\n6 0 R\nendobj\n",
+            "10 0 obj\n0\nendobj\n",
+            "11 0 obj\n[0 0 9 9]\nendobj\n",
+            "12 0 obj\n11 0 R\nendobj\n",
+            &buena.replace("6 0 obj", "13 0 obj"),
+        ]);
+        exportar(pdf.as_bytes(), &[(0, 1, 0)]).unwrap();
+        assert_eq!(crate::dudas(), espera, "{dibujo} {forma}");
+    }
+}
+
+#[test]
 fn avisa_de_lo_que_no_se_pudo_leer_y_de_lo_que_falta() {
     let caso = |armar: &dyn Fn(&mut Document) -> Dictionary| {
         let mut d = Document::with_version("1.7");
@@ -1008,9 +1127,9 @@ fn con_una_foto(nombre: &str, de_cada_uno: [&str; 5], primera: &str, suelto: &st
             "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R] {primera} {hoja} >>\nendobj\n"
         ),
         format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dibuja}\nendstream\nendobj\n"),
-        format!("5 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (NOTA) {nota} >>\nendobj\n"),
+        format!("5 0 obj\n<< /Subtype /Stamp /Rect [0 0 9 9] /Contents (NOTA) {nota} >>\nendobj\n"),
         format!(
-            "6 0 obj\n<< /Subtype /Text /Rect [0 0 9 9] /Contents (SECRETO) {otra} >>\nendobj\n"
+            "6 0 obj\n<< /Subtype /Stamp /Rect [0 0 9 9] /Contents (SECRETO) {otra} >>\nendobj\n"
         ),
         format!("7 0 obj\n{suelto}\nendobj\n"),
         "8 0 obj\n<< /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream\nendobj\n".into(),

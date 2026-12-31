@@ -162,7 +162,7 @@ fn se_cruzan(una: [f64; 4], otra: [f64; 4]) -> bool {
     una[0] < otra[2] && otra[0] < una[2] && una[1] < otra[3] && otra[1] < una[3]
 }
 
-fn no_se_ve(documento: &Document, anotacion: &Dictionary) -> bool {
+pub fn no_se_ve(documento: &Document, anotacion: &Dictionary) -> bool {
     anotacion
         .get(b"F")
         .and_then(|banderas| resolver(documento, banderas).as_i64())
