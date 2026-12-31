@@ -32,6 +32,8 @@ pub struct Jpg<'a> {
     pub segmentos: Vec<Segmento<'a>>,
     /// Si trae su marca de final; sin ella los visores lo muestran igual.
     pub termina: bool,
+    /// Lo que mide hasta su final.
+    pub largo: usize,
 }
 
 /// Los segmentos hasta el fin de la imagen, según el largo que declara cada uno. Lo que venga
@@ -43,7 +45,13 @@ pub fn leer(jpg: &[u8]) -> Option<Jpg<'_>> {
     loop {
         let (codigo, cola) = marca(resto)?;
         match codigo {
-            FIN if hay_imagen => return Some(Jpg::nuevo(segmentos, true)),
+            FIN if hay_imagen => {
+                return Some(Jpg {
+                    segmentos,
+                    termina: true,
+                    largo: jpg.len() - cola.len(),
+                });
+            }
             0x00 | INICIO | FIN => return None,
             // No traen largo, y fuera de la imagen comprimida no dicen nada.
             0x01 | 0xD0..=0xD7 => {
@@ -66,14 +74,12 @@ pub fn leer(jpg: &[u8]) -> Option<Jpg<'_>> {
             comprimido,
         });
         if codigo == BARRIDO && resto.is_empty() {
-            return Some(Jpg::nuevo(segmentos, false));
+            return Some(Jpg {
+                segmentos,
+                termina: false,
+                largo: jpg.len(),
+            });
         }
-    }
-}
-
-impl<'a> Jpg<'a> {
-    fn nuevo(segmentos: Vec<Segmento<'a>>, termina: bool) -> Self {
-        Self { segmentos, termina }
     }
 }
 

@@ -2,6 +2,7 @@ mod campos;
 mod carga;
 #[path = "../../comun.rs"]
 mod comun;
+mod contenido;
 mod deflate;
 mod documento;
 mod errores;
@@ -14,10 +15,12 @@ mod lectura;
 mod letras;
 mod limpieza;
 mod palabras;
+mod recorte;
 mod sellos;
 mod sobras;
 mod tablas;
 mod valor;
+mod visores;
 mod zip;
 
 use documento::{Eleccion, Fuente};

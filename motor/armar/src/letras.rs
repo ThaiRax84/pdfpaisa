@@ -1,19 +1,22 @@
-use crate::lectura::{completo, diccionario, hijo, lista, nombre, resolver};
-use crate::limpieza::{apariencias, se_dibuja};
-use crate::palabras::{Trozos, es_operador};
+use crate::contenido::{categoria_de, operaciones};
+use crate::lectura::{hijo, lista, nombre, resolver};
+use crate::limpieza::apariencias;
+use crate::recorte::entero;
 use crate::tablas::nombre_de;
 use crate::valor::textos;
+use crate::visores::{Clase, Habia, LETRAS, Quienes, Sitio, TODOS, Visores, dibujados};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
+use std::array;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
-// Una forma sin recursos se lee otra vez por cada quien que se los presta: sin tope, un archivo
-// chico pediría horas.
-const TOPE_LEIDO: usize = 256 << 20;
+// Una forma se recorre otra vez por cada quien que la usa: sin tope, un archivo chico pediría horas.
+const TOPE_DE_PASOS: usize = 1 << 23;
 
 /// Deja en cada letra Type3 solo los glifos que escriben las `paginas`. Devuelve si alguna se quedó
 /// completa porque no se supo cuáles eran.
-pub fn recortar(documento: &mut Document, paginas: &[ObjectId]) -> bool {
+pub fn recortar(documento: &mut Document, paginas: &[ObjectId], habia: &Habia) -> bool {
     let letras: Vec<ObjectId> = documento
         .objects
         .iter()
@@ -23,7 +26,7 @@ pub fn recortar(documento: &mut Document, paginas: &[ObjectId]) -> bool {
         })
         .map(|(&id, _)| id)
         .collect();
-    let mut recorrido = Recorrido::por(documento, &letras);
+    let mut recorrido = Recorrido::por(documento, &letras, habia);
     if !letras.is_empty() && recorrido.paginas(paginas).is_none() {
         return true;
     }
@@ -125,194 +128,229 @@ impl<'a> Letra<'a> {
     }
 }
 
-/// Un dibujo que hay que leer y lo que recibe de quien lo pone: los recursos si no trae los suyos, y
-/// la letra que estaba puesta.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// Lo que un contenido hace con las letras, en orden.
+enum Paso {
+    Guarda,
+    Repone,
+    /// Los códigos que escribe con la misma letra.
+    Escribe(Vec<u8>),
+    Nombra(usize, Vec<u8>),
+}
+
+/// La letra puesta según cada visor.
+type Puestas = [Option<ObjectId>; 3];
+
+/// Un dibujo que hay que leer, dónde busca cada visor sus recursos y la letra que ya estaba puesta.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Dibujo {
-    contenidos: Vec<ObjectId>,
-    recursos: ObjectId,
-    letra: Option<ObjectId>,
+    contenido: ObjectId,
+    sitio: Sitio,
+    puestas: Puestas,
 }
 
 struct Recorrido<'a> {
     documento: &'a Document,
+    visores: Visores<'a>,
     letras: HashMap<ObjectId, Letra<'a>>,
-    /// Los códigos ya escritos con cada letra y quién les prestó recursos.
-    escritos: HashSet<(ObjectId, ObjectId, u8)>,
+    pasos: HashMap<ObjectId, Rc<[Paso]>>,
     vistos: HashSet<Dibujo>,
     pendientes: Vec<Dibujo>,
-    leido: usize,
+    dados: usize,
 }
 
 impl<'a> Recorrido<'a> {
-    fn por(documento: &'a Document, letras: &[ObjectId]) -> Self {
+    fn por(documento: &'a Document, letras: &[ObjectId], habia: &'a Habia) -> Self {
         let letras = letras.iter().filter_map(|&id| {
             let diccionario = documento.get_dictionary(id).ok()?;
             Some((id, Letra::de(documento, diccionario)))
         });
         Self {
             documento,
+            visores: Visores::de(documento, habia),
             letras: letras.collect(),
-            escritos: HashSet::new(),
+            pasos: HashMap::new(),
             vistos: HashSet::new(),
             pendientes: Vec::new(),
-            leido: 0,
+            dados: 0,
         }
     }
 
     /// `None` si algo no se pudo leer: entonces no se sabe qué se escribe.
     fn paginas(&mut self, paginas: &[ObjectId]) -> Option<()> {
         for &pagina in paginas {
-            self.pendientes.push(Dibujo {
-                contenidos: self.documento.get_page_contents(pagina),
-                recursos: pagina,
-                letra: None,
-            });
-            for apariencia in apariencias(self.documento, pagina) {
-                self.dibujar(apariencia, pagina, None);
-            }
+            let sitio = self.visores.hoja(pagina);
+            self.hoja(pagina, sitio)?;
         }
-        while let Some(dibujo) = self.pendientes.pop() {
-            if self.vistos.insert(dibujo.clone()) {
-                self.leer(&dibujo)?;
+        for &pagina in paginas {
+            if let Some(sitio) = self.visores.otra_vez(pagina) {
+                self.vistos.clear();
+                self.hoja(pagina, sitio)?;
             }
         }
         Some(())
     }
 
-    fn dibujar(&mut self, contenido: ObjectId, prestados: ObjectId, letra: Option<ObjectId>) {
-        let Ok(Object::Stream(flujo)) = self.documento.get_object(contenido) else {
-            return;
-        };
-        let trae_los_suyos = flujo.dict.has(b"Resources");
+    fn hoja(&mut self, pagina: ObjectId, sitio: Sitio) -> Option<()> {
+        let puestas = Puestas::default();
         self.pendientes.push(Dibujo {
-            contenidos: vec![contenido],
-            recursos: if trae_los_suyos { contenido } else { prestados },
-            letra,
+            contenido: pagina,
+            sitio,
+            puestas,
         });
-    }
-
-    fn leer(&mut self, dibujo: &Dibujo) -> Option<()> {
-        let mut contenido = Vec::new();
-        for &parte in &dibujo.contenidos {
-            if let Ok(Object::Stream(flujo)) = self.documento.get_object(parte) {
-                contenido.extend_from_slice(&completo(self.documento, flujo)?);
-                contenido.push(b'\n');
+        for apariencia in apariencias(self.documento, pagina) {
+            self.dibujar(sitio, TODOS, Clase::Apariencia, apariencia, puestas);
+        }
+        while let Some(dibujo) = self.pendientes.pop() {
+            if self.vistos.insert(dibujo) {
+                self.leer(dibujo)?;
             }
         }
-        self.leido = self.leido.checked_add(contenido.len())?;
-        if self.leido > TOPE_LEIDO {
+        Some(())
+    }
+
+    fn dibujar(
+        &mut self,
+        sitio: Sitio,
+        quienes: Quienes,
+        clase: Clase,
+        contenido: ObjectId,
+        puestas: Puestas,
+    ) {
+        if matches!(self.documento.get_object(contenido), Ok(Object::Stream(_))) {
+            let sitio = self.visores.dentro(sitio, quienes, clase, Some(contenido));
+            self.pendientes.push(Dibujo {
+                contenido,
+                sitio,
+                puestas,
+            });
+        }
+    }
+
+    fn leer(&mut self, dibujo: Dibujo) -> Option<()> {
+        let pasos = match self.pasos.get(&dibujo.contenido) {
+            Some(pasos) => pasos.clone(),
+            None => {
+                let pasos: Rc<[Paso]> =
+                    pasos_de(&entero(self.documento, dibujo.contenido)?)?.into();
+                self.pasos.insert(dibujo.contenido, pasos.clone());
+                pasos
+            }
+        };
+        self.dados += pasos.len() + 1;
+        if self.dados > TOPE_DE_PASOS {
             return None;
         }
-        let mut letra = dibujo.letra;
+        let mut puestas = dibujo.puestas;
         let mut guardadas = Vec::new();
-        let mut desde = 0;
-        let mut trozos = Trozos::de(&contenido);
-        for trozo in &mut trozos {
-            let palabra = &contenido[trozo.clone()];
-            if !es_operador(palabra) {
+        for paso in pasos.iter() {
+            match paso {
+                Paso::Guarda => guardadas.push(puestas),
+                Paso::Repone => puestas = guardadas.pop().unwrap_or(puestas),
+                Paso::Escribe(codigos) => self.escribir(codigos, puestas, dibujo.sitio),
+                Paso::Nombra(categoria, nombre) => {
+                    puestas = self.nombrar(*categoria, nombre, &dibujo, puestas);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn escribir(&mut self, codigos: &[u8], puestas: Puestas, sitio: Sitio) {
+        for (visor, puesta) in puestas.iter().enumerate() {
+            let Some(id) = puesta.filter(|_| !puestas[..visor].contains(puesta)) else {
                 continue;
+            };
+            let Some(letra) = self.letras.get_mut(&id) else {
+                continue;
+            };
+            let glifos: Vec<ObjectId> = codigos
+                .iter()
+                .filter_map(|&codigo| letra.escribir(codigo))
+                .collect();
+            let quienes = puestas.map(|otra| otra == Some(id));
+            let clase = Clase::Letra;
+            let sitio = self.visores.dentro(sitio, quienes, clase, Some(id));
+            let puestas = quienes.map(|la_tiene| la_tiene.then_some(id));
+            for glifo in glifos {
+                self.dibujar(sitio, quienes, Clase::Glifo, glifo, puestas);
             }
-            let escrito = &contenido[desde..trozo.end];
-            desde = trozo.end;
-            match palabra {
-                b"q" => guardadas.push(letra),
-                b"Q" => letra = guardadas.pop().unwrap_or(letra),
-                b"Tj" | b"TJ" | b"'" | b"\"" => {
-                    if let Some(letra) = letra {
-                        self.escribir(letra, &operacion(escrito)?, dibujo.recursos);
-                    }
-                }
-                b"Tf" | b"gs" | b"Do" | b"scn" | b"SCN" if escrito.contains(&b'/') => {
-                    letra = self.nombrar(&operacion(escrito)?, dibujo, letra);
-                }
-                _ => {}
-            }
-        }
-        (!trozos.a_medias).then_some(())
-    }
-
-    fn escribir(&mut self, id: ObjectId, operacion: &Operation, prestados: ObjectId) {
-        let Some(letra) = self.letras.get_mut(&id) else {
-            return;
-        };
-        let trae_los_suyos = letra.diccionario.has(b"Resources");
-        let recursos = if trae_los_suyos { id } else { prestados };
-        let glifos: Vec<ObjectId> = textos(operacion)
-            .flatten()
-            .filter(|&&codigo| self.escritos.insert((id, recursos, codigo)))
-            .flat_map(|&codigo| letra.escribir(codigo))
-            .collect();
-        for glifo in glifos {
-            self.dibujar(glifo, recursos, Some(id));
         }
     }
 
-    /// Sigue lo que una operación nombra entre los recursos y devuelve la letra que queda puesta.
+    /// Sigue lo que un nombre encuentra entre los recursos y devuelve las letras que quedan puestas.
     fn nombrar(
         &mut self,
-        operacion: &Operation,
+        categoria: usize,
+        nombre: &[u8],
         dibujo: &Dibujo,
-        letra: Option<ObjectId>,
-    ) -> Option<ObjectId> {
-        let categoria: &[u8] = match operacion.operator.as_str() {
-            "Tf" => b"Font",
-            "gs" => b"ExtGState",
-            "Do" => b"XObject",
-            _ => b"Pattern",
-        };
-        let mut nombres = operacion
-            .operands
-            .iter()
-            .filter_map(|uno| uno.as_name().ok());
-        let entrada = nombres
-            .next()
-            .and_then(|nombrado| self.recurso(dibujo.recursos, categoria, nombrado))
-            .and_then(|entrada| self.documento.dereference(entrada).ok());
-        match entrada {
-            Some((id, _)) if categoria == b"Font" => return id,
-            Some((Some(id), Object::Stream(flujo))) if se_dibuja(self.documento, flujo) => {
-                // Una trama empieza con lo que tenía quien la usa, no con lo que haya puesto después.
-                let de_trama = categoria == b"Pattern";
-                self.dibujar(
-                    id,
-                    dibujo.recursos,
-                    if de_trama { dibujo.letra } else { letra },
-                );
+        mut puestas: Puestas,
+    ) -> Puestas {
+        for hallazgo in self.visores.hallar(dibujo.sitio, categoria, nombre) {
+            let Some(entrada) = hallazgo.entrada else {
+                continue;
+            };
+            let quienes = hallazgo.quienes;
+            let con = |letra: Option<ObjectId>, puestas: Puestas| -> Puestas {
+                array::from_fn(|visor| {
+                    if quienes[visor] {
+                        letra
+                    } else {
+                        puestas[visor]
+                    }
+                })
+            };
+            if categoria == LETRAS {
+                if let Ok((letra, _)) = self.documento.dereference(entrada) {
+                    puestas = con(letra, puestas);
+                }
+                continue;
             }
-            Some((_, Object::Dictionary(estado))) => {
-                return self.estado(estado, dibujo.recursos, letra);
+            for (clase, id) in dibujados(self.documento, entrada) {
+                match clase {
+                    Clase::Letra => puestas = con(Some(id), puestas),
+                    // Una trama empieza con lo que tenía quien la usa, no con lo que haya puesto después.
+                    Clase::Trama => {
+                        self.dibujar(dibujo.sitio, quienes, clase, id, dibujo.puestas);
+                    }
+                    _ => self.dibujar(dibujo.sitio, quienes, clase, id, puestas),
+                }
+            }
+        }
+        puestas
+    }
+}
+
+/// `None` si alguna operación no se entiende.
+fn pasos_de(contenido: &[u8]) -> Option<Vec<Paso>> {
+    let mut pasos = Vec::new();
+    operaciones(contenido, |operador, escrito| {
+        match operador {
+            b"q" => pasos.push(Paso::Guarda),
+            b"Q" => pasos.push(Paso::Repone),
+            b"Tj" | b"TJ" | b"'" | b"\"" => {
+                if !matches!(pasos.last(), Some(Paso::Escribe(_))) {
+                    pasos.push(Paso::Escribe(Vec::new()));
+                }
+                let escrita = operacion(escrito)?;
+                if let Some(Paso::Escribe(codigos)) = pasos.last_mut() {
+                    for codigo in textos(&escrita).flatten() {
+                        if !codigos.contains(codigo) {
+                            codigos.push(*codigo);
+                        }
+                    }
+                }
+            }
+            b"Tf" | b"gs" | b"Do" | b"scn" | b"SCN" if escrito.contains(&b'/') => {
+                let escrita = operacion(escrito)?;
+                let nombre = escrita.operands.iter().find_map(|uno| uno.as_name().ok());
+                let nombrado = categoria_de(operador).zip(nombre);
+                pasos.extend(nombrado.map(|(una, nombre)| Paso::Nombra(una, nombre.to_vec())));
             }
             _ => {}
         }
-        letra
-    }
-
-    fn recurso(&self, dueno: ObjectId, categoria: &[u8], nombrado: &[u8]) -> Option<&'a Object> {
-        let dueno = diccionario(self.documento.objects.get(&dueno)?)?;
-        let recursos = hijo(self.documento, dueno, b"Resources")?;
-        hijo(self.documento, recursos, categoria)?
-            .get(nombrado)
-            .ok()
-    }
-
-    /// Un estado gráfico, o una trama que trae uno, puede poner una letra y dibujar una máscara.
-    fn estado(
-        &mut self,
-        estado: &'a Dictionary,
-        prestados: ObjectId,
-        letra: Option<ObjectId>,
-    ) -> Option<ObjectId> {
-        let estado = hijo(self.documento, estado, b"ExtGState").unwrap_or(estado);
-        let mascara = hijo(self.documento, estado, b"SMask");
-        let grupo = mascara.and_then(|mascara| mascara.get(b"G").ok()?.as_reference().ok());
-        if let Some(grupo) = grupo {
-            self.dibujar(grupo, prestados, letra);
-        }
-        let puesta = lista(self.documento, estado, b"Font").first();
-        let puesta = puesta.and_then(|puesta| self.documento.dereference(puesta).ok());
-        puesta.map_or(letra, |(id, _)| id)
-    }
+        Some(())
+    })?;
+    Some(pasos)
 }
 
 /// Una sola operación con lo que lleva delante.
@@ -336,7 +374,7 @@ mod pruebas {
         let dibujos: Dictionary = glifos
             .iter()
             .map(|&(_, nombre)| {
-                let dibujo = flujo(documento, Dictionary::new(), &format!("% [{nombre}]"));
+                let dibujo = flujo(documento, Dictionary::new(), &format!("[({nombre})] x"));
                 (nombre.as_bytes().to_vec(), dibujo.into())
             })
             .collect();
@@ -367,8 +405,8 @@ mod pruebas {
             if let Ok(flujo) = objeto.as_stream() {
                 let escrito = String::from_utf8_lossy(&flujo.content);
                 let nombre = escrito
-                    .strip_prefix("% [")
-                    .and_then(|x| x.strip_suffix("]"));
+                    .strip_prefix("[(")
+                    .and_then(|x| x.strip_suffix(")] x"));
                 nombres.extend(nombre.map(str::to_string));
             } else if let Ok(letra) = objeto.as_dict()
                 && let Some(codigos) = hijo(&documento, letra, b"Encoding")
@@ -399,6 +437,7 @@ mod pruebas {
             ("q /F 9 Tf (A) Tj Q (Z) Tj", "A"),
             ("/F 9 Tf q /Otra 9 Tf (Z) Tj Q (B) Tj", "B"),
             ("/F 9 Tf % (Z) Tj\n/Z gs", ""),
+            ("BI /W 1 /H 1 /BPC 8 /CS /G ID ) EI /F 9 Tf (A) Tj", "A"),
             ("/#46 9 Tf (A) Tj", "A"),
             ("/Fo Do", "B"),
             ("/F 9 Tf /Hereda Do", "C"),
@@ -443,6 +482,16 @@ mod pruebas {
             let hecho = quedan(d, contenido, recursos, Vec::new());
             assert_eq!(hecho, (esperados.to_string(), false), "{contenido}");
         }
+    }
+
+    #[test]
+    fn no_cuenta_lo_que_parece_escrito_dentro_de_una_imagen() {
+        let mut d = Document::with_version("1.7");
+        let puesta = letra(&mut d, &TODOS);
+        let recursos = dictionary! { "Font" => dictionary! { "F" => puesta } };
+        let contenido = "/F 9 Tf BI /W 10 /H 1 /BPC 8 /CS /G ID EI (Z) Tj EI (A) Tj";
+        let hecho = quedan(d, contenido, recursos, Vec::new());
+        assert_eq!(hecho, ("A".to_string(), true));
     }
 
     #[test]

@@ -2,7 +2,9 @@
 use crate::carga::pruebas::{CONTENIDO, HOJA, agregar, escribir};
 use crate::errores::QUEDO_ALGO;
 use crate::{comun, lectura};
+use flate2::{Compression, write::ZlibEncoder};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use std::io::Write;
 
 type Hojas<'a> = &'a [(usize, usize, i32)];
 
@@ -141,7 +143,7 @@ fn con_foto_compartida() -> Vec<u8> {
     let nota = d.add_object(nota);
     let mut hoja = |texto: &str, notas: Vec<Object>| {
         dictionary! {
-            "Contents" => flujo(&mut d, Dictionary::new(), &format!("/Im Do % {texto}")),
+            "Contents" => flujo(&mut d, Dictionary::new(), &format!("/Im Do ({texto}) Tj")),
             "Resources" => dictionary! { "XObject" => dictionary! { "Im" => foto } },
             "Annots" => notas,
         }
@@ -602,7 +604,7 @@ fn un_flujo_sin_final_no_se_lleva_el_de_la_hoja_que_no_sale() {
 
 #[test]
 fn un_flujo_con_su_largo_sigue_entero_aunque_traiga_otro_objeto() {
-    let dentro = "(uno)Tj % endobj\n7 0 obj << >> stream\nendstream endobj\n(dos)Tj";
+    let dentro = "(uno)Tj (\nendobj\n7 0 obj << >> stream\nendstream endobj\n)Tj (dos)Tj";
     let largo = dentro.len();
     let casos = [
         format!("4 0 obj\n<< /Length {largo} >>\nstream\n{dentro}\nendstream\nendobj\n"),
@@ -643,7 +645,7 @@ fn lo_que_sigue_al_final_de_los_datos_de_un_flujo_no_sale() {
         "DecodeParms" => dictionary! { "JBIG2Globals" => compartido },
     };
     let otra = d.add_object(Stream::new(de, segmento(48, b"VISIBLE-OTRA")));
-    let contenido = d.add_object(con_cola("/Una Do /Otra Do % VISIBLE-CONTENIDO\n"));
+    let contenido = d.add_object(con_cola("/Una Do /Otra Do (VISIBLE-CONTENIDO) Tj\n"));
     let recursos = dictionary! { "XObject" => dictionary! { "Una" => foto, "Otra" => otra } };
     let hoja = dictionary! { "Contents" => contenido, "Resources" => recursos };
 
@@ -668,8 +670,8 @@ fn los_glifos_que_solo_escribe_la_hoja_quitada_no_salen() {
         let mut d = Document::with_version("1.7");
         let foto = flujo(&mut d, dictionary! { "Subtype" => "Image" }, "SECRETO-FOTO");
         let suyos = dictionary! { "XObject" => dictionary! { "Im" => foto } };
-        let visible = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f % VISIBLE");
-        let secreto = flujo(&mut d, Dictionary::new(), "/Im Do % SECRETO");
+        let visible = flujo(&mut d, Dictionary::new(), "0 0 9 9 re f (VISIBLE) x");
+        let secreto = flujo(&mut d, Dictionary::new(), "/Im Do (SECRETO) x");
         let codigos = vec![65.into(), "visible".into(), "SECRETO-NOMBRE".into()];
         let letra = dictionary! {
             "Type" => "Font", "Subtype" => "Type3", "Resources" => suyos,
@@ -763,6 +765,18 @@ fn incrustada(filtro: &str, datos: &[u8]) -> Vec<u8> {
     [antes.as_bytes(), datos, b"\nEI Q"].concat()
 }
 
+/// Los contenidos de lo que sale que traen imágenes dentro.
+fn con_imagenes(hecho: &Document) -> Vec<Vec<u8>> {
+    let flujos = hecho
+        .objects
+        .values()
+        .filter_map(|uno| uno.as_stream().ok());
+    flujos
+        .filter_map(|flujo| Some(lectura::completo(hecho, flujo)?.into_owned()))
+        .filter(|contenido| lectura::contiene(contenido, b"BI "))
+        .collect()
+}
+
 /// Una hoja con el mismo contenido en todos los lugares donde puede ir uno.
 fn en_todos_lados(contenido: &[u8]) -> Vec<u8> {
     let mut d = Document::with_version("1.7");
@@ -826,13 +840,7 @@ fn las_imagenes_que_van_dentro_de_un_contenido_salen_sin_datos() {
         ("/F /AHx", b"56495349424c45> SECRETO".to_vec()),
     ] {
         let hecho = exportar(&en_todos_lados(&incrustada(filtro, &datos)), &[(0, 1, 0)]).unwrap();
-        let contenidos: Vec<Vec<u8>> = hecho
-            .objects
-            .values()
-            .filter_map(|objeto| lectura::completo(&hecho, objeto.as_stream().ok()?))
-            .map(std::borrow::Cow::into_owned)
-            .filter(|contenido| lectura::contiene(contenido, b"BI "))
-            .collect();
+        let contenidos = con_imagenes(&hecho);
         assert_eq!(contenidos.len(), 6, "{filtro}");
         for contenido in contenidos {
             assert!(!lectura::contiene(&contenido, b"SECRETO"), "{filtro}");
@@ -842,6 +850,121 @@ fn las_imagenes_que_van_dentro_de_un_contenido_salen_sin_datos() {
         }
         assert_eq!(crate::dudas(), 0, "{filtro}");
     }
+}
+
+#[test]
+fn los_comentarios_de_un_contenido_no_salen() {
+    let contenido = b"q%SECRETO\n(100 % VISIBLE)Tj % SECRETO\nQ";
+    let hecho = exportar(&en_todos_lados(contenido), &[(0, 1, 0)]).unwrap();
+    let flujos = hecho
+        .objects
+        .values()
+        .filter_map(|uno| uno.as_stream().ok());
+    let limpios = flujos
+        .map(|flujo| lectura::completo(&hecho, flujo).unwrap())
+        .filter(|contenido| contenido.ends_with(b"q\n(100 % VISIBLE)Tj \nQ"));
+    assert_eq!((limpios.count(), crate::dudas()), (6, 0));
+    assert!(!todo(&hecho).contains("SECRETO"));
+}
+
+#[test]
+fn una_imagen_con_comentarios_en_su_descripcion_se_escribe_una_vez() {
+    let contenido = incrustada("% SECRETO\n/F /DCT", &jpg_con_secretos());
+    let hecho = exportar(&en_todos_lados(&contenido), &[(0, 1, 0)]).unwrap();
+    for contenido in con_imagenes(&hecho) {
+        assert!(contenido.ends_with(&[b" ID ", JPG_LIMPIO, b"\nEI Q"].concat()));
+        assert!(!lectura::contiene(&contenido, b"SECRET"));
+    }
+    assert_eq!((con_imagenes(&hecho).len(), crate::dudas()), (6, 0));
+}
+
+#[test]
+fn de_una_hoja_con_su_contenido_partido_no_se_quita_nada_y_hay_dudas() {
+    let hacer = |partes: &[&str]| {
+        let mut d = Document::with_version("1.7");
+        let partes = partes
+            .iter()
+            .map(|parte| flujo(&mut d, Dictionary::new(), parte).into());
+        let contenidos: Vec<Object> = partes.collect();
+        let hoja = dictionary! { "Contents" => contenidos };
+        let hecho = exportar(&pdf(d, vec![hoja], Dictionary::new()), &[(0, 1, 0)]).unwrap();
+        (todo(&hecho).contains("% X"), crate::dudas())
+    };
+    for sigue in [
+        &["(uno", "dos % X\n) Tj"][..],
+        &["<41", "% X\n> Tj"],
+        &["BI /W 9 /H 1 /BPC 8 /CS /G ID", " % X\n7890 EI"],
+        // El principio del otro también se lee como comentario, y si se quita se vería.
+        &["q % X", "(OCULTO) Tj\nQ"],
+        &["q % X", "", "(OCULTO) Tj\nQ"],
+    ] {
+        assert_eq!(hacer(sigue), (true, 1), "{sigue:?}");
+    }
+    for aparte in [
+        &["(uno) % X\n", "Tj"][..],
+        &["q % X", "\n(VISIBLE) Tj Q"],
+        &["[(a) % X\n", "9 (b)] TJ % X"],
+    ] {
+        assert_eq!(hacer(aparte), (false, 0), "{aparte:?}");
+    }
+}
+
+fn con_flate(datos: &[u8]) -> Vec<u8> {
+    let mut escritor = ZlibEncoder::new(Vec::new(), Compression::none());
+    escritor.write_all(datos).unwrap();
+    escritor.finish().unwrap()
+}
+
+#[test]
+fn si_un_salto_de_dos_bytes_antes_de_los_datos_cambia_hay_dudas() {
+    let datos = con_flate(b"datos");
+    for (filtro, datos, separa, sobra, dudas) in [
+        ("Fl", &datos[..], " ", "x", 0),
+        ("Fl", &datos, "\r\n", "", 0),
+        ("Fl", &datos, "\r\n", "x", 1),
+        ("DCT", JPG_LIMPIO, "\r\n", "x", 0),
+        ("AHx", b"6461746F73>", "\r\n", "x", 0),
+    ] {
+        let antes = format!("BI /W 5 /H 1 /BPC 8 /CS /G /F /{filtro} ID{separa}");
+        let contenido = [antes.as_bytes(), datos, sobra.as_bytes(), b"\nEI"].concat();
+        let hecho = exportar(&en_todos_lados(&contenido), &[(0, 1, 0)]).unwrap();
+        assert_eq!(crate::dudas(), dudas, "{filtro} {separa:?} {sobra}");
+        for limpio in con_imagenes(&hecho) {
+            assert!(limpio.ends_with(&[datos, b"\nEI"].concat()));
+        }
+    }
+}
+
+#[test]
+fn una_imagen_con_un_ei_adentro_no_se_cierra_ahi() {
+    const FALSO: &[u8] = b"EI (PUNTOS) Tj ";
+    let flate = con_flate(FALSO);
+    let (inicio, resto) = JPG_LIMPIO.split_at(2);
+    let jpg = [inicio, b"\xFF\xFE\0\x11", FALSO, resto].concat();
+    for (de, datos, limpios) in [
+        ("/W 15 /H 1 /BPC 8 /CS /G", FALSO, FALSO),
+        ("/W 15 /H 1 /BPC 8 /CS /G /F /Fl", &flate, &flate),
+        ("/W 1 /H 1 /BPC 8 /CS /G /F /DCT", &jpg, JPG_LIMPIO),
+    ] {
+        for sobra in [&b""[..], b"SECRETO"] {
+            let contenido = [b"q BI ", de.as_bytes(), b" ID ", datos, sobra, b"\nEI Q"].concat();
+            let hecho = exportar(&en_todos_lados(&contenido), &[(0, 1, 0)]).unwrap();
+            for contenido in con_imagenes(&hecho) {
+                assert!(lectura::contiene(
+                    &contenido,
+                    &[limpios, b"\nEI Q"].concat()
+                ));
+                assert!(!lectura::contiene(&contenido, b"SECRETO"), "{de}");
+            }
+            assert_eq!((con_imagenes(&hecho).len(), crate::dudas()), (6, 1), "{de}");
+        }
+    }
+    let sobra = b"q BI /W 5 /H 1 /BPC 8 /CS /G ID datosSECRETO\nEI Q";
+    let hecho = exportar(&en_todos_lados(sobra), &[(0, 1, 0)]).unwrap();
+    for contenido in con_imagenes(&hecho) {
+        assert!(contenido.ends_with(b" ID datos\nEI Q"));
+    }
+    assert_eq!((con_imagenes(&hecho).len(), crate::dudas()), (6, 0));
 }
 
 #[test]
@@ -964,6 +1087,48 @@ fn revisar_la_foto(hecho: &Document, nombre: &str, clase: &str) {
 }
 
 #[test]
+fn un_recurso_que_solo_tenian_los_padres_de_la_hoja_da_dudas() {
+    let con = |[abuelo, padre, hoja]: [&str; 3], contenido: &str| {
+        let largo = contenido.len();
+        let partes = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            format!(
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 99 99] {abuelo} >>\nendobj\n"
+            ),
+            format!(
+                "3 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 {padre} >>\nendobj\n"
+            ),
+            format!("4 0 obj\n<< /Type /Page /Parent 3 0 R /Contents 5 0 R {hoja} >>\nendobj\n"),
+            format!("5 0 obj\n<< /Length {largo} >>\nstream\n{contenido}\nendstream\nendobj\n"),
+            "6 0 obj\n<< /Subtype /Image /Length 4 >>\nstream\nFOTO\nendstream\nendobj\n".into(),
+        ];
+        let pdf = escribir(&partes.each_ref().map(String::as_str)).into_bytes();
+        let hecho = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+        (crate::dudas(), todo(&hecho).contains("FOTO"))
+    };
+    let nada = "/Resources << /ProcSet [/PDF] >>";
+    let foto = "/Resources << /XObject << /Im 6 0 R >> >>";
+    let otra = "/Resources << /XObject << /Otra 6 0 R >> >>";
+    for (casos, contenido, esperado) in [
+        (["", foto, nada], "/Im Do", (1, false)),
+        ([foto, "", nada], "/Im Do", (1, false)),
+        // La categoría de su padre no lo tiene, y ahí acaba la búsqueda.
+        ([foto, otra, nada], "/Im Do", (0, false)),
+        // El nodo que sirve de recursos a su hoja trae además los suyos.
+        (["", foto, "/Resources 3 0 R"], "/Im Do", (1, false)),
+        // Lo que tiene la hoja es lo que se muestra.
+        ([foto, foto, foto], "/Im Do", (0, true)),
+        // Sin recursos propios hereda los del más cercano, y de los de más arriba no usa nada.
+        ([otra, foto, ""], "/Im Do", (0, true)),
+        ([foto, "", ""], "/Im Do", (0, true)),
+        (["", foto, nada], "/Otra Do", (0, false)),
+        ([otra, foto, nada], "q Q", (0, false)),
+    ] {
+        assert_eq!(con(casos, contenido), esperado, "{casos:?} {contenido}");
+    }
+}
+
+#[test]
 fn un_recurso_que_habia_y_no_salio_da_dudas() {
     let con = |nombre: &str, formas: &str| {
         let primera = format!("/Resources << /XObject << {formas} >> >>");
@@ -1047,5 +1212,455 @@ fn avisa_de_un_formulario_solo_si_sale_un_campo_que_se_podia_llenar() {
     assert_eq!(avisa(&[(0, 1, 0), (0, 2, 0)]), 0);
     for pagina in 3..=8 {
         assert_eq!(avisa(&[(0, 1, 0), (0, pagina, 0)]), 1, "hoja {pagina}");
+    }
+}
+
+/// Cada categoría con lo que la usa y un recurso que se reconoce por su marca.
+const COSAS: [(&str, &str, &str); 7] = [
+    (
+        "ColorSpace",
+        "/R1 cs",
+        "[/Separation /MARCA /DeviceGray 5 0 R]",
+    ),
+    ("ExtGState", "/R1 gs", "<< /MARCA 1 >>"),
+    ("Font", "/R1 9 Tf", "<< /Subtype /Type1 /BaseFont /MARCA >>"),
+    (
+        "Pattern",
+        "/Pattern cs /R1 scn",
+        "<< /PatternType 2 /MARCA 1 >>",
+    ),
+    (
+        "Properties",
+        "/OC /R1 BDC EMC",
+        "<< /Type /OCG /Name (MARCA) >>",
+    ),
+    ("Shading", "/R1 sh", "<< /ShadingType 2 /MARCA 1 >>"),
+    (
+        "XObject",
+        "/R1 Do",
+        "<< /Subtype /Image /MARCA 1 /Length 1 >>\nstream\nF\nendstream",
+    ),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dueno {
+    Hoja,
+    Forma,
+    Apariencia,
+    Trama,
+    Letra,
+    Mascara,
+}
+
+/// Quién dibuja al dueño y qué recursos trae ese contenido.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Desde {
+    LaHoja,
+    UnaFormaConLosSuyos,
+    UnaFormaSinRecursos,
+}
+
+/// Qué le falta al dueño en sus recursos.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Falta {
+    Todo,
+    LaCategoria,
+    ElNombre,
+}
+
+/// De quién son los recursos que sí lo tienen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tiene {
+    LaHoja,
+    LaForma,
+    ElNodo,
+}
+
+use Desde::{LaHoja, UnaFormaConLosSuyos, UnaFormaSinRecursos};
+use Falta::{ElNombre, LaCategoria, Todo};
+
+/// Quién lo encuentra si lo tienen la hoja, la forma de en medio o el nodo de arriba: Chrome,
+/// Firefox o nuestro dibujo (`N`). Se vio con un PDF por cada casilla en los tres.
+#[rustfmt::skip]
+const TABLA: [(Dueno, Desde, Falta, [&str; 3]); 42] = [
+    (Dueno::Hoja, LaHoja, Todo, ["", "", "CFN"]),
+    (Dueno::Hoja, LaHoja, LaCategoria, ["", "", "F"]),
+    (Dueno::Hoja, LaHoja, ElNombre, ["", "", ""]),
+    (Dueno::Forma, LaHoja, Todo, ["CFN", "", "F"]),
+    (Dueno::Forma, LaHoja, LaCategoria, ["C", "", ""]),
+    (Dueno::Forma, LaHoja, ElNombre, ["", "", ""]),
+    (Dueno::Forma, UnaFormaConLosSuyos, Todo, ["C", "CFN", ""]),
+    (Dueno::Forma, UnaFormaConLosSuyos, LaCategoria, ["C", "", ""]),
+    (Dueno::Forma, UnaFormaConLosSuyos, ElNombre, ["", "", ""]),
+    (Dueno::Forma, UnaFormaSinRecursos, Todo, ["CFN", "", "F"]),
+    (Dueno::Forma, UnaFormaSinRecursos, LaCategoria, ["C", "", ""]),
+    (Dueno::Forma, UnaFormaSinRecursos, ElNombre, ["", "", ""]),
+    (Dueno::Apariencia, LaHoja, Todo, ["CN", "", ""]),
+    (Dueno::Apariencia, LaHoja, LaCategoria, ["C", "", ""]),
+    (Dueno::Apariencia, LaHoja, ElNombre, ["", "", ""]),
+    (Dueno::Trama, LaHoja, Todo, ["F", "", "F"]),
+    (Dueno::Trama, LaHoja, LaCategoria, ["F", "", "F"]),
+    (Dueno::Trama, LaHoja, ElNombre, ["", "", ""]),
+    (Dueno::Trama, UnaFormaConLosSuyos, Todo, ["", "F", ""]),
+    (Dueno::Trama, UnaFormaConLosSuyos, LaCategoria, ["", "F", ""]),
+    (Dueno::Trama, UnaFormaConLosSuyos, ElNombre, ["", "", ""]),
+    (Dueno::Trama, UnaFormaSinRecursos, Todo, ["F", "", "F"]),
+    (Dueno::Trama, UnaFormaSinRecursos, LaCategoria, ["F", "", "F"]),
+    (Dueno::Trama, UnaFormaSinRecursos, ElNombre, ["", "", ""]),
+    (Dueno::Letra, LaHoja, Todo, ["CFN", "", "F"]),
+    (Dueno::Letra, LaHoja, LaCategoria, ["", "", ""]),
+    (Dueno::Letra, LaHoja, ElNombre, ["", "", ""]),
+    (Dueno::Letra, UnaFormaConLosSuyos, Todo, ["", "CFN", ""]),
+    (Dueno::Letra, UnaFormaConLosSuyos, LaCategoria, ["", "", ""]),
+    (Dueno::Letra, UnaFormaConLosSuyos, ElNombre, ["", "", ""]),
+    (Dueno::Letra, UnaFormaSinRecursos, Todo, ["CFN", "", "F"]),
+    (Dueno::Letra, UnaFormaSinRecursos, LaCategoria, ["", "", ""]),
+    (Dueno::Letra, UnaFormaSinRecursos, ElNombre, ["", "", ""]),
+    (Dueno::Mascara, LaHoja, Todo, ["CFN", "", "F"]),
+    (Dueno::Mascara, LaHoja, LaCategoria, ["C", "", ""]),
+    (Dueno::Mascara, LaHoja, ElNombre, ["", "", ""]),
+    (Dueno::Mascara, UnaFormaConLosSuyos, Todo, ["C", "FN", ""]),
+    (Dueno::Mascara, UnaFormaConLosSuyos, LaCategoria, ["C", "", ""]),
+    (Dueno::Mascara, UnaFormaConLosSuyos, ElNombre, ["", "", ""]),
+    (Dueno::Mascara, UnaFormaSinRecursos, Todo, ["CFN", "", "F"]),
+    (Dueno::Mascara, UnaFormaSinRecursos, LaCategoria, ["C", "", ""]),
+    (Dueno::Mascara, UnaFormaSinRecursos, ElNombre, ["", "", ""]),
+];
+
+/// Un caso de la tabla repetido en dos hojas, cada una con su recurso y con el dueño compartido, y
+/// una tercera con los recursos de la primera y sin usar nada. `None` si para llegar al dueño ya hace
+/// falta la categoría: entonces es otro caso.
+fn en_dos_hojas(
+    (dueno, desde, falta, _): (Dueno, Desde, Falta, [&str; 3]),
+    tiene: Tiene,
+    (categoria, usa, recurso): (&str, &str, &str),
+) -> Option<Vec<u8>> {
+    let (clase, pone, valor) = match dueno {
+        Dueno::Hoja | Dueno::Apariencia => ("", "", ""),
+        Dueno::Forma => ("XObject", "/D Do", "3 0 R"),
+        Dueno::Trama => ("Pattern", "/Pattern cs /D scn", "3 0 R"),
+        Dueno::Letra => ("Font", "/D 9 Tf (a) Tj", "3 0 R"),
+        Dueno::Mascara => ("ExtGState", "/D gs", "<< /SMask << /G 3 0 R >> >>"),
+    };
+    let por_una_forma = desde != LaHoja;
+    if clase == categoria || por_una_forma && categoria == "XObject" {
+        return None;
+    }
+    let recursos = |partes: &[(&str, &str)]| {
+        let partes = partes.iter().filter(|(clase, _)| !clase.is_empty());
+        let partes = partes.map(|(clase, uno)| format!("/{clase} << {uno} >> "));
+        format!("/Resources << {}>>", partes.collect::<String>())
+    };
+    let flujo = |numero: usize, de: &str, contenido: &str| {
+        let largo = contenido.len();
+        format!(
+            "{numero} 0 obj\n<< {de} /Length {largo} >>\nstream\n{contenido}\nendstream\nendobj\n"
+        )
+    };
+    let suyos = match falta {
+        Todo => String::new(),
+        LaCategoria => recursos(&[]),
+        ElNombre => recursos(&[(categoria, "/Otra 5 0 R")]),
+    };
+    let mut objetos = vec![
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [6 0 R 11 0 R] /Count 3 /MediaBox [0 0 9 9] >>\nendobj\n"
+            .to_string(),
+        match dueno {
+            Dueno::Letra => format!(
+                "3 0 obj\n<< /Type /Font /Subtype /Type3 /CharProcs << /a 4 0 R >> \
+                 /Encoding << /Differences [97 /a] >> {suyos} >>\nendobj\n"
+            ),
+            Dueno::Trama => flujo(3, &format!("/PatternType 1 {suyos}"), usa),
+            _ => flujo(3, &format!("/Subtype /Form {suyos}"), usa),
+        },
+        flujo(4, "", usa),
+        "5 0 obj\n<< /FunctionType 2 /Domain [0 1] /N 1 >>\nendobj\n".to_string(),
+    ];
+    for (una, nodo) in [6, 11].into_iter().enumerate() {
+        let [hoja, contenido, forma, marcado] = [1, 2, 3, 4].map(|sigue| nodo + sigue);
+        let entrada = format!("/R1 {marcado} 0 R");
+        let con = |de: Tiene| {
+            if tiene == de {
+                (categoria, entrada.as_str())
+            } else {
+                ("", "")
+            }
+        };
+        let pone_al_dueno = format!("/D {valor}");
+        let del_dueno = (clase, pone_al_dueno.as_str());
+        let a_la_forma = format!(
+            "/Fo {forma} 0 R {}",
+            if clase == "XObject" {
+                &pone_al_dueno
+            } else {
+                ""
+            }
+        );
+        let de_la_hoja = match desde {
+            LaHoja => recursos(&[del_dueno, con(Tiene::LaHoja)]),
+            UnaFormaConLosSuyos => recursos(&[("XObject", &a_la_forma), con(Tiene::LaHoja)]),
+            UnaFormaSinRecursos if clase == "XObject" => {
+                recursos(&[("XObject", &a_la_forma), con(Tiene::LaHoja)])
+            }
+            UnaFormaSinRecursos => {
+                recursos(&[("XObject", &a_la_forma), del_dueno, con(Tiene::LaHoja)])
+            }
+        };
+        let de_la_hoja = if dueno == Dueno::Hoja {
+            &suyos
+        } else {
+            &de_la_hoja
+        };
+        let de_la_forma = match desde {
+            UnaFormaConLosSuyos => recursos(&[del_dueno, con(Tiene::LaForma)]),
+            _ => String::new(),
+        };
+        let nota = match dueno {
+            Dueno::Apariencia => {
+                "/Annots [<< /Subtype /Stamp /Rect [0 0 9 9] /AP << /N 3 0 R >> >>]"
+            }
+            _ => "",
+        };
+        let dibuja = match dueno {
+            Dueno::Hoja => usa,
+            _ if por_una_forma => "/Fo Do",
+            _ => pone,
+        };
+        let del_nodo = recursos(&[con(Tiene::ElNodo)]);
+        let (callada, cuantas) = if una == 0 { ("16 0 R", 2) } else { ("", 1) };
+        objetos.extend([
+            format!(
+                "{nodo} 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [{hoja} 0 R {callada}] \
+                 /Count {cuantas} {del_nodo} >>\nendobj\n"
+            ),
+            format!(
+                "{hoja} 0 obj\n<< /Type /Page /Parent {nodo} 0 R /Contents {contenido} 0 R \
+                 {de_la_hoja} {nota} >>\nendobj\n"
+            ),
+            flujo(contenido, "", dibuja),
+            flujo(forma, &format!("/Subtype /Form {de_la_forma}"), pone),
+            format!(
+                "{marcado} 0 obj\n{}\nendobj\n",
+                recurso.replace("MARCA", &format!("MARCA{una}"))
+            ),
+        ]);
+        if una == 0 {
+            objetos.push(format!(
+                "16 0 obj\n<< /Type /Page /Parent 6 0 R /Contents 17 0 R {de_la_hoja} >>\nendobj\n"
+            ));
+        }
+    }
+    objetos.push(flujo(17, "", "q Q"));
+    let objetos: Vec<&str> = objetos.iter().map(String::as_str).collect();
+    Some(escribir(&objetos).into_bytes())
+}
+
+/// Cada caso de la tabla con lo que se espera de él y su archivo.
+fn casos_de_la_tabla() -> impl Iterator<Item = (String, &'static str, Tiene, Vec<u8>)> {
+    TABLA.into_iter().flat_map(|fila| {
+        let (dueno, desde, falta, hallan) = fila;
+        let tienen = [Tiene::LaHoja, Tiene::LaForma, Tiene::ElNodo];
+        tienen
+            .into_iter()
+            .zip(hallan)
+            .flat_map(move |(tiene, hallan)| {
+                COSAS.into_iter().filter_map(move |cosa| {
+                    let pdf = en_dos_hojas(fila, tiene, cosa)?;
+                    let caso = format!("{} {dueno:?} {desde:?} {falta:?} {tiene:?}", cosa.0);
+                    Some((caso, hallan, tiene, pdf))
+                })
+            })
+    })
+}
+
+#[test]
+fn lo_que_algun_visor_encuentra_sigue_en_su_lugar_o_da_dudas() {
+    let lo_tiene = |documento: &Document, de: &Dictionary| {
+        let recursos = lectura::hijo(documento, de, b"Resources");
+        let mut suyos = recursos.into_iter().flat_map(Dictionary::iter);
+        suyos.any(|(_, una)| una.as_dict().is_ok_and(|una| una.has(b"R1")))
+    };
+    for (caso, hallan, tiene, pdf) in casos_de_la_tabla() {
+        let documento = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+        let hecho = todo(&documento);
+        let lo_vemos = hallan.contains('N');
+        let sale = lo_vemos || !hallan.is_empty() && tiene != Tiene::ElNodo;
+        assert_eq!(hecho.contains("MARCA0"), sale, "{caso}\n{hecho}");
+        let hoja = documento.page_iter().next().unwrap();
+        let en_la_hoja = lo_tiene(&documento, documento.get_dictionary(hoja).unwrap());
+        assert_eq!(
+            en_la_hoja,
+            sale && tiene != Tiene::LaForma,
+            "{caso}\n{hecho}"
+        );
+        let dudas = !hallan.is_empty() && !lo_vemos;
+        assert_eq!(crate::dudas(), i32::from(dudas), "{caso}\n{hecho}");
+        // El mismo dueño, desde dos hojas a la vez.
+        let hecho = todo(&exportar(&pdf, &[(0, 1, 0), (0, 3, 0)]).unwrap());
+        for marca in ["MARCA0", "MARCA1"] {
+            assert_eq!(hecho.contains(marca), sale, "{caso} {marca}\n{hecho}");
+        }
+        assert_eq!(crate::dudas(), i32::from(dudas), "{caso}\n{hecho}");
+    }
+}
+
+#[test]
+fn lo_que_solo_encuentra_la_hoja_quitada_no_sale() {
+    for (caso, .., pdf) in casos_de_la_tabla() {
+        for (hoja, ajena) in [(1, "MARCA1"), (3, "MARCA0")] {
+            let hecho = todo(&exportar(&pdf, &[(0, hoja, 0)]).unwrap());
+            assert!(!hecho.contains(ajena), "{caso} {hoja}\n{hecho}");
+        }
+        // La que comparte los recursos de la primera y no usa ninguno.
+        let hecho = todo(&exportar(&pdf, &[(0, 2, 0)]).unwrap());
+        assert!(!hecho.contains("MARCA"), "{caso}\n{hecho}");
+        assert_eq!(crate::dudas(), 0, "{caso}");
+    }
+}
+
+/// Una hoja que dibuja una forma, con los recursos y el contenido de cada una. En los recursos puede
+/// ir una foto (3), un color (4), una letra (5) que dibuja `a` y `b`, y otra forma (11) que usa un
+/// color y no lo trae.
+fn con_una_forma([de_la_hoja, hoja, de_la_forma, forma]: [&str; 4]) -> Vec<u8> {
+    let flujo = |numero: usize, de: &str, contenido: &str| {
+        let largo = contenido.len();
+        format!(
+            "{numero} 0 obj\n<< {de} /Length {largo} >>\nstream\n{contenido}\nendstream\nendobj\n"
+        )
+    };
+    let partes = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [9 0 R] /Count 1 /MediaBox [0 0 9 9] >>\nendobj\n".into(),
+        flujo(3, "/Subtype /Image", "FOTO"),
+        "4 0 obj\n[/Separation /TINTA /DeviceGray << >>]\nendobj\n".into(),
+        "5 0 obj\n<< /Type /Font /Subtype /Type3 /CharProcs << /a 6 0 R /b 7 0 R >> \
+         /Encoding << /Differences [97 /a /b] >> >>\nendobj\n"
+            .into(),
+        flujo(6, "", "(GLIFO-A) x"),
+        flujo(7, "", "(GLIFO-B) x"),
+        flujo(8, &format!("/Subtype /Form {de_la_forma}"), forma),
+        format!(
+            "9 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 10 0 R /Resources << {de_la_hoja} >> >>\nendobj\n"
+        ),
+        flujo(10, "", hoja),
+        flujo(11, "/Subtype /Form /Resources << >>", "/Im cs"),
+    ];
+    escribir(&partes.each_ref().map(String::as_str)).into_bytes()
+}
+
+#[test]
+fn se_mira_con_que_se_usa_cada_nombre_y_no_solo_si_esta() {
+    let foto = "/XObject << /Fo 8 0 R /Im 3 0 R >>";
+    let color = "/XObject << /Fo 8 0 R >> /ColorSpace << /Im 4 0 R >>";
+    let suelta = "BI /W 1 /H 1 /BPC 8 /CS /Im ID x\nEI";
+    let vacios = "/Resources << >>";
+    for (de_la_hoja, de_la_forma, forma, esperado) in [
+        (foto, vacios, "/Im Do", (true, 1)),
+        // Con otra operación el nombre es de otra categoría, y en un texto no es de ninguna.
+        (foto, vacios, "/Im gs (/Im Do) Tj", (false, 0)),
+        (color, vacios, "/Im cs", (true, 1)),
+        (color, vacios, "/Im Do", (false, 0)),
+        // Unos recursos o una categoría que no llevan a nada son como no traerlos.
+        (foto, "/Resources null", "/Im Do", (true, 0)),
+        (foto, "/Resources 19 0 R", "/Im Do", (true, 1)),
+        (foto, "/Resources << /XObject null >>", "/Im Do", (true, 1)),
+        // El color de una foto se busca en la hoja aunque la forma traiga otros.
+        (color, vacios, suelta, (true, 1)),
+        (
+            color,
+            "/Resources << /ColorSpace << /Otro /DeviceGray >> >>",
+            suelta,
+            (true, 1),
+        ),
+        (
+            color,
+            "/Resources << /ColorSpace << /Otro /DeviceGray >> >>",
+            "/Im cs",
+            (false, 0),
+        ),
+        (color, "", suelta, (true, 0)),
+    ] {
+        let pdf = con_una_forma([de_la_hoja, "/Fo Do", de_la_forma, forma]);
+        let hecho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+        let sale = hecho.contains("FOTO") || hecho.contains("TINTA");
+        let caso = format!("{de_la_hoja} {de_la_forma} {forma}");
+        assert_eq!((sale, crate::dudas()), esperado, "{caso}\n{hecho}");
+    }
+}
+
+#[test]
+fn lo_que_va_dentro_de_una_trama_busca_en_la_hoja_solo_el_color_de_una_foto() {
+    let de_la_hoja = "/Pattern << /Fo 8 0 R >> /ColorSpace << /Im 4 0 R >>";
+    let trama = "/PatternType 1 /Resources << /XObject << /Sin 11 0 R >> \
+                 /ColorSpace << /Otro /DeviceGray >> >>";
+    for (usa, dudas) in [
+        ("BI /W 1 /H 1 /BPC 8 /CS /Im ID x\nEI", 1),
+        ("/Im cs", 0),
+        ("/Sin Do", 0),
+    ] {
+        let pdf = con_una_forma([de_la_hoja, "/Pattern cs /Fo scn", trama, usa]);
+        let hecho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+        assert_eq!(hecho.contains("TINTA"), dudas == 1, "{usa}\n{hecho}");
+        assert_eq!(crate::dudas(), dudas, "{usa}");
+    }
+}
+
+#[test]
+fn una_categoria_que_se_queda_sin_nombres_no_se_quita() {
+    // La forma no encontraba la foto porque los suyos no la nombran; la hoja sí la usa.
+    let hoja = "/XObject << /Fo 8 0 R /Im 3 0 R >>";
+    let forma = "/Resources << /XObject << /Otra 3 0 R >> >>";
+    let pdf = con_una_forma([hoja, "/Fo Do /Im Do", forma, "/Im Do"]);
+    let hecho = exportar(&pdf, &[(0, 1, 0)]).unwrap();
+    assert_eq!(crate::dudas(), 0);
+    let mut formas = hecho.objects.values().filter_map(|objeto| {
+        let recursos = objeto.as_stream().ok()?.dict.get(b"Resources").ok()?;
+        recursos
+            .as_dict()
+            .ok()?
+            .get(b"XObject")
+            .ok()?
+            .as_dict()
+            .ok()
+    });
+    assert!(formas.next().is_some_and(Dictionary::is_empty));
+}
+
+#[test]
+fn quedan_los_glifos_que_escribe_cualquier_visor() {
+    for (de_la_forma, dudas) in [("", 0), ("/Resources << >>", 1)] {
+        let de_la_hoja = "/XObject << /Fo 8 0 R >> /Font << /T 5 0 R >>";
+        let pdf = con_una_forma([de_la_hoja, "/Fo Do", de_la_forma, "/T 9 Tf (a) Tj"]);
+        let hecho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+        assert!(hecho.contains("GLIFO-A"), "{hecho}");
+        assert!(!hecho.contains("GLIFO-B"), "{hecho}");
+        assert_eq!(crate::dudas(), dudas);
+    }
+}
+
+#[test]
+fn el_color_que_nombra_otra_entrada_sale_con_ella() {
+    let colores = |mas: &str| format!("/ColorSpace << /Im 4 0 R /Otro 4 0 R {mas} >>");
+    let sombra = "/Shading << /S << /ShadingType 2 /ColorSpace /Im >> >>";
+    for (de_la_hoja, hoja, dudas) in [
+        // Solo Firefox lo sigue.
+        (colores("/A /Im"), "/A cs", 1),
+        (
+            colores("/A [/Indexed /B 0 <00>] /B [/Pattern /Im]"),
+            "/A cs",
+            1,
+        ),
+        (format!("{} {sombra}", colores("")), "/S sh", 1),
+        // Un círculo termina.
+        (colores("/A /B /B /A"), "/A cs /Im cs", 1),
+    ] {
+        let pdf = con_una_forma([&de_la_hoja, hoja, "", ""]);
+        let hecho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
+        assert!(
+            hecho.contains("TINTA") && !hecho.contains("/Otro"),
+            "{hecho}"
+        );
+        assert_eq!(crate::dudas(), dudas, "{de_la_hoja} {hoja}");
     }
 }

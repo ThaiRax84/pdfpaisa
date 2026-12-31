@@ -1,7 +1,7 @@
 use crate::campos;
+use crate::contenido::{Limpio, limpio};
 use crate::errores::{DEMASIADO_GRANDE, QUEDO_ALGO, Resultado};
 use crate::hoja::Agregador;
-use crate::incrustadas;
 use crate::jp2::jp2_sin_datos;
 use crate::jpg::jpg_sin_datos;
 use crate::lectura::{
@@ -9,11 +9,12 @@ use crate::lectura::{
     recorrer, resolver,
 };
 use crate::letras;
-use crate::palabras::sin_escapes;
+use crate::palabras::{Fin, Trozos, es_salto};
+use crate::recorte::{self, Lecturas, leer};
 use crate::sobras::sin_sobras;
+use crate::visores::Habia;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream, dictionary};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // Lista de lo que se queda: cualquier otra clave de una página puede traer datos de otra.
 const DE_PAGINA: [&[u8]; 13] = [
@@ -56,17 +57,6 @@ const DE_TODO_FLUJO: [&[u8]; 11] = [
     b"StructParent",
     b"StructParents",
 ];
-pub const CATEGORIAS: [&[u8]; 7] = [
-    b"ColorSpace",
-    b"ExtGState",
-    b"Font",
-    b"Pattern",
-    b"Properties",
-    b"Shading",
-    b"XObject",
-];
-// Se usan sin que el contenido los nombre.
-const ESPACIOS_IMPLICITOS: [&[u8]; 3] = [b"DefaultCMYK", b"DefaultGray", b"DefaultRGB"];
 // Lo que abre un encabezado `JFIF`, que puede traer miniatura.
 const FIRMA_DE_APP0: &[u8] = b"\xFF\xE0";
 // Exif, XMP, Photoshop, miniatura JFXX y varias fotos en una; Exif y XMP dentro de JPEG 2000.
@@ -81,19 +71,12 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
     b"<?xpacket",
 ];
 
-/// Nombres que usa cada flujo de contenido; `None` si no se pudo leer.
-type Lecturas = HashMap<ObjectId, Option<BTreeSet<Vec<u8>>>>;
-
-/// Las categorías y los nombres de unos recursos.
-pub type Nombrados = BTreeSet<(&'static [u8], Vec<u8>)>;
-
 /// Lo que se sabe de los archivos de donde salió un documento.
 #[derive(Default)]
 pub struct Antes {
     /// Las hojas de los que piden volver a dibujar sus campos.
     pub por_redibujar: HashSet<ObjectId>,
-    /// Los recursos que tenía cada dueño: hojas, formas, tramas y letras.
-    pub recursos: HashMap<ObjectId, Rc<Nombrados>>,
+    pub recursos: Habia,
 }
 
 /// Lo que hay que saber de un documento ya limpio.
@@ -119,7 +102,6 @@ pub fn limpiar(
     let sobrantes = sobrantes(documento, &conservadas);
     let capas = capas_de(documento);
     let mut agregador = Agregador::default();
-    let mut recorte = Recorte::default();
     let mut campos_sin_dibujo = 0;
     for &pagina in paginas {
         limpiar_pagina(documento, pagina);
@@ -133,29 +115,24 @@ pub fn limpiar(
         limpiar_anotaciones(documento, pagina, &conservadas);
     }
     // Antes que los recursos: los de un glifo que se va también sobran.
-    let letras_completas = letras::recortar(documento, paginas);
-    for &pagina in paginas {
-        recorte.de_pagina(documento, pagina);
-    }
-    recorte.de_los_demas(documento);
+    let letras_completas = letras::recortar(documento, paginas, &antes.recursos);
+    let recorte = recorte::recortar(documento, paginas, &antes.recursos);
     let catalogo = nuevo_arbol(documento, paginas).ok_or(DEMASIADO_GRANDE)?;
     documento.trailer = dictionary! { "Root" => catalogo };
     barrer(documento, catalogo, &sobrantes);
     if let Some(capas) = capas {
         poner_capas(documento, catalogo, capas);
     }
-    let incrustadas_sin_entender = limpiar_incrustadas(documento, &recorte.lecturas);
+    let contenidos_sin_entender = limpiar_contenidos(documento, paginas, &recorte.lecturas);
     let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
-    let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
-    let mut duenos = antes.recursos.iter();
-    let sin_recurso = duenos.any(|(&dueno, habia)| recorte.le_falta(documento, dueno, habia));
+    let sin_leer = |(contenido, lectura): (_, &Option<_>)| lectura.is_none() && vive(contenido);
     Ok(Limpieza {
         conserva_de_mas: recorte.ilegibles.iter().any(vive),
         dudas: letras_completas
-            || incrustadas_sin_entender
+            || contenidos_sin_entender
             || flujos_sin_entender
-            || sin_recurso
+            || recorte.deja_dudas(documento, &antes.recursos)
             || recorte.lecturas.iter().any(sin_leer),
         campos_sin_dibujo,
     })
@@ -255,7 +232,7 @@ pub fn revisar(bytes: &[u8], esperadas: usize) -> Resultado<()> {
     }
 }
 
-fn diccionario_mut(objeto: &mut Object) -> Option<&mut Dictionary> {
+pub fn diccionario_mut(objeto: &mut Object) -> Option<&mut Dictionary> {
     match objeto {
         Object::Dictionary(diccionario) => Some(diccionario),
         Object::Stream(flujo) => Some(&mut flujo.dict),
@@ -411,239 +388,9 @@ fn accion_permitida(documento: &Document, accion: &Object) -> Option<Dictionary>
     Some(accion)
 }
 
-/// Un diccionario de recursos compartido alcanza imágenes y letras de páginas que no salen:
-/// cada dueño se queda con una copia de solo lo que su contenido nombra.
-#[derive(Default)]
-struct Recorte {
-    lecturas: Lecturas,
-    /// Los que se quedaron con todos sus recursos porque su contenido no se pudo leer.
-    ilegibles: Vec<ObjectId>,
-    /// Los nombres que usa cada dueño.
-    pedidos: HashMap<ObjectId, BTreeSet<Vec<u8>>>,
-}
-
-impl Recorte {
-    fn de_pagina(&mut self, documento: &mut Document, pagina: ObjectId) {
-        let mut contenidos = documento.get_page_contents(pagina);
-        let apariencias = apariencias(documento, pagina).into_iter();
-        contenidos.extend(apariencias.filter(|&flujo| sin_recursos(documento, flujo)));
-        self.recortar(documento, pagina, contenidos);
-    }
-
-    fn de_los_demas(&mut self, documento: &mut Document) {
-        for dueno in con_recursos_propios(documento) {
-            let contenidos = match documento.objects.get(&dueno) {
-                Some(Object::Dictionary(fuente)) => glifos(documento, fuente),
-                _ => vec![dueno],
-            };
-            self.recortar(documento, dueno, contenidos);
-        }
-    }
-
-    fn recortar(&mut self, documento: &mut Document, dueno: ObjectId, contenidos: Vec<ObjectId>) {
-        let recursos = documento
-            .objects
-            .get(&dueno)
-            .and_then(diccionario)
-            .and_then(|de| hijo(documento, de, b"Resources"));
-        let ninguno = Dictionary::new();
-        let usados = usados(
-            documento,
-            recursos.unwrap_or(&ninguno),
-            contenidos,
-            &mut self.lecturas,
-        );
-        if let Some(recursos) = recursos {
-            let elegidos = elegir(documento, recursos, usados.as_ref());
-            if usados.is_none() && !elegidos.is_empty() {
-                self.ilegibles.push(dueno);
-            }
-            if let Some(de) = documento.objects.get_mut(&dueno).and_then(diccionario_mut) {
-                de.set("Resources", elegidos);
-            }
-        }
-        if let Some(usados) = usados {
-            self.pedidos.insert(dueno, usados);
-        }
-    }
-
-    /// Si `dueno` usa un recurso que `habia` en su archivo y ya no tiene. Se mira al final, sin
-    /// confiar en lo que lo copió ni en lo que lo limpió.
-    fn le_falta(&self, documento: &Document, dueno: ObjectId, habia: &Nombrados) -> bool {
-        let Some(de) = documento.objects.get(&dueno).and_then(diccionario) else {
-            return false;
-        };
-        let Some(usados) = self.pedidos.get(&dueno) else {
-            return false;
-        };
-        let quedan = nombrados(documento, de);
-        let mut pedidos = habia.iter().filter(|(_, nombre)| usados.contains(nombre));
-        pedidos.any(|pedido| !quedan.contains(pedido))
-    }
-}
-
-/// Los recursos de `dueno` que llevan a algo. De las propiedades basta el nombre: lo que no salió de
-/// ellas no se dibuja.
-pub fn nombrados(documento: &Document, dueno: &Dictionary) -> Nombrados {
-    let Some(recursos) = hijo(documento, dueno, b"Resources") else {
-        return Nombrados::new();
-    };
-    CATEGORIAS
-        .into_iter()
-        .filter_map(|categoria| Some((categoria, hijo(documento, recursos, categoria)?)))
-        .flat_map(|(categoria, suyos)| suyos.iter().map(move |uno| (categoria, uno)))
-        .filter(|(categoria, (_, valor))| {
-            *categoria == b"Properties" || !resolver(documento, valor).is_null()
-        })
-        .map(|(categoria, (nombre, _))| (categoria, nombre.clone()))
-        .collect()
-}
-
-/// Formas, tramas, apariencias y letras Type3 que traen su propio diccionario de recursos.
-fn con_recursos_propios(documento: &Document) -> Vec<ObjectId> {
-    documento
-        .objects
-        .iter()
-        .filter(|(_, objeto)| match objeto {
-            Object::Stream(flujo) => flujo.dict.has(b"Resources"),
-            Object::Dictionary(fuente) => {
-                fuente.has(b"Resources") && nombre(documento, fuente, b"Subtype") == Some(b"Type3")
-            }
-            _ => false,
-        })
-        .map(|(&id, _)| id)
-        .collect()
-}
-
-/// `None` si algún contenido no se pudo leer: entonces no se sabe qué sobra.
-fn usados(
-    documento: &Document,
-    recursos: &Dictionary,
-    mut contenidos: Vec<ObjectId>,
-    lecturas: &mut Lecturas,
-) -> Option<BTreeSet<Vec<u8>>> {
-    let mut usados: BTreeSet<Vec<u8>> = ESPACIOS_IMPLICITOS.map(<[u8]>::to_vec).into();
-    let mut leidos = HashSet::new();
-    while let Some(contenido) = contenidos.pop() {
-        if !leidos.insert(contenido) {
-            continue;
-        }
-        let nombres = lecturas
-            .entry(contenido)
-            .or_insert_with(|| leer_nombres(documento, contenido));
-        let mut nuevos: Vec<Vec<u8>> = nombres.as_ref()?.iter().cloned().collect();
-        while let Some(nuevo) = nuevos.pop() {
-            if !usados.insert(nuevo.clone()) {
-                continue;
-            }
-            for categoria in CATEGORIAS {
-                let entrada =
-                    hijo(documento, recursos, categoria).and_then(|de| de.get(&nuevo).ok());
-                if let Some(entrada) = entrada {
-                    nuevos.extend(citados(documento, entrada));
-                    contenidos.extend(pintados(documento, entrada));
-                }
-            }
-        }
-    }
-    Some(usados)
-}
-
-fn elegir(
-    documento: &Document,
-    recursos: &Dictionary,
-    usados: Option<&BTreeSet<Vec<u8>>>,
-) -> Dictionary {
-    let mut elegidos = Dictionary::new();
-    if let Ok(conjuntos) = recursos.get(b"ProcSet") {
-        elegidos.set("ProcSet", conjuntos.clone());
-    }
-    for categoria in CATEGORIAS {
-        let Some(todos) = hijo(documento, recursos, categoria) else {
-            // Si no lleva a ningún objeto se deja así, para que se note que falta.
-            if let Ok(&Object::Reference(suelta)) = recursos.get(categoria)
-                && !documento.objects.contains_key(&suelta)
-            {
-                elegidos.set(categoria, suelta);
-            }
-            continue;
-        };
-        let suyos: Dictionary = match usados {
-            Some(usados) => usados
-                .iter()
-                .filter_map(|usado| Some((usado.clone(), todos.get(usado).ok()?.clone())))
-                .collect(),
-            None => todos.clone(),
-        };
-        if !suyos.is_empty() {
-            elegidos.set(categoria, suyos);
-        }
-    }
-    elegidos
-}
-
-/// Nombres de recursos que una entrada cita sin pasar por el contenido.
-fn citados(documento: &Document, entrada: &Object) -> Vec<Vec<u8>> {
-    let objeto = resolver(documento, entrada);
-    let espacio = diccionario(objeto)
-        .and_then(|de| de.get(b"ColorSpace").ok())
-        .map_or(objeto, |espacio| resolver(documento, espacio));
-    let partes = match espacio {
-        Object::Array(partes) => partes.as_slice(),
-        uno => std::slice::from_ref(uno),
-    };
-    partes
-        .iter()
-        .filter_map(|parte| parte.as_name().ok().map(<[u8]>::to_vec))
-        .collect()
-}
-
-/// Flujos que una entrada pinta con los recursos de quien la usa, por no traer los suyos.
-fn pintados(documento: &Document, entrada: &Object) -> Vec<ObjectId> {
-    match documento.dereference(entrada) {
-        Ok((Some(id), Object::Stream(flujo))) => (se_dibuja(documento, flujo)
-            && sin_recursos(documento, id))
-        .then_some(id)
-        .into_iter()
-        .collect(),
-        // Una letra Type3, o un estado gráfico o trama que llega a una letra o a una máscara.
-        Ok((_, Object::Dictionary(de))) => {
-            let fuente = lista(documento, de, b"Font")
-                .first()
-                .and_then(|fuente| resolver(documento, fuente).as_dict().ok());
-            let mascaras = [Some(de), hijo(documento, de, b"ExtGState")]
-                .into_iter()
-                .flatten()
-                .filter_map(|estado| hijo(documento, estado, b"SMask"))
-                .filter_map(|mascara| mascara.get(b"G").and_then(Object::as_reference).ok())
-                .filter(|&grupo| sin_recursos(documento, grupo));
-            [Some(de), fuente]
-                .into_iter()
-                .flatten()
-                .flat_map(|fuente| glifos(documento, fuente))
-                .chain(mascaras)
-                .collect()
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// Si es una forma o una trama: su contenido se lee como el de una hoja.
 pub fn se_dibuja(documento: &Document, flujo: &Stream) -> bool {
     flujo.dict.has(b"PatternType") || nombre(documento, &flujo.dict, b"Subtype") == Some(b"Form")
-}
-
-fn glifos(documento: &Document, fuente: &Dictionary) -> Vec<ObjectId> {
-    hijo(documento, fuente, b"CharProcs")
-        .into_iter()
-        .flat_map(Dictionary::iter)
-        .filter_map(|(_, glifo)| glifo.as_reference().ok())
-        .filter(|&glifo| sin_recursos(documento, glifo))
-        .collect()
-}
-
-fn sin_recursos(documento: &Document, id: ObjectId) -> bool {
-    matches!(documento.objects.get(&id), Some(Object::Stream(flujo)) if !flujo.dict.has(b"Resources"))
 }
 
 /// Los dibujos de las anotaciones de una hoja, en todos sus estados.
@@ -668,27 +415,6 @@ pub fn apariencias(documento: &Document, pagina: ObjectId) -> Vec<ObjectId> {
         }
     }
     flujos
-}
-
-fn leer_nombres(documento: &Document, id: ObjectId) -> Option<BTreeSet<Vec<u8>>> {
-    match documento.get_object(id) {
-        Ok(Object::Stream(flujo)) => Some(nombres_en(&completo(documento, flujo)?)),
-        _ => Some(BTreeSet::new()),
-    }
-}
-
-/// Junta de más a propósito (también lo que hay en textos): así nunca falta uno que sí se usa.
-fn nombres_en(contenido: &[u8]) -> BTreeSet<Vec<u8>> {
-    contenido
-        .split(|&byte| byte == b'/')
-        .skip(1)
-        .map(|resto| {
-            let fin = resto
-                .iter()
-                .position(|byte| b"\0\t\n\x0c\r ()<>[]{}%".contains(byte));
-            sin_escapes(&resto[..fin.unwrap_or(resto.len())])
-        })
-        .collect()
 }
 
 fn es_dct(filtro: &[u8]) -> bool {
@@ -795,41 +521,89 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
     }
 }
 
-/// Limpia las imágenes que van dentro de un contenido como las demás; dice si alguna no se entendió.
-fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
+/// Limpia lo que cada contenido trae dentro: sus comentarios y sus imágenes. Dice si hubo algo que no
+/// se entendió.
+fn limpiar_contenidos(documento: &mut Document, paginas: &[ObjectId], lecturas: &Lecturas) -> bool {
     let leidos = lecturas
         .iter()
-        .filter(|(_, nombres)| nombres.as_ref().is_some_and(incrustadas::puede_traer))
+        .filter(|(_, lectura)| lectura.as_ref().is_some_and(|una| una.por_limpiar))
         .map(|(&id, _)| id);
     // Una forma puede quedarse sin que ningún contenido la nombre.
     let sin_leer = documento.objects.iter().filter(|(id, objeto)| {
         let forma = objeto.as_stream().ok();
         !lecturas.contains_key(id)
             && forma.is_some_and(|forma| se_dibuja(documento, forma))
-            && leer_nombres(documento, **id).is_none_or(|suyos| incrustadas::puede_traer(&suyos))
+            && leer(documento, **id).is_none_or(|una| una.por_limpiar)
     });
     let ids: Vec<ObjectId> = leidos.chain(sin_leer.map(|(&id, _)| id)).collect();
     let mut sin_entender = false;
+    let mut nuevos = HashMap::new();
+    let mut finales = HashMap::new();
     for id in ids {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        let limpias = completo(documento, flujo).and_then(|contenido| {
-            incrustadas::limpias(&contenido, |imagen| flujo_limpio(documento, imagen, false))
+        let limpio = completo(documento, flujo).and_then(|contenido| {
+            limpio(&contenido, |imagen| flujo_limpio(documento, imagen, false))
         });
-        match limpias {
-            None => sin_entender = true,
-            Some(None) => {}
-            Some(Some(contenido)) => {
-                if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
-                    flujo.set_plain_content(contenido);
-                    // Si no se deja comprimir queda como está, que también se lee.
-                    let _ = flujo.compress();
-                }
+        let Some(Limpio { nuevo, dudas, fin }) = limpio else {
+            sin_entender = true;
+            finales.insert(id, Fin::AMedias);
+            continue;
+        };
+        sin_entender |= dudas;
+        finales.insert(id, fin);
+        if let Some(contenido) = nuevo {
+            let mut nuevo = Stream::new(flujo.dict.clone(), Vec::new());
+            nuevo.set_plain_content(contenido);
+            // Si no se deja comprimir queda como está, que también se lee.
+            let _ = nuevo.compress();
+            nuevos.insert(id, nuevo);
+        }
+    }
+    for contenidos in paginas
+        .iter()
+        .map(|&pagina| documento.get_page_contents(pagina))
+    {
+        let por_cambiar = contenidos.iter().any(|id| nuevos.contains_key(id));
+        if por_cambiar && van_partidos(documento, &contenidos, &mut finales) {
+            sin_entender = true;
+            for contenido in contenidos {
+                nuevos.remove(&contenido);
             }
         }
     }
+    for (id, nuevo) in nuevos {
+        documento.objects.insert(id, nuevo.into());
+    }
     sin_entender
+}
+
+/// Si alguno de los contenidos de una hoja sigue en el que va después: solo, cada uno se leería mal.
+fn van_partidos(
+    documento: &Document,
+    contenidos: &[ObjectId],
+    finales: &mut HashMap<ObjectId, Fin>,
+) -> bool {
+    let leido = |id| completo(documento, documento.get_object(id).ok()?.as_stream().ok()?);
+    contenidos.windows(2).any(|juntos| {
+        let fin = *finales.entry(juntos[0]).or_insert_with(|| {
+            leido(juntos[0]).map_or(Fin::AMedias, |contenido| {
+                let mut trozos = Trozos::de(&contenido);
+                trozos.by_ref().for_each(drop);
+                trozos.fin()
+            })
+        });
+        let en_otro_renglon = || {
+            let sigue = leido(juntos[1]);
+            sigue.is_some_and(|sigue| sigue.first().is_some_and(|&byte| es_salto(byte)))
+        };
+        match fin {
+            Fin::Cerrado => false,
+            Fin::EnComentario => !en_otro_renglon(),
+            Fin::AMedias => true,
+        }
+    })
 }
 
 /// Quita los datos de las fotos y los bytes que siguen al final de cada flujo; dice si alguno no se
@@ -1248,7 +1022,10 @@ mod pruebas {
             .unwrap()
             .as_dict()
             .unwrap();
-        assert!(recursos.has(b"Font") && !recursos.has(b"XObject"));
+        assert!(recursos.has(b"Font"));
+        // Vacía, para que nadie busque en la hoja lo que la forma no tenía.
+        let formas = recursos.get(b"XObject").unwrap().as_dict().unwrap();
+        assert!(formas.is_empty());
     }
 
     #[test]

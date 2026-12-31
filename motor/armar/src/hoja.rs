@@ -219,7 +219,7 @@ mod pruebas {
 
     #[test]
     fn cuenta_solo_los_q_que_son_operadores() {
-        let casos: [(&[u8], (i64, i64)); 16] = [
+        let casos: [(&[u8], (i64, i64)); 17] = [
             (b"", (0, 0)),
             (b"q 1 0 0 1 0 0 cm Q", (0, 0)),
             (b"Q", (-1, -1)),
@@ -235,6 +235,7 @@ mod pruebas {
             (b"BI /W 1 ID EI \xff\xfe Q EI\xff EI\nq", (0, 1)),
             (b"BI /F /A85 /W 1 ID EI q q EI q~>\nEI q", (0, 1)),
             (b"BI ID x EI BI ID Q EI", (0, 0)),
+            (b"BI /W 7 /H 1 /BPC 8 /CS /G ID EI Q Q EI Q", (-1, -1)),
             (b"q\nQ\rQ\tq\x0cq\0q", (-1, 2)),
         ];
         for (contenido, esperada) in casos {
