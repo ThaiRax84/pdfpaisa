@@ -208,7 +208,7 @@ impl<'a> Recorrido<'a> {
         let mut guardadas = Vec::new();
         let mut desde = 0;
         let mut trozos = Trozos::de(&contenido);
-        for trozo in &mut trozos {
+        while let Some(trozo) = trozos.next() {
             let palabra = &contenido[trozo.clone()];
             if !es_operador(palabra) {
                 continue;
@@ -216,6 +216,8 @@ impl<'a> Recorrido<'a> {
             let escrito = &contenido[desde..trozo.end];
             desde = trozo.end;
             match palabra {
+                // Lo que sigue no lleva delante los datos de la imagen.
+                b"ID" => desde = trozos.cierre.as_ref()?.sigue,
                 b"q" => guardadas.push(letra),
                 b"Q" => letra = guardadas.pop().unwrap_or(letra),
                 b"Tj" | b"TJ" | b"'" | b"\"" => {
@@ -399,6 +401,7 @@ mod pruebas {
             ("q /F 9 Tf (A) Tj Q (Z) Tj", "A"),
             ("/F 9 Tf q /Otra 9 Tf (Z) Tj Q (B) Tj", "B"),
             ("/F 9 Tf % (Z) Tj\n/Z gs", ""),
+            ("BI /W 1 /H 1 /BPC 8 /CS /G ID ) EI /F 9 Tf (A) Tj", "A"),
             ("/#46 9 Tf (A) Tj", "A"),
             ("/Fo Do", "B"),
             ("/F 9 Tf /Hereda Do", "C"),
@@ -443,6 +446,16 @@ mod pruebas {
             let hecho = quedan(d, contenido, recursos, Vec::new());
             assert_eq!(hecho, (esperados.to_string(), false), "{contenido}");
         }
+    }
+
+    #[test]
+    fn no_cuenta_lo_que_parece_escrito_dentro_de_una_imagen() {
+        let mut d = Document::with_version("1.7");
+        let puesta = letra(&mut d, &TODOS);
+        let recursos = dictionary! { "Font" => dictionary! { "F" => puesta } };
+        let contenido = "/F 9 Tf BI /W 10 /H 1 /BPC 8 /CS /G ID EI (Z) Tj EI (A) Tj";
+        let hecho = quedan(d, contenido, recursos, Vec::new());
+        assert_eq!(hecho, ("A".to_string(), true));
     }
 
     #[test]

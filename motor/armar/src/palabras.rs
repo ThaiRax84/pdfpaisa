@@ -1,10 +1,10 @@
-use crate::lectura::{contiene, par};
+use crate::incrustadas::{Cierre, cierre};
 use std::ops::Range;
 
 const ESPACIOS: &[u8] = b"\0\t\n\x0c\r ";
 const DELIMITADORES: &[u8] = b"()<>[]{}/%";
-// Lo que se mira después de un `EI` para saber si ahí sigue texto o todavía es imagen.
-const TRAS_LA_IMAGEN: usize = 10;
+// Cuántas veces lo que mide un contenido se puede leer buscando dónde acaban sus imágenes.
+const VUELTAS: usize = 16;
 
 /// Los trozos de un contenido o de un objeto: palabras, nombres con su `/`, textos enteros y los
 /// `<<`, `>>`, `[` y `]`. Se salta los comentarios y las imágenes incrustadas.
@@ -12,7 +12,10 @@ pub struct Trozos<'a> {
     datos: &'a [u8],
     lugar: usize,
     /// Dónde empezó la descripción de la imagen incrustada.
-    imagen: usize,
+    imagen: Option<usize>,
+    /// Dónde acaba la última que se vio.
+    pub cierre: Option<Cierre>,
+    por_mirar: usize,
     /// Si acaba a medio texto o a media imagen.
     pub a_medias: bool,
 }
@@ -22,14 +25,11 @@ impl<'a> Trozos<'a> {
         Self {
             datos,
             lugar: 0,
-            imagen: 0,
+            imagen: None,
+            cierre: None,
+            por_mirar: datos.len().saturating_mul(VUELTAS),
             a_medias: false,
         }
-    }
-
-    /// Dónde sigue: después de un `ID`, ya pasó el `EI` de su imagen.
-    pub fn lugar(&self) -> usize {
-        self.lugar
     }
 
     fn cortar(&mut self) -> Option<Range<usize>> {
@@ -68,13 +68,14 @@ impl Iterator for Trozos<'_> {
                 continue;
             }
             match &self.datos[inicio..self.lugar] {
-                b"BI" => self.imagen = self.lugar,
+                b"BI" => self.imagen = Some(self.lugar),
                 b"ID" => {
-                    let descripcion = &self.datos[self.imagen..inicio];
-                    let Some(sigue) = tras_imagen(descripcion, sigue) else {
+                    let descripcion = self.imagen.take().map(|desde| &self.datos[desde..inicio]);
+                    self.cierre = cierre(descripcion, self.datos, self.lugar, &mut self.por_mirar);
+                    let Some(cierre) = &self.cierre else {
                         return self.cortar();
                     };
-                    self.lugar = self.datos.len() - sigue.len();
+                    self.lugar = cierre.sigue;
                 }
                 _ => {}
             }
@@ -142,33 +143,4 @@ fn tras_texto(datos: &[u8]) -> Option<&[u8]> {
         }
     }
     Some(bytes.as_slice())
-}
-
-/// Lo que sigue al `EI` que cierra una imagen incrustada.
-fn tras_imagen<'a>(descripcion: &[u8], datos: &'a [u8]) -> Option<&'a [u8]> {
-    // Solo ASCII85 puede escribir `EI` entre texto; termina con `~>`.
-    let en_letras = contiene(descripcion, b"/A85") || contiene(descripcion, b"/ASCII85Decode");
-    let mut desde = if en_letras {
-        par(datos, 0, |a, b| (a == b'~') & (b == b'>'))?
-    } else {
-        0
-    };
-    loop {
-        let fin = par(datos, desde, |a, b| (a == b'E') & (b == b'I'))?;
-        let cola = &datos[fin + 2..];
-        if sigue_texto(cola) {
-            return Some(cola);
-        }
-        desde = fin + 1;
-    }
-}
-
-/// Entre los bytes de la imagen puede haber un `EI` por azar, pero no seguido de texto.
-fn sigue_texto(cola: &[u8]) -> bool {
-    let espacio = |byte: &u8| matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
-    cola.first().is_none_or(espacio)
-        && cola
-            .iter()
-            .take(TRAS_LA_IMAGEN)
-            .all(|byte| espacio(byte) || byte.is_ascii_graphic())
 }

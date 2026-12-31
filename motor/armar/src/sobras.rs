@@ -1,4 +1,5 @@
 use crate::deflate::{Recorrido, recorrer};
+use crate::jpg;
 use crate::lectura::{buscar, completo, decodificar, filtros, parametros};
 use crate::palabras::en_blanco;
 use flate2::read::DeflateDecoder;
@@ -62,25 +63,70 @@ pub fn sin_sobras(
     Some(limpio)
 }
 
+/// Dónde acaban los datos que lee un filtro.
+enum Final {
+    /// Donde lo dicen ellos mismos.
+    Dicho(usize),
+    /// Donde se acabe todo: no lo dicen.
+    SinDecir,
+}
+
+use Final::{Dicho, SinDecir};
+
+/// Dónde acaban los datos con los que empieza `datos`, si lo dicen ellos mismos, aunque siga otra
+/// cosa.
+pub fn donde_acaban(filtro: &[u8], parametros: Option<&Dictionary>, datos: &[u8]) -> Option<usize> {
+    match filtro {
+        b"FlateDecode" | b"Fl" => match recorrer(datos.get(CABEZA_DE_ZLIB..)?)? {
+            Recorrido::Entero { leidos } => Some(CABEZA_DE_ZLIB + leidos),
+            Recorrido::Cortado => None,
+        },
+        b"DCTDecode" | b"DCT" => jpg::leer(datos)
+            .filter(|jpg| jpg.termina)
+            .map(|jpg| jpg.largo),
+        _ => match final_de(filtro, parametros, datos)? {
+            Dicho(fin) => Some(fin),
+            SinDecir => None,
+        },
+    }
+}
+
+/// Lo que mide la suma que va detrás de los datos de un filtro.
+pub fn largo_de_suma(filtro: &[u8]) -> usize {
+    if es_flate(filtro) { LARGO_DE_SUMA } else { 0 }
+}
+
+fn es_flate(filtro: &[u8]) -> bool {
+    matches!(filtro, b"FlateDecode" | b"Fl")
+}
+
 /// Los datos que lee un filtro; `None` si no se sabe dónde acaban.
 fn los_que_cuentan<'a>(
     filtro: &[u8],
     parametros: Option<&Dictionary>,
     datos: &'a [u8],
 ) -> Option<Cow<'a, [u8]>> {
+    match filtro {
+        b"JBIG2Decode" => segmentos(datos),
+        b"BrotliDecode" => fin_de_brotli(datos).map(|fin| Cow::Borrowed(&datos[..fin])),
+        _ if es_flate(filtro) => inflados(datos),
+        _ => Some(Cow::Borrowed(match final_de(filtro, parametros, datos)? {
+            Dicho(fin) => &datos[..fin],
+            SinDecir => datos,
+        })),
+    }
+}
+
+fn final_de(filtro: &[u8], parametros: Option<&Dictionary>, datos: &[u8]) -> Option<Final> {
     let entero = |clave: &[u8]| parametros?.get(clave).ok()?.as_i64().ok();
-    let fin = match filtro {
-        b"FlateDecode" | b"Fl" => return inflados(datos),
-        b"JBIG2Decode" => return segmentos(datos),
+    match filtro {
         b"LZWDecode" | b"LZW" => fin_de_lzw(datos, entero(b"EarlyChange") != Some(0)),
         b"RunLengthDecode" | b"RL" => Some(fin_de_runlength(datos)),
         b"ASCIIHexDecode" | b"AHx" => fin_de_hexadecimal(datos),
         b"ASCII85Decode" | b"A85" => fin_de_ascii85(datos),
-        b"CCITTFaxDecode" | b"CCF" => fin_de_fax(datos, entero(b"K").unwrap_or(0)),
-        b"BrotliDecode" => fin_de_brotli(datos),
+        b"CCITTFaxDecode" | b"CCF" => fin_de_fax(datos, entero(b"K").unwrap_or(0)).map(Dicho),
         _ => None,
-    };
-    Some(Cow::Borrowed(&datos[..fin?]))
+    }
 }
 
 /// Comprobar la suma del final pide inflar todo, que tarda el doble que buscarlo: si después de los
@@ -128,7 +174,7 @@ fn suma(datos: &[u8]) -> Option<[u8; LARGO_DE_SUMA]> {
 }
 
 /// `temprano` si los códigos crecen uno antes de lo necesario.
-fn fin_de_lzw(datos: &[u8], temprano: bool) -> Option<usize> {
+fn fin_de_lzw(datos: &[u8], temprano: bool) -> Option<Final> {
     let mut siguiente = FIN_DE_LZW + 1;
     let mut es_el_primero = true;
     let (mut bits, mut cuantos) = (0_usize, 0);
@@ -138,7 +184,7 @@ fn fin_de_lzw(datos: &[u8], temprano: bool) -> Option<usize> {
         let ancho = ancho.clamp(9, 12);
         while cuantos < ancho {
             let Some(&byte) = datos.get(lugar) else {
-                return Some(datos.len());
+                return Some(SinDecir);
             };
             bits = (bits << 8 | usize::from(byte)) & 0xFF_FFFF;
             cuantos += 8;
@@ -146,7 +192,7 @@ fn fin_de_lzw(datos: &[u8], temprano: bool) -> Option<usize> {
         }
         cuantos -= ancho;
         match bits >> cuantos & ((1 << ancho) - 1) {
-            FIN_DE_LZW => return Some(lugar),
+            FIN_DE_LZW => return Some(Dicho(lugar)),
             BORRAR => {
                 siguiente = FIN_DE_LZW + 1;
                 es_el_primero = true;
@@ -163,35 +209,35 @@ fn fin_de_lzw(datos: &[u8], temprano: bool) -> Option<usize> {
     }
 }
 
-fn fin_de_runlength(datos: &[u8]) -> usize {
+fn fin_de_runlength(datos: &[u8]) -> Final {
     let mut lugar = 0;
     while let Some(&largo) = datos.get(lugar) {
         lugar += match largo {
-            FIN_DE_RUNLENGTH => return lugar + 1,
+            FIN_DE_RUNLENGTH => return Dicho(lugar + 1),
             0..FIN_DE_RUNLENGTH => usize::from(largo) + 2,
             _ => 2,
         };
     }
-    datos.len()
+    SinDecir
 }
 
-fn fin_de_hexadecimal(datos: &[u8]) -> Option<usize> {
+fn fin_de_hexadecimal(datos: &[u8]) -> Option<Final> {
     let ajeno = |byte: &u8| !byte.is_ascii_hexdigit() && !en_blanco(&[*byte]);
     match datos.iter().position(ajeno) {
-        Some(lugar) => (datos[lugar] == b'>').then_some(lugar + 1),
-        None => Some(datos.len()),
+        Some(lugar) => (datos[lugar] == b'>').then_some(Dicho(lugar + 1)),
+        None => Some(SinDecir),
     }
 }
 
-fn fin_de_ascii85(datos: &[u8]) -> Option<usize> {
+fn fin_de_ascii85(datos: &[u8]) -> Option<Final> {
     let ajeno = |byte: &u8| !matches!(byte, b'!'..=b'u' | b'z') && !en_blanco(&[*byte]);
     let Some(lugar) = datos.iter().position(ajeno) else {
-        return Some(datos.len());
+        return Some(SinDecir);
     };
     let cola = datos[lugar..].strip_prefix(b"~")?;
     match cola.iter().position(|&byte| !en_blanco(&[byte])) {
-        Some(margen) => (cola[margen] == b'>').then_some(lugar + margen + 2),
-        None => Some(datos.len()),
+        Some(margen) => (cola[margen] == b'>').then_some(Dicho(lugar + margen + 2)),
+        None => Some(SinDecir),
     }
 }
 

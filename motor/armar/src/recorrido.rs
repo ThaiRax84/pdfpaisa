@@ -2,7 +2,9 @@
 use crate::carga::pruebas::{CONTENIDO, HOJA, agregar, escribir};
 use crate::errores::QUEDO_ALGO;
 use crate::{comun, lectura};
+use flate2::{Compression, write::ZlibEncoder};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use std::io::Write;
 
 type Hojas<'a> = &'a [(usize, usize, i32)];
 
@@ -763,6 +765,18 @@ fn incrustada(filtro: &str, datos: &[u8]) -> Vec<u8> {
     [antes.as_bytes(), datos, b"\nEI Q"].concat()
 }
 
+/// Los contenidos de lo que sale que traen imágenes dentro.
+fn con_imagenes(hecho: &Document) -> Vec<Vec<u8>> {
+    let flujos = hecho
+        .objects
+        .values()
+        .filter_map(|uno| uno.as_stream().ok());
+    flujos
+        .filter_map(|flujo| Some(lectura::completo(hecho, flujo)?.into_owned()))
+        .filter(|contenido| lectura::contiene(contenido, b"BI "))
+        .collect()
+}
+
 /// Una hoja con el mismo contenido en todos los lugares donde puede ir uno.
 fn en_todos_lados(contenido: &[u8]) -> Vec<u8> {
     let mut d = Document::with_version("1.7");
@@ -826,13 +840,7 @@ fn las_imagenes_que_van_dentro_de_un_contenido_salen_sin_datos() {
         ("/F /AHx", b"56495349424c45> SECRETO".to_vec()),
     ] {
         let hecho = exportar(&en_todos_lados(&incrustada(filtro, &datos)), &[(0, 1, 0)]).unwrap();
-        let contenidos: Vec<Vec<u8>> = hecho
-            .objects
-            .values()
-            .filter_map(|objeto| lectura::completo(&hecho, objeto.as_stream().ok()?))
-            .map(std::borrow::Cow::into_owned)
-            .filter(|contenido| lectura::contiene(contenido, b"BI "))
-            .collect();
+        let contenidos = con_imagenes(&hecho);
         assert_eq!(contenidos.len(), 6, "{filtro}");
         for contenido in contenidos {
             assert!(!lectura::contiene(&contenido, b"SECRETO"), "{filtro}");
@@ -842,6 +850,41 @@ fn las_imagenes_que_van_dentro_de_un_contenido_salen_sin_datos() {
         }
         assert_eq!(crate::dudas(), 0, "{filtro}");
     }
+}
+
+#[test]
+fn una_imagen_con_un_ei_adentro_no_se_cierra_ahi() {
+    const FALSO: &[u8] = b"EI (PUNTOS) Tj ";
+    let mut flate = Vec::new();
+    let mut escritor = ZlibEncoder::new(&mut flate, Compression::none());
+    escritor.write_all(FALSO).unwrap();
+    escritor.finish().unwrap();
+    let (inicio, resto) = JPG_LIMPIO.split_at(2);
+    let jpg = [inicio, b"\xFF\xFE\0\x11", FALSO, resto].concat();
+    for (de, datos, limpios) in [
+        ("/W 15 /H 1 /BPC 8 /CS /G", FALSO, FALSO),
+        ("/W 15 /H 1 /BPC 8 /CS /G /F /Fl", &flate, &flate),
+        ("/W 1 /H 1 /BPC 8 /CS /G /F /DCT", &jpg, JPG_LIMPIO),
+    ] {
+        for sobra in [&b""[..], b"SECRETO"] {
+            let contenido = [b"q BI ", de.as_bytes(), b" ID ", datos, sobra, b"\nEI Q"].concat();
+            let hecho = exportar(&en_todos_lados(&contenido), &[(0, 1, 0)]).unwrap();
+            for contenido in con_imagenes(&hecho) {
+                assert!(lectura::contiene(
+                    &contenido,
+                    &[limpios, b"\nEI Q"].concat()
+                ));
+                assert!(!lectura::contiene(&contenido, b"SECRETO"), "{de}");
+            }
+            assert_eq!((con_imagenes(&hecho).len(), crate::dudas()), (6, 1), "{de}");
+        }
+    }
+    let sobra = b"q BI /W 5 /H 1 /BPC 8 /CS /G ID datosSECRETO\nEI Q";
+    let hecho = exportar(&en_todos_lados(sobra), &[(0, 1, 0)]).unwrap();
+    for contenido in con_imagenes(&hecho) {
+        assert!(contenido.ends_with(b" ID datos\nEI Q"));
+    }
+    assert_eq!((con_imagenes(&hecho).len(), crate::dudas()), (6, 0));
 }
 
 #[test]

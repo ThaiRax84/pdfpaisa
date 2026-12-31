@@ -81,8 +81,17 @@ const FIRMAS_DE_DATOS: [&[u8]; 8] = [
     b"<?xpacket",
 ];
 
-/// Nombres que usa cada flujo de contenido; `None` si no se pudo leer.
-type Lecturas = HashMap<ObjectId, Option<BTreeSet<Vec<u8>>>>;
+/// Lo que hay que saber de un contenido.
+#[derive(Default)]
+struct Lectura {
+    /// Los nombres que usa.
+    nombres: BTreeSet<Vec<u8>>,
+    /// Si puede traer imágenes dentro.
+    con_imagenes: bool,
+}
+
+/// Lo que dice cada flujo de contenido; `None` si no se pudo leer.
+type Lecturas = HashMap<ObjectId, Option<Lectura>>;
 
 /// Las categorías y los nombres de unos recursos.
 pub type Nombrados = BTreeSet<(&'static [u8], Vec<u8>)>;
@@ -148,7 +157,7 @@ pub fn limpiar(
     let incrustadas_sin_entender = limpiar_incrustadas(documento, &recorte.lecturas);
     let flujos_sin_entender = limpiar_flujos(documento);
     let vive = |dueno| documento.objects.contains_key(dueno);
-    let sin_leer = |(contenido, nombres): (_, &Option<_>)| nombres.is_none() && vive(contenido);
+    let sin_leer = |(contenido, lectura): (_, &Option<_>)| lectura.is_none() && vive(contenido);
     let mut duenos = antes.recursos.iter();
     let sin_recurso = duenos.any(|(&dueno, habia)| recorte.le_falta(documento, dueno, habia));
     Ok(Limpieza {
@@ -530,10 +539,10 @@ fn usados(
         if !leidos.insert(contenido) {
             continue;
         }
-        let nombres = lecturas
+        let lectura = lecturas
             .entry(contenido)
-            .or_insert_with(|| leer_nombres(documento, contenido));
-        let mut nuevos: Vec<Vec<u8>> = nombres.as_ref()?.iter().cloned().collect();
+            .or_insert_with(|| leer(documento, contenido));
+        let mut nuevos: Vec<Vec<u8>> = lectura.as_ref()?.nombres.iter().cloned().collect();
         while let Some(nuevo) = nuevos.pop() {
             if !usados.insert(nuevo.clone()) {
                 continue;
@@ -672,11 +681,15 @@ pub fn apariencias(documento: &Document, pagina: ObjectId) -> Vec<ObjectId> {
     flujos
 }
 
-fn leer_nombres(documento: &Document, id: ObjectId) -> Option<BTreeSet<Vec<u8>>> {
-    match documento.get_object(id) {
-        Ok(Object::Stream(flujo)) => Some(nombres_en(&completo(documento, flujo)?)),
-        _ => Some(BTreeSet::new()),
-    }
+fn leer(documento: &Document, id: ObjectId) -> Option<Lectura> {
+    let Ok(Object::Stream(flujo)) = documento.get_object(id) else {
+        return Some(Lectura::default());
+    };
+    let contenido = completo(documento, flujo)?;
+    Some(Lectura {
+        nombres: nombres_en(&contenido),
+        con_imagenes: incrustadas::puede_traer(&contenido),
+    })
 }
 
 /// Junta de más a propósito (también lo que hay en textos): así nunca falta uno que sí se usa.
@@ -801,14 +814,14 @@ fn dejar_vivos(documento: &Document, de: &mut Dictionary, clave: &[u8]) {
 fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
     let leidos = lecturas
         .iter()
-        .filter(|(_, nombres)| nombres.as_ref().is_some_and(incrustadas::puede_traer))
+        .filter(|(_, lectura)| lectura.as_ref().is_some_and(|una| una.con_imagenes))
         .map(|(&id, _)| id);
     // Una forma puede quedarse sin que ningún contenido la nombre.
     let sin_leer = documento.objects.iter().filter(|(id, objeto)| {
         let forma = objeto.as_stream().ok();
         !lecturas.contains_key(id)
             && forma.is_some_and(|forma| se_dibuja(documento, forma))
-            && leer_nombres(documento, **id).is_none_or(|suyos| incrustadas::puede_traer(&suyos))
+            && leer(documento, **id).is_none_or(|una| una.con_imagenes)
     });
     let ids: Vec<ObjectId> = leidos.chain(sin_leer.map(|(&id, _)| id)).collect();
     let mut sin_entender = false;
@@ -816,19 +829,16 @@ fn limpiar_incrustadas(documento: &mut Document, lecturas: &Lecturas) -> bool {
         let Some(Object::Stream(flujo)) = documento.objects.get(&id) else {
             continue;
         };
-        let limpias = completo(documento, flujo).and_then(|contenido| {
-            incrustadas::limpias(&contenido, |imagen| flujo_limpio(documento, imagen, false))
+        let limpio = completo(documento, flujo).and_then(|contenido| {
+            incrustadas::limpio(&contenido, |imagen| flujo_limpio(documento, imagen, false))
         });
-        match limpias {
-            None => sin_entender = true,
-            Some(None) => {}
-            Some(Some(contenido)) => {
-                if let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id) {
-                    flujo.set_plain_content(contenido);
-                    // Si no se deja comprimir queda como está, que también se lee.
-                    let _ = flujo.compress();
-                }
-            }
+        sin_entender |= limpio.as_ref().is_none_or(|limpio| limpio.dudas);
+        if let Some(contenido) = limpio.and_then(|limpio| limpio.nuevo)
+            && let Some(Object::Stream(flujo)) = documento.objects.get_mut(&id)
+        {
+            flujo.set_plain_content(contenido);
+            // Si no se deja comprimir queda como está, que también se lee.
+            let _ = flujo.compress();
         }
     }
     sin_entender
