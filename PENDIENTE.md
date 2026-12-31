@@ -64,7 +64,7 @@ No cambian `herramientas/verificar.mjs`, `permitido.json`, `deny.toml`, `web/_he
 
 1. Atacar solo lo que cambió y volver a pedir una revisión independiente.
 2. Visto bueno de la pantalla.
-3. Actualizar el PR #1, que tiene una versión vieja del motor.
+3. Abrir un PR nuevo: el #1 ya se unió a `main`, con una versión anterior del motor.
 4. Agregar `.gitattributes` con fin de línea LF: hoy la construcción difiere entre Windows y Linux.
 
 ## Cómo probarlo
