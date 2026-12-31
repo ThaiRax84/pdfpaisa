@@ -1796,31 +1796,60 @@ fn un_campo_pintado_no_busca_lo_que_su_dibujo_nombraba() {
 
 #[test]
 fn un_campo_que_se_esconde_al_volverse_parte_de_la_hoja_da_dudas() {
-    for (al_ver, base, lista, en_grupo, dudas) in [
-        ("ON", "ON", "ON", false, 0),
-        ("ON", "ON", "OFF", false, 1),
-        ("ON", "OFF", "Order", false, 1),
-        ("OFF", "ON", "ON", false, 1),
-        // De un grupo no se sabe si está escondido.
-        ("ON", "ON", "ON", true, 1),
-    ] {
+    let exportado = |[al_ver, base, lista]: [&str; 3], (capa_de, donde), escrito, banderas: i32| {
         let mut d = Document::with_version("1.7");
         let uso = dictionary! { "View" => dictionary! { "ViewState" => al_ver } };
         let capa = d.add_object(dictionary! { "Type" => "OCG", "Usage" => uso });
         let grupo = d.add_object(dictionary! { "Type" => "OCMD", "OCGs" => capa });
-        let suya = forma(&mut d, "(CAMPO) Tj");
-        let dibujo = d.get_object_mut(suya).unwrap().as_stream_mut().unwrap();
-        dibujo.dict.set("OC", if en_grupo { grupo } else { capa });
+        let oc: Object = match capa_de {
+            "un grupo" => grupo.into(),
+            "un nombre" => "R1".into(),
+            _ => capa.into(),
+        };
+        let suya = forma(&mut d, escrito);
         let apariencia = dictionary! { "N" => suya };
-        let campo = dictionary! { "Subtype" => "Widget", "Rect" => caja(), "AP" => apariencia };
+        let mut campo = dictionary! {
+            "Subtype" => "Widget", "Rect" => caja(), "F" => banderas, "AP" => apariencia,
+        };
+        if donde == "el campo" {
+            campo.set("OC", oc);
+        } else {
+            let dibujo = d.get_object_mut(suya).unwrap().as_stream_mut().unwrap();
+            dibujo.dict.set("OC", oc);
+        }
+        let capas = dictionary! {
+            "OCGs" => vec![capa.into()],
+            "D" => dictionary! { "BaseState" => base, lista => vec![capa.into()] },
+        };
         let hoja = dictionary! { "Annots" => vec![campo.into()] };
-        let vista = dictionary! { "BaseState" => base, lista => vec![capa.into()] };
-        let capas = dictionary! { "OCGs" => vec![capa.into()], "D" => vista };
         let pdf = pdf(d, vec![hoja], dictionary! { "OCProperties" => capas });
-        let hecho = todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap());
-        assert!(hecho.contains("CAMPO"), "{hecho}");
-        let caso = format!("{al_ver} {base} {lista} {en_grupo}");
-        assert_eq!(crate::dudas(), dudas, "{caso}\n{hecho}");
+        todo(&exportar(&pdf, &[(0, 1, 0)]).unwrap())
+    };
+    let encendida = ["ON", "ON", "ON"];
+    let apagada = ["ON", "ON", "OFF"];
+    for donde in ["el campo", "su dibujo"] {
+        for (vista, capa_de, dudas) in [
+            (encendida, "una capa", 0),
+            (apagada, "una capa", 1),
+            (["ON", "OFF", "Order"], "una capa", 1),
+            (["OFF", "ON", "ON"], "una capa", 1),
+            // De un grupo no se sabe si está escondido.
+            (encendida, "un grupo", 1),
+            // Un nombre no lo busca ningún visor.
+            (apagada, "un nombre", 0),
+        ] {
+            let hecho = exportado(vista, (capa_de, donde), "(CAMPO) Tj", 0);
+            assert!(hecho.contains("CAMPO"), "{hecho}");
+            let caso = format!("{donde} {capa_de} {vista:?}");
+            assert_eq!(crate::dudas(), dudas, "{caso}\n{hecho}");
+        }
+        // Lo que no se veía en ninguno no se esconde: `Hidden`, `NoView` y un dibujo vacío.
+        for (escrito, banderas) in [("(CAMPO) Tj", 2), ("(CAMPO) Tj", 32), ("/Tx BMC EMC", 0)] {
+            let hecho = exportado(apagada, ("una capa", donde), escrito, banderas);
+            assert_eq!(crate::dudas(), 0, "{donde} {escrito} {banderas}\n{hecho}");
+        }
+        exportado(apagada, ("una capa", donde), "0 0 9 9 re f", 0);
+        assert_eq!(crate::dudas(), 1, "{donde}");
     }
 }
 

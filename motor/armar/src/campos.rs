@@ -2,7 +2,7 @@ use crate::errores::{NO_ES_PDF, Resultado};
 use crate::hoja::{Agregador, agregar_recursos, copia_de};
 use crate::lectura::{caja, con_area, hijo, lista, nombre, numero, resolver};
 use crate::limpieza::se_queda;
-use crate::valor::{se_llena, se_pierde};
+use crate::valor::{pinta_algo, se_llena, se_pierde};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::HashSet;
@@ -23,7 +23,7 @@ struct Pintura {
 pub struct Pintado {
     /// Cuántos campos decían algo que su dibujo no muestra.
     pub sin_dibujo: usize,
-    /// Si algo que se veía puede quedar escondido por la capa de su dibujo.
+    /// Si algo que se veía puede quedar escondido por su capa.
     pub se_esconde: bool,
 }
 
@@ -51,7 +51,7 @@ pub fn pintar(
 
     for pintura in &pinturas {
         volver_forma(documento, pintura.apariencia);
-        pintado.se_esconde |= se_esconde(documento, pintura.apariencia);
+        pintado.se_esconde |= se_esconde(documento, pintura);
     }
     if let (Ok(hoja), Some(quedan)) = (documento.get_dictionary_mut(pagina), quedan) {
         hoja.set("Annots", quedan);
@@ -84,24 +84,30 @@ fn volver_forma(documento: &mut Document, apariencia: ObjectId) {
     }
 }
 
-/// Chrome y Firefox no miran la capa de una apariencia, y la de una forma sí. Solo se sabe que se ve
-/// si es una capa sola, encendida de entrada.
-fn se_esconde(documento: &Document, forma: ObjectId) -> bool {
-    let Ok(Object::Stream(flujo)) = documento.get_object(forma) else {
+/// Si una capa esconde ya pintado algo que se veía: la de una anotación solo la mira Firefox, y la de
+/// su dibujo, nada más el nuestro. En la hoja las miran todos.
+fn se_esconde(documento: &Document, pintura: &Pintura) -> bool {
+    let Ok(Object::Stream(dibujo)) = documento.get_object(pintura.apariencia) else {
         return false;
     };
-    let Ok(capa) = flujo.dict.get(b"OC") else {
-        return false;
-    };
+    // En la hoja, la que no lleva a nada no esconde.
+    let suya = pintura.capa.as_ref();
+    let suya = suya.filter(|capa| resolver(documento, capa).as_dict().is_ok());
+    let mut capas = suya.into_iter().chain(dibujo.dict.get(b"OC").ok());
+    capas.any(|capa| !esta_encendida(documento, capa)) && pinta_algo(documento, dibujo)
+}
+
+/// Solo se sabe de una capa sola, no de un grupo.
+fn esta_encendida(documento: &Document, capa: &Object) -> bool {
     let vista = documento.catalog().ok();
     let vista = vista.and_then(|de| hijo(documento, hijo(documento, de, b"OCProperties")?, b"D"));
     let apagada = vista.is_some_and(|vista| lista(documento, vista, b"OFF").contains(capa));
-    let encendida = resolver(documento, capa).as_dict().is_ok_and(|capa| {
-        let uso = hijo(documento, capa, b"Usage").and_then(|uso| hijo(documento, uso, b"View"));
-        let al_ver = uso.and_then(|uso| nombre(documento, uso, b"ViewState"));
-        nombre(documento, capa, b"Type") == Some(b"OCG") && al_ver != Some(b"OFF")
-    });
-    apagada || !encendida
+    !apagada
+        && resolver(documento, capa).as_dict().is_ok_and(|capa| {
+            let uso = hijo(documento, capa, b"Usage").and_then(|uso| hijo(documento, uso, b"View"));
+            let al_ver = uso.and_then(|uso| nombre(documento, uso, b"ViewState"));
+            nombre(documento, capa, b"Type") == Some(b"OCG") && al_ver != Some(b"OFF")
+        })
 }
 
 /// Si en una hoja había a la vista un campo que se podía llenar.
