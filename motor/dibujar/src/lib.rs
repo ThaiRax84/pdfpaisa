@@ -3,21 +3,31 @@ mod comun;
 
 use comun::{CON_CONTRASENA, NO_ES_PDF};
 use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::object::dict::keys::USER_UNIT;
+use hayro::hayro_syntax::object::Dict;
+use hayro::hayro_syntax::object::dict::keys::{KIDS, SUBTYPE, USER_UNIT};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::vello_cpu::Pixmap;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 const SIN_ESA_PAGINA: i32 = -3;
 const DEMASIADO_GRANDE: i32 = -4;
 const TOPE_PIXELES: u32 = 12_000_000;
 
 thread_local! {
-    static ABIERTO: RefCell<Option<Pdf>> = const { RefCell::new(None) };
+    static ABIERTO: RefCell<Option<Abierto>> = const { RefCell::new(None) };
     static IMAGEN: RefCell<Option<Pixmap>> = const { RefCell::new(None) };
+}
+
+struct Abierto {
+    pdf: Pdf,
+    /// El lugar de cada hoja entre las que encontró hayro.
+    lugares: Vec<usize>,
+    /// Número y generación de cada una, como los lee `armar`.
+    numeros: Vec<[u32; 2]>,
 }
 
 #[unsafe(no_mangle)]
@@ -31,30 +41,40 @@ pub extern "C" fn abrir(puntero: *const u8, largo: usize) -> i32 {
     // Se suelta el anterior antes de leer para que su espacio se reutilice.
     ABIERTO.set(None);
     match leer(puntero, largo) {
-        Ok(pdf) => {
+        Ok(abierto) => {
             // En 32 bits de memoria no caben más de i32::MAX páginas.
-            let paginas = pdf.pages().len() as i32;
-            ABIERTO.set(Some(pdf));
+            let paginas = abierto.lugares.len() as i32;
+            ABIERTO.set(Some(abierto));
             paginas
         }
         Err(error) => error,
     }
 }
 
+/// Dos `u32` por cada hoja del PDF abierto: su número de objeto y su generación.
+#[unsafe(no_mangle)]
+pub extern "C" fn hojas() -> *const u32 {
+    ABIERTO.with_borrow(|abierto| {
+        abierto
+            .as_ref()
+            .map_or(std::ptr::null(), |abierto| abierto.numeros.as_ptr().cast())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dibujar_abierto(pagina: usize, ancho: u32) -> i32 {
-    entregar(|| con_abierto(|pdf| pintar(pdf, pagina, ancho)))
+    entregar(|| con_abierto(|abierto| pintar(abierto, pagina, ancho)))
 }
 
 /// Ancho de la hoja como se ve, en puntos; un número negativo es un error.
 #[unsafe(no_mangle)]
 pub extern "C" fn ancho_puntos(pagina: usize) -> f64 {
-    con_abierto(|pdf| medida(pdf, pagina)).map_or_else(f64::from, |(ancho, _)| ancho)
+    con_abierto(|abierto| medida(abierto, pagina)).map_or_else(f64::from, |(ancho, _)| ancho)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn alto_puntos(pagina: usize) -> f64 {
-    con_abierto(|pdf| medida(pdf, pagina)).map_or_else(f64::from, |(_, alto)| alto)
+    con_abierto(|abierto| medida(abierto, pagina)).map_or_else(f64::from, |(_, alto)| alto)
 }
 
 #[unsafe(no_mangle)]
@@ -90,31 +110,54 @@ fn entregar(pintar: impl FnOnce() -> Result<Pixmap, i32>) -> i32 {
     }
 }
 
-fn leer(puntero: *const u8, largo: usize) -> Result<Pdf, i32> {
+fn leer(puntero: *const u8, largo: usize) -> Result<Abierto, i32> {
     let bytes = comun::recibida(puntero, largo).ok_or(NO_ES_PDF)?;
     let pdf = Pdf::new(bytes).map_err(|error| match error {
         LoadPdfError::Decryption(_) => CON_CONTRASENA,
         LoadPdfError::Invalid => NO_ES_PDF,
     })?;
-    if pdf.pages().is_empty() {
+    let (lugares, numeros): (Vec<usize>, Vec<[u32; 2]>) =
+        numerar(&pdf).ok_or(NO_ES_PDF)?.into_iter().unzip();
+    if lugares.is_empty() {
         return Err(NO_ES_PDF);
     }
-    Ok(pdf)
+    Ok(Abierto {
+        pdf,
+        lugares,
+        numeros,
+    })
 }
 
-fn con_abierto<T>(usar: impl FnOnce(&Pdf) -> Result<T, i32>) -> Result<T, i32> {
+/// `None` si de alguna hoja no se sabe qué objeto es: `armar` podría sacar otra.
+fn numerar(pdf: &Pdf) -> Option<Vec<(usize, [u32; 2])>> {
+    let mut vistos = HashSet::new();
+    let hojas = pdf.pages().iter().map(Page::raw).enumerate();
+    // Sin árbol, hayro cuenta como hojas también las notas: son las únicas que traen `Subtype`.
+    hojas
+        .filter(|(_, hoja)| !hoja.contains_key(SUBTYPE))
+        .map(|(lugar, hoja)| {
+            let id = hoja.obj_id()?;
+            let es_ella = pdf.xref().get::<Dict<'_>>(id).as_ref() == Some(hoja);
+            let sirve = es_ella && !hoja.contains_key(KIDS) && vistos.insert(id);
+            let generacion = u32::try_from(id.gen_number).ok()?;
+            sirve.then_some((lugar, [id.obj_number, generacion]))
+        })
+        .collect()
+}
+
+fn con_abierto<T>(usar: impl FnOnce(&Abierto) -> Result<T, i32>) -> Result<T, i32> {
     ABIERTO.with_borrow(|abierto| usar(abierto.as_ref().ok_or(NO_ES_PDF)?))
 }
 
-fn hoja(pdf: &Pdf, pagina: usize) -> Result<&Page<'_>, i32> {
+fn hoja(abierto: &Abierto, pagina: usize) -> Result<&Page<'_>, i32> {
     pagina
         .checked_sub(1)
-        .and_then(|indice| pdf.pages().get(indice))
+        .and_then(|indice| abierto.pdf.pages().get(*abierto.lugares.get(indice)?))
         .ok_or(SIN_ESA_PAGINA)
 }
 
-fn medida(pdf: &Pdf, pagina: usize) -> Result<(f64, f64), i32> {
-    let hoja = hoja(pdf, pagina)?;
+fn medida(abierto: &Abierto, pagina: usize) -> Result<(f64, f64), i32> {
+    let hoja = hoja(abierto, pagina)?;
     let (ancho, alto) = dimensiones(hoja)?;
     // hayro no aplica UserUnit: sin él los puntos por pulgada saldrían mal.
     let unidad = hoja.raw().get::<f32>(USER_UNIT).filter(|&u| u > 0.0);
@@ -131,8 +174,8 @@ fn dimensiones(pagina: &Page) -> Result<(f32, f32), i32> {
     }
 }
 
-fn pintar(pdf: &Pdf, pagina: usize, ancho: u32) -> Result<Pixmap, i32> {
-    let pagina = hoja(pdf, pagina)?;
+fn pintar(abierto: &Abierto, pagina: usize, ancho: u32) -> Result<Pixmap, i32> {
+    let pagina = hoja(abierto, pagina)?;
     let ajustes = ajustar(pagina, ancho)?;
     Ok(render(
         pagina,
