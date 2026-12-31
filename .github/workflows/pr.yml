@@ -1,0 +1,92 @@
+name: Formato del PR
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: formato-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  formato:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Quitar marcas de IA y revisar el formato
+        shell: node {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, PR } = process.env;
+          const agente = '(claude|anthropic|codex|openai|chatgpt|grok|xai|gemini|antigravity|copilot|cursor)';
+          const marcas = [
+            new RegExp(`^[\\W_]*(generated|created|made|written|generado|creado|hecho|escrito) (by|with|using|con|por)\\b.*${agente}`, 'i'),
+            new RegExp(`^[\\W_]*co-authored-by:.*${agente}`, 'i'),
+            /^[\W_]*([\w-]+: *)?\(?https?:\/\/(claude\.ai\/code|chatgpt\.com\/codex)/i,
+          ];
+          const esMarca = (linea) => marcas.some((m) => m.test(linea));
+          const esPie = (linea) =>
+            /^\s*<!--\s*CURSOR_AGENT_PR_BODY_(BEGIN|END)\s*-->\s*$/.test(linea) ||
+            /cursor\.com\/(agents|background-agent)\b/i.test(linea) ||
+            /cursor\.com\/assets\/images\/open-in-/i.test(linea) ||
+            /alt="Open in (Web|Cursor)"/i.test(linea);
+          const esEtiqueta = new RegExp(`^(${agente}|ai|ia|ai[- ]generated)([- ]generated)?$`, 'i');
+          const titulo = /^(feat|fix|refactor|perf|test|docs|ci|chore)\([^()]+\)!?: \S/;
+          const renglon = /^[^\s#|>*-][^:|]{0,40}: \S/;
+
+          const api = async (ruta, opciones = {}) => {
+            const r = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}${ruta}`, {
+              ...opciones,
+              headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json' },
+            });
+            if (!r.ok) throw new Error(`GitHub respondió ${r.status} en ${ruta}`);
+            return r.json();
+          };
+
+          const limpiar = (texto) => {
+            const lineas = texto.replace(/\r/g, '').split('\n');
+            const limpias = lineas.filter((l) => !esMarca(l) && !esPie(l));
+            if (limpias.length === lineas.length) return texto;
+            while (/^\s*(-{3,})?\s*$/.test(limpias.at(-1) ?? 'x')) limpias.pop();
+            return limpias.join('\n');
+          };
+
+          const revisar = async () => {
+            const pr = await api(`/pulls/${PR}`);
+            const original = pr.body ?? '';
+            const cuerpo = limpiar(original);
+            if (cuerpo !== original) {
+              await api(`/pulls/${PR}`, { method: 'PATCH', body: JSON.stringify({ body: cuerpo }) });
+              console.log('Se quitaron marcas de IA de la descripción.');
+            }
+            for (const { name } of pr.labels.filter((l) => esEtiqueta.test(l.name))) {
+              await api(`/issues/${PR}/labels/${encodeURIComponent(name)}`, { method: 'DELETE' });
+              console.log(`Se quitó la etiqueta ${name}.`);
+            }
+
+            const fallas = [];
+            if (!titulo.test(pr.title)) fallas.push('El título debe ser tipo(parte): qué cambia. Tipos: feat, fix, refactor, perf, test, docs, ci, chore.');
+            const lineas = cuerpo.split(/\r?\n/).filter((l) => l.trim());
+            if (!lineas.length) fallas.push('Falta la descripción.');
+            for (const l of lineas.filter((l) => !renglon.test(l))) fallas.push(`Este renglón no es «Etiqueta: texto»: ${l.slice(0, 60)}`);
+
+            for (let pagina = 1, lote; ; pagina++) {
+              lote = await api(`/pulls/${PR}/commits?per_page=100&page=${pagina}`);
+              for (const { sha, commit } of lote) {
+                const autores = `${commit.author?.name} ${commit.author?.email} ${commit.committer?.name} ${commit.committer?.email}`;
+                if (commit.message.split('\n').some(esMarca) || new RegExp(`\\b${agente}\\b`, 'i').test(autores)) fallas.push(`El commit ${sha.slice(0, 7)} trae marca de IA.`);
+              }
+              if (lote.length < 100) break;
+            }
+
+            for (const f of fallas) console.log(`::error::${f.replace(/%/g, '%25')}`);
+            if (fallas.length) process.exitCode = 1;
+            else console.log('El PR cumple el formato.');
+          };
+
+          revisar().catch((e) => {
+            console.log(`::error::${e.message}`);
+            process.exitCode = 1;
+          });

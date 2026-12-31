@@ -1,0 +1,5 @@
+[target.'cfg(all())']
+rustflags = ["--cfg", "getrandom_backend=\"custom\""]
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

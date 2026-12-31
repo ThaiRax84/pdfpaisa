@@ -1,0 +1,20 @@
+{
+  "dependencias": [
+    { "pieza": "armar", "nombre": "flate2", "version": "=1.2.0", "porOmision": false, "funciones": [] },
+    { "pieza": "armar", "nombre": "getrandom", "version": "=0.4.4", "porOmision": true, "funciones": [] },
+    { "pieza": "armar", "nombre": "lopdf", "version": "=0.48.0", "porOmision": false, "funciones": [] },
+    { "pieza": "dibujar", "nombre": "hayro", "version": "=0.10.0", "porOmision": true, "funciones": [] }
+  ],
+  "ligas": ["github.com"],
+  "encabezados": [
+    "/*",
+    "  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src blob: data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "  Referrer-Policy: no-referrer",
+    "  Cache-Control: public, max-age=0, must-revalidate, no-transform",
+    "  X-Content-Type-Options: nosniff",
+    "",
+    "/sw.js",
+    "  ! Content-Security-Policy",
+    "  Content-Security-Policy: default-src 'none'; connect-src 'self'"
+  ]
+}
